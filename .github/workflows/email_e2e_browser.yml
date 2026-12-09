@@ -80,7 +80,13 @@ jobs:
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '10000'
           GIT_HTTP_LOW_SPEED_TIME: '60'
+      # A kept machine already has the build output. Restoring the cache over it
+      # rewrites the same files and makes the machine three times larger to copy.
+      - name: Check for a kept cargo target
+        id: kept
+        run: test -d target && echo "found=true" >> "$GITHUB_OUTPUT" || true
       - name: Restore the cargo target and caches
+        if: steps.kept.outputs.found != 'true'
         uses: actions/cache@v4
         with:
           path: |-
