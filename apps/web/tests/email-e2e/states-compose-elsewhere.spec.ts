@@ -23,6 +23,7 @@ import {
   toolbarButtons,
   tooltip,
 } from './harness/states-compose';
+import { providerFault } from './harness/states-settings';
 import { saw } from './ledger/record';
 
 test.beforeEach(({ page }) => loadAppSteadily(page));
@@ -67,6 +68,12 @@ for (const provider of PROVIDERS) {
           release = resolve;
         })
       );
+      if (provider === 'OUTLOOK') {
+        await providerFault(mailbox, {
+          route: 'messages.create',
+          delay_ms: 60_000,
+        });
+      }
       await composeNew(page, mailbox, {
         to: 'grace@example.com',
         subject: 'Upload pending',

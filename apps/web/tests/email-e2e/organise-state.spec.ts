@@ -770,7 +770,12 @@ test.describe('a change the Outlook mailbox has not confirmed', () => {
     await page.getByRole('button', { name: 'Show reading pane' }).click();
     await row(page, agenda.id).click();
     await expect.poll(() => openThreadId(page)).toBe(agenda.id);
-    await expect(page.getByText('About Agenda.')).toBeVisible();
+    await expect(
+      page
+        .getByRole('region', { name: 'Reading pane' })
+        .getByText('About Agenda.')
+        .first()
+    ).toBeVisible();
     // Opening it marked it read; that is done before the unread is asked.
     await expect
       .poll(operations)
