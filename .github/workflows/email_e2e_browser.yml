@@ -551,7 +551,7 @@ jobs:
             - name: compose
               command: env -u LD_LIBRARY_PATH bunx playwright test
               config: apps/web/src/features/email-compose/browser-test/playwright.config.ts
-              args: -g "alias.does.not.make|already-sent.background.save|sends.its.newest.text.once|sends.the.newest.text.once" --grep-invert @known-bug --retries 2
+              args: -g alias.does.not.make|already-sent.background.save|sends.its.newest.text.once|sends.the.newest.text.once --grep-invert @known-bug --retries 2
             - name: compose (app)
               command: env -u LD_LIBRARY_PATH bunx playwright test
               config: apps/web/src/features/email-compose/browser-test/playwright.app.config.ts
