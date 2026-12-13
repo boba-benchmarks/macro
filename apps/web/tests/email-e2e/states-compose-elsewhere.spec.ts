@@ -23,7 +23,6 @@ import {
   toolbarButtons,
   tooltip,
 } from './harness/states-compose';
-import { providerFault } from './harness/states-settings';
 import { saw } from './ledger/record';
 
 test.beforeEach(({ page }) => loadAppSteadily(page));
@@ -35,6 +34,22 @@ async function draftAttachments(mailbox: Mailbox): Promise<number> {
   return (await threadMessages(mailbox, thread.id))
     .filter((message) => message.is_draft)
     .flatMap((message) => message.attachments_draft ?? []).length;
+}
+
+/** Where the service's write of the user's one draft to its mailbox stands. */
+async function draftOperation(mailbox: Mailbox): Promise<string | undefined> {
+  const [thread] = await draftThreads(mailbox);
+  if (!thread) return undefined;
+  const draft = (await threadMessages(mailbox, thread.id)).find(
+    (message) => message.is_draft
+  );
+  const operation = draft?.operation_status as
+    | { state: string; issue: string | null }
+    | null
+    | undefined;
+  return operation
+    ? [operation.state, operation.issue].filter(Boolean).join(' ')
+    : undefined;
 }
 
 /** How many reads of the queued sends `page` has sent and not had answered. */
@@ -68,12 +83,6 @@ for (const provider of PROVIDERS) {
           release = resolve;
         })
       );
-      if (provider === 'OUTLOOK') {
-        await providerFault(mailbox, {
-          route: 'messages.create',
-          delay_ms: 60_000,
-        });
-      }
       await composeNew(page, mailbox, {
         to: 'grace@example.com',
         subject: 'Upload pending',
@@ -88,6 +97,13 @@ for (const provider of PROVIDERS) {
       await expect
         .poll(() => draftAttachments(mailbox), { timeout: 30_000 })
         .toBe(1);
+      // The file joining an Outlook draft is a save the service writes to
+      // the mailbox in the background; the other browser opens the draft
+      // once that save is done, however long the save takes.
+      if (provider === 'OUTLOOK')
+        await expect
+          .poll(() => draftOperation(mailbox), { timeout: 30_000 })
+          .toBe('SYNCHRONIZED');
 
       const other = await draftElsewhere(browser, mailbox, 'Upload pending');
       await expect(

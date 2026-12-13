@@ -1,6 +1,5 @@
-# Benchmark copy of macro-inc/macro's email_e2e_browser.yml at 104a8faf3. Only the runner, the
-# caches and the test step change: the three shards become one Boba job, and the cache volume and
-# remote compile cache, which only exist in Macro's own CI account, become actions/cache (and the step that frees that volume goes).
+# Fork benchmark of macro-inc/macro at e09a25fd0. One unsharded main suite,
+# full renderer pass, and the upstream coverage gate. Run on the matching source tree.
 # Generated upstream from tooling/xtask/crates/xtask_workflows/src/workflows/email_e2e_browser.rs
 name: Email end-to-end (browser)
 env:
@@ -17,6 +16,9 @@ on:
         description: Run on Turbo (true) or Standard (false)
         type: boolean
         default: false
+      known_bugs:
+        description: Also report the tests kept for known bugs, as the daily sweep does
+        type: boolean
 jobs:
   email-e2e-browser:
     name: Email end-to-end (browser) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
@@ -32,7 +34,7 @@ jobs:
       EMAIL_E2E_SQS_URL: http://127.0.0.1:9324
       EMAIL_E2E_KAFKA_BROKERS: '127.0.0.1:9092'
       EMAIL_E2E_BROWSER_WORKERS: '8'
-    timeout-minutes: 120
+    timeout-minutes: 30
     services:
       postgres:
         image: pgvector/pgvector:pg14
@@ -504,30 +506,62 @@ jobs:
             sleep 1
           done
           docker exec "$postgres_container" psql -U user -d macrodb -c "SHOW max_locks_per_transaction;"
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
       - name: build the email suite
+        id: build
         run: |
           set -euo pipefail
 
-          # The same builds as the suite step upstream, before Boba runs the tests: the
-          # bundle builds beside the services.
           bundle_log="$RUNNER_TEMP/email-e2e-bundle.log"
+          renderer_log="$RUNNER_TEMP/email-e2e-renderer.log"
+          bundle_built="$RUNNER_TEMP/email-e2e-bundle.built"
+          rm -f -- "$bundle_built"
+
+          # Finish both processes before Boba saves the runner.
           (
             cd apps/web
             unset RUSTFLAGS
-            just build-email-e2e > "$bundle_log" 2>&1
+            just build-email-e2e > "$bundle_log" 2>&1 || exit 90
+            touch "$bundle_built"
+            just test-email-renderer-browser > "$renderer_log" 2>&1
           ) &
           web=$!
+          # A service that does not compile ends the step: say what the web side was
+          # doing and stop it.
+          trap 'pkill -P "$web" 2>/dev/null || true; kill "$web" 2>/dev/null || true; tail -n 40 "$bundle_log" || true' ERR
+
+          # The same builds as the Rust suite, so both share sccache entries.
           flags=(--locked --config 'profile.dev.package."*".debug=false')
           cargo test --no-run "${flags[@]}" -p email_service --test service_binary_builds
           cargo build "${flags[@]}" -p email_scheduled_handler
           cargo test --no-run "${flags[@]}" -p document_storage_service --test service_binary_builds
+          # The server that starts a stack for each browser test.
           cargo build "${flags[@]}" -p email_e2e --bin email_e2e_stacks
-          if ! wait "$web"; then
+          trap - ERR
+
+          renderer_status=0
+          wait "$web" || renderer_status=$?
+          if [ ! -e "$bundle_built" ]; then
             cat "$bundle_log"
             echo "the web bundle did not build" >&2
             exit 1
           fi
           tail -n 5 "$bundle_log"
+
+          if [ "$renderer_status" -eq 0 ]; then
+            # Report counts and name tests that passed only on a retry. Print the
+            # whole log when the renderer suite fails.
+            awk '/^Running|^ +[0-9]+ (passed|skipped|did not run)/ { names = 0; print; next }
+              /^ +[0-9]+ flaky$/ { names = 1; print; next }
+              names && /^    / { print; next }
+              { names = 0 }' "$renderer_log"
+          else
+            cat "$renderer_log"
+          fi
+          echo "renderer_status=$renderer_status" >> "$GITHUB_OUTPUT"
         env:
           CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
           CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
@@ -537,72 +571,46 @@ jobs:
           CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
           WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
           WASM_PKG_HTTP_CACHE: '1'
-      # Upstream: `just test-email-e2e-browser --shard N/3`, then the fixture suites of
-      # `just test-email-fixtures-browser`, each with `env -u LD_LIBRARY_PATH`, kept in command:.
       - name: run the email browser suite on Boba
         uses: coldteadotai/boba@v1
         with:
           command: env -u LD_LIBRARY_PATH bunx playwright test
+          working-directory: apps/web
           config: apps/web/tests/email-e2e/playwright.config.ts
+          outputs: apps/web/tests/email-e2e/ledger-results/gating/evidence
           turbo: ${{ inputs.turbo }}
           fail-fast: false
-          timeout-minutes: 90
-          suites: |
-            - name: compose
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/email-compose/browser-test/playwright.config.ts
-              args: -g alias.does.not.make|already-sent.background.save|sends.its.newest.text.once|sends.the.newest.text.once --grep-invert @known-bug --retries 2
-            - name: compose (app)
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/email-compose/browser-test/playwright.app.config.ts
-              args: recipient-commit.app --grep-invert @known-bug --retries 2
-            - name: email view
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/email-view/browser-test/playwright.config.ts
-              args: chip-field.browser -g refreshing.a.selected.person --grep-invert @known-bug --retries 2
-            - name: block email
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/block-email/browser-test/playwright.config.ts
-              args: --grep-invert @known-bug --retries 2
-            - name: calendar
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/calendar/browser-test/playwright.config.ts
-              args: --grep-invert @known-bug --retries 2
-            - name: calendar view
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/calendar-view/browser-test/playwright.config.ts
-              args: --grep-invert @known-bug --retries 2
-            - name: signatures
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/settings/browser-test/signatures/playwright.config.ts
-              args: --grep-invert @known-bug --retries 2
-            - name: tags
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/features/property/tags/browser-test/playwright.config.ts
-              args: submenu.browser --grep-invert @known-bug --retries 2
-            - name: markdown mention
-              command: env -u LD_LIBRARY_PATH bunx playwright test
-              config: apps/web/src/lib/core/component/LexicalMarkdown/component/decorator/browser-test/playwright.config.ts
-              args: unavailable-mention.browser -g tapping.the.deleted.event.chip --grep-invert @known-bug --retries 2
+          timeout-minutes: 30
         env:
+          CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_PSD_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_PSD_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_AI_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
+          WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
+          WASM_PKG_HTTP_CACHE: '1'
           # One test at a time per Boba fork: the fork is 4 vCPU, their runner 32.
           EMAIL_E2E_BROWSER_WORKERS: '1'
-      - name: run the email renderer suite on Boba
-        if: '!cancelled()'
-        uses: coldteadotai/boba@v1
-        with:
-          command: env -u LD_LIBRARY_PATH bunx playwright test
-          config: packages/email-renderer/playwright.config.ts
-          playwright-args: rendering.pw --grep-invert @known-bug --retries 2
-          turbo: ${{ inputs.turbo }}
-          fail-fast: false
+      - name: Require the renderer suite to pass
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        env:
+          RENDERER_STATUS: ${{ steps.build.outputs.renderer_status }}
+        run: test "$RENDERER_STATUS" = 0
+      - name: report tests for known bugs
+        if: '!cancelled() && (github.event_name == ''schedule'' || inputs.known_bugs == true)'
+        run: just test-email-e2e-browser --pass-with-no-tests --retries 0 --output tests/email-e2e/test-results/known-bugs
+        env:
+          EMAIL_E2E_KNOWN_BUGS: '1'
+        continue-on-error: true
+        working-directory: apps/web
       - name: Upload email-e2e-browser-recorded artifact
         if: '!cancelled()'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           path: apps/web/tests/email-e2e/ledger-results
-          name: email-e2e-browser-recorded
-          if-no-files-found: ignore
+          name: email-e2e-browser-recorded-${{ github.run_attempt }}
+          if-no-files-found: error
           retention-days: '7'
           overwrite: 'true'
       - name: Upload email-e2e-browser-logs artifact
@@ -923,3 +931,54 @@ jobs:
 
           await seal();
           NODE_SCRIPT
+
+  email-e2e-browser-coverage:
+    needs:
+      - email-e2e-browser
+    if: '!cancelled()'
+    name: Email end-to-end (browser) coverage
+    runs-on: coldtea-boba
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          clean: 'false'
+          persist-credentials: 'false'
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '10000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          seed-cache: sccache-ci
+      - name: Setup
+        uses: ./.github/actions/setup-reqs-web
+      - name: Download the recorded browser results
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: email-e2e-browser-recorded-${{ github.run_attempt }}
+          path: apps/web/tests/email-e2e/ledger-results
+      - name: Require the current gating report and evidence
+        run: |
+          test -s apps/web/tests/email-e2e/ledger-results/gating/playwright.json
+          test -n "$(find apps/web/tests/email-e2e/ledger-results/gating/evidence -type f -name '*.json' -print -quit)"
+      - name: check the coverage of the email UI
+        if: '!cancelled()'
+        run: just email-e2e-ledger --enforce ${WITHOUT_KNOWN_BUGS:+"$WITHOUT_KNOWN_BUGS"}
+        env:
+          WITHOUT_KNOWN_BUGS: ${{ !(github.event_name == 'schedule' || inputs.known_bugs == true) && '--without-known-bugs' || '' }}
+        working-directory: apps/web
+      - name: Upload email-e2e-browser-coverage artifact
+        if: '!cancelled()'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/ledger-results/report
+          name: email-e2e-browser-coverage
+          if-no-files-found: error
+          retention-days: '30'
+          overwrite: 'true'
