@@ -1,5 +1,6 @@
-# Fork benchmark of macro-inc/macro at e09a25fd0. One unsharded main suite,
-# full renderer pass, and the upstream coverage gate. Run on the matching source tree.
+# Fork benchmark of macro-inc/macro at e09a25fd0. The same three shards as
+# email_e2e_browser.yml, with 90/60 minute limits for the cold first run that builds
+# the branch's saved machine. Unscored. Run on the matching source tree.
 # Generated upstream from tooling/xtask/crates/xtask_workflows/src/workflows/email_e2e_browser.rs
 name: Email end-to-end (browser) (prime)
 env:
@@ -21,9 +22,10 @@ on:
         type: boolean
 jobs:
   email-e2e-browser:
-    name: Email end-to-end (browser) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
+    name: Email end-to-end (browser) (${{ matrix.shard }}/3) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
     runs-on: coldtea-boba
     env:
+      EMAIL_E2E_SHARD: ${{ matrix.shard }}/3
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
@@ -73,6 +75,13 @@ jobs:
         ports:
           - '9092:9092'
         options: --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1" --health-interval 2s --health-start-period 60s --health-timeout 10s --health-retries 20
+    strategy:
+      matrix:
+        shard:
+          - 1
+          - 2
+          - 3
+      fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -526,7 +535,7 @@ jobs:
             unset RUSTFLAGS
             just build-email-e2e > "$bundle_log" 2>&1 || exit 90
             touch "$bundle_built"
-            just test-email-renderer-browser > "$renderer_log" 2>&1
+            just test-email-renderer-browser --shard "$EMAIL_E2E_SHARD" > "$renderer_log" 2>&1
           ) &
           web=$!
           # A service that does not compile ends the step: say what the web side was
@@ -577,8 +586,10 @@ jobs:
           command: env -u LD_LIBRARY_PATH bunx playwright test
           working-directory: apps/web
           config: apps/web/tests/email-e2e/playwright.config.ts
+          playwright-args: --shard ${{ env.EMAIL_E2E_SHARD }}
           outputs: apps/web/tests/email-e2e/ledger-results/gating/evidence
           turbo: ${{ inputs.turbo }}
+          check-name: Boba (${{ matrix.shard }}/3)
           fail-fast: false
           timeout-minutes: 60
         env:
@@ -599,35 +610,35 @@ jobs:
         run: test "$RENDERER_STATUS" = 0
       - name: report tests for known bugs
         if: '!cancelled() && (github.event_name == ''schedule'' || inputs.known_bugs == true)'
-        run: just test-email-e2e-browser --pass-with-no-tests --retries 0 --output tests/email-e2e/test-results/known-bugs
+        run: just test-email-e2e-browser --pass-with-no-tests --retries 0 --shard "$EMAIL_E2E_SHARD" --output tests/email-e2e/test-results/known-bugs
         env:
           EMAIL_E2E_KNOWN_BUGS: '1'
         continue-on-error: true
         working-directory: apps/web
-      - name: Upload email-e2e-browser-recorded artifact
+      - name: Upload email-e2e-browser-recorded-${{ matrix.shard }} artifact
         if: '!cancelled()'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           path: apps/web/tests/email-e2e/ledger-results
-          name: email-e2e-browser-recorded-${{ github.run_attempt }}
+          name: email-e2e-browser-recorded-${{ github.run_attempt }}-${{ matrix.shard }}
           if-no-files-found: error
           retention-days: '7'
           overwrite: 'true'
-      - name: Upload email-e2e-browser-logs artifact
+      - name: Upload email-e2e-browser-logs-${{ matrix.shard }} artifact
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           path: target/debug/email-e2e
-          name: email-e2e-browser-logs
+          name: email-e2e-browser-logs-${{ matrix.shard }}
           if-no-files-found: ignore
           retention-days: '7'
           overwrite: 'true'
-      - name: Upload email-e2e-browser-traces artifact
+      - name: Upload email-e2e-browser-traces-${{ matrix.shard }} artifact
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           path: apps/web/tests/email-e2e/test-results
-          name: email-e2e-browser-traces
+          name: email-e2e-browser-traces-${{ matrix.shard }}
           if-no-files-found: ignore
           retention-days: '7'
           overwrite: 'true'
@@ -958,14 +969,15 @@ jobs:
           seed-cache: sccache-ci
       - name: Setup
         uses: ./.github/actions/setup-reqs-web
-      - name: Download the recorded browser results
+      - name: Download what the shards recorded
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
-          name: email-e2e-browser-recorded-${{ github.run_attempt }}
+          pattern: email-e2e-browser-recorded-${{ github.run_attempt }}-*
           path: apps/web/tests/email-e2e/ledger-results
+          merge-multiple: 'true'
       - name: Require the current gating report and evidence
         run: |
-          test -s apps/web/tests/email-e2e/ledger-results/gating/playwright.json
+          for shard in 1 2 3; do test -s "apps/web/tests/email-e2e/ledger-results/gating/playwright-$shard.json"; done
           test -n "$(find apps/web/tests/email-e2e/ledger-results/gating/evidence -type f -name '*.json' -print -quit)"
       - name: check the coverage of the email UI
         if: '!cancelled()'
