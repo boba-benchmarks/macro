@@ -21,10 +21,10 @@ on:
         type: boolean
 jobs:
   email-e2e-browser:
-    name: Email end-to-end (browser) (${{ matrix.shard }}/3) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
+    name: Email end-to-end (browser) (${{ matrix.shard }}/6) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
     runs-on: coldtea-boba
     env:
-      EMAIL_E2E_SHARD: ${{ matrix.shard }}/3
+      EMAIL_E2E_SHARD: ${{ matrix.shard }}/6
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
@@ -80,6 +80,9 @@ jobs:
           - 1
           - 2
           - 3
+          - 4
+          - 5
+          - 6
       fail-fast: false
     steps:
       - name: Checkout
@@ -588,7 +591,7 @@ jobs:
           playwright-args: --shard ${{ env.EMAIL_E2E_SHARD }}
           outputs: apps/web/tests/email-e2e/ledger-results/gating/evidence
           turbo: ${{ inputs.turbo }}
-          check-name: Boba (${{ matrix.shard }}/3)
+          check-name: Boba (${{ matrix.shard }}/6)
           fail-fast: false
           timeout-minutes: 30
         env:
@@ -976,7 +979,7 @@ jobs:
           merge-multiple: 'true'
       - name: Require the current gating report and evidence
         run: |
-          for shard in 1 2 3; do test -s "apps/web/tests/email-e2e/ledger-results/gating/playwright-$shard.json"; done
+          for shard in 1 2 3 4 5 6; do test -s "apps/web/tests/email-e2e/ledger-results/gating/playwright-$shard.json"; done
           test -n "$(find apps/web/tests/email-e2e/ledger-results/gating/evidence -type f -name '*.json' -print -quit)"
       - name: check the coverage of the email UI
         if: '!cancelled()'
