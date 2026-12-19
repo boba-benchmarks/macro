@@ -22,7 +22,7 @@ on:
 jobs:
   email-e2e-browser:
     name: Email end-to-end (browser) (${{ matrix.shard }}/3) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
-    runs-on: coldtea-boba
+    runs-on: coldtea-boba-2vcpu
     env:
       EMAIL_E2E_SHARD: ${{ matrix.shard }}/3
       CARGO_PROFILE_DEV_DEBUG: '0'
