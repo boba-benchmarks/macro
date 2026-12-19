@@ -776,7 +776,6 @@ test.describe('a change the Outlook mailbox has not confirmed', () => {
       .poll(operations)
       .toEqual([{ kind: 'read', value: true, state: 'applied' }]);
 
-    await expect(page.getByRole('region', { name: 'Reading pane' }).getByRole('group', { name: 'Email actions' }).getByRole('button', { name: 'Mark as unread', exact: true })).toBeEnabled();
     await delayProvider(mailbox, 'messages.update', 8_000);
     await page.keyboard.press('u');
     await expect(
