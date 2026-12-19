@@ -91,26 +91,18 @@ jobs:
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '10000'
           GIT_HTTP_LOW_SPEED_TIME: '60'
-      # A kept machine already has the build output. Restoring the cache over it
-      # rewrites the same files and makes the machine three times larger to copy.
-      - name: Check for a kept cargo target
-        id: kept
-        run: test -d target && echo "found=true" >> "$GITHUB_OUTPUT" || true
-      - name: Restore the cargo target and caches
-        if: steps.kept.outputs.found != 'true'
-        uses: actions/cache@v4
+      # Upstream mounts these folders from its cache volume. Boba's pantry keeps
+      # the same folders from one run to the next.
+      - name: Mount Boba pantry
+        uses: ./.github/actions/boba-pantry
         with:
           path: |-
+            /nix
             ./target
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/.global-cache
-            ~/.cache/sccache
-            ~/.cache/wasm-pkgs
-          key: email-e2e-browser-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}-${{ github.sha }}
-          restore-keys: |
-            email-e2e-browser-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}-
-            email-e2e-browser-${{ runner.os }}-
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/.cargo/.global-cache
+        continue-on-error: true
       - name: Reuse the kept cargo target
         run: |
           node --disable-warning=ExperimentalWarning --input-type=module-typescript <<'NODE_SCRIPT'

@@ -1,0 +1,8 @@
+Placeholder for the vendored Boba pantry action (coldteadotai/boba/pantry),
+until the public action is released. Replace this file with the built files:
+
+  .github/actions/boba-pantry/action.yml
+  .github/actions/boba-pantry/dist/index.js
+  .github/actions/boba-pantry/dist/package.json   ({"type":"module"}; index.js is ESM)
+
+The workflow step "Mount Boba pantry" fails to load until they are here.
