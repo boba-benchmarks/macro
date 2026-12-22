@@ -35,7 +35,7 @@ jobs:
       EMAIL_E2E_SQS_URL: http://127.0.0.1:9324
       EMAIL_E2E_KAFKA_BROKERS: '127.0.0.1:9092'
       EMAIL_E2E_BROWSER_WORKERS: '8'
-    timeout-minutes: 30
+    timeout-minutes: 60
     services:
       postgres:
         image: pgvector/pgvector:pg14
@@ -96,7 +96,7 @@ jobs:
       # Upstream mounts these folders from its cache volume. Boba's pantry keeps
       # the same folders from one run to the next.
       - name: Mount Boba pantry
-        uses: ./.github/actions/boba-pantry
+        uses: coldteadotai/boba/pantry@v1
         with:
           path: |-
             /nix
