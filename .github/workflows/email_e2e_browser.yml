@@ -95,7 +95,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: '60'
       # Upstream mounts these folders from its cache volume. Boba's pantry keeps
       # the same folders from one run to the next.
-      - name: Mount Boba pantry
+      - name: Mount the Boba pantry
         uses: coldteadotai/boba/pantry@v1
         with:
           path: |-
