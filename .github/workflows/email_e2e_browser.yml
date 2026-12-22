@@ -99,7 +99,6 @@ jobs:
         uses: coldteadotai/boba/pantry@v1
         with:
           path: |-
-            /nix
             ./target
             /home/runner/.cargo/registry
             /home/runner/.cargo/git
