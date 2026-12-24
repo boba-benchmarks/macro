@@ -1,16 +1,87 @@
-# DO NOT EDIT — regenerate with `cargo x workflows` (from the repository root).
-# Source: tooling/xtask/crates/xtask_workflows/src/workflows/agent_language_check.rs
-name: Agent language check
+# Fork benchmark of macro-inc/macro at e09a25fd0. The same three shards as
+# email_e2e_browser.yml, with 90/60 minute limits for the cold first run that builds
+# the branch's saved machine. Unscored. Run on the matching source tree.
+# Generated upstream from tooling/xtask/crates/xtask_workflows/src/workflows/email_e2e_browser.rs
+name: Email end-to-end (browser) (prime)
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: limited
+  CARGO_PROFILE_TEST_DEBUG: limited
+  RUST_BACKTRACE: '1'
+  RUSTFLAGS: -C link-arg=-fuse-ld=lld
 on:
-  workflow_call: {}
-  workflow_dispatch: {}
-permissions:
-  contents: read
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Turbo (true) or Standard (false)
+        type: boolean
+        default: false
+      known_bugs:
+        description: Also report the tests kept for known bugs, as the daily sweep does
+        type: boolean
 jobs:
-  check:
-    name: Agent language
-    runs-on: namespace-profile-linux-rust-ci;overrides.cache-tag=rust-ci
-    timeout-minutes: 40
+  email-e2e-browser:
+    name: Email end-to-end (browser) (${{ matrix.shard }}/3) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
+    runs-on: coldtea-boba
+    env:
+      EMAIL_E2E_SHARD: ${{ matrix.shard }}/3
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
+      SQLX_OFFLINE: 'true'
+      SCCACHE_IDLE_TIMEOUT: '0'
+      EMAIL_E2E_DATABASE_URL: postgres://user:password@127.0.0.1:5432/macrodb
+      EMAIL_E2E_REDIS_URL: redis://127.0.0.1:6379
+      EMAIL_E2E_SQS_URL: http://127.0.0.1:9324
+      EMAIL_E2E_KAFKA_BROKERS: '127.0.0.1:9092'
+      EMAIL_E2E_BROWSER_WORKERS: '8'
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: pgvector/pgvector:pg14
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: macrodb
+        ports:
+          - '5432:5432'
+        options: --health-cmd pg_isready --health-interval 1s --health-start-period 30s --health-timeout 5s --health-retries 5 --shm-size 1g -v /dev/shm/pgdata:/var/lib/postgresql/data
+      redis:
+        image: redis:7
+        ports:
+          - '6379:6379'
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-start-period 30s --health-timeout 5s --health-retries 5
+      sqs:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - '9324:9324'
+      kafka:
+        image: apache/kafka:3.9.1
+        env:
+          KAFKA_NODE_ID: '1'
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+        ports:
+          - '9092:9092'
+        options: --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1" --health-interval 2s --health-start-period 60s --health-timeout 10s --health-retries 20
+    strategy:
+      matrix:
+        shard:
+          - 1
+          - 2
+          - 3
+      fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -20,8 +91,10 @@ jobs:
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '10000'
           GIT_HTTP_LOW_SPEED_TIME: '60'
-      - name: Mount Namespace cache volume
-        uses: namespacelabs/nscloud-cache-action@15799a6b54e5765f85b2aac25b3f0df43ed571c0
+      # Upstream mounts these folders from its cache volume. Boba's pantry keeps
+      # the same folders from one run to the next.
+      - name: Mount Boba pantry
+        uses: ./.github/actions/boba-pantry
         with:
           path: |-
             /nix
@@ -331,45 +404,12 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           seed-cache: sccache-ci
-      - name: Setup Nix dev shell
-        uses: ./.github/actions/setup-nix-dev-shell
-        timeout-minutes: 15
-      - name: Configure Namespace remote sccache
-        if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository
-        run: |-
-          set -euo pipefail
-          env_file="$(mktemp "$RUNNER_TEMP/namespace-sccache.XXXXXX")"
-          trap 'rm -f "$env_file"' EXIT
-          if nsc cache sccache setup --cache_name sccache-ci > "$env_file"; then
-            # Register credential values as masked BEFORE exporting: GitHub only
-            # masks `secrets.*`, so without this SCCACHE_WEBDAV_TOKEN — a broad,
-            # ~24h Namespace workspace token (registry + cache write) — printed
-            # verbatim in every subsequent step's env dump. Masking is selective by
-            # key name: masking non-secrets like the endpoint URL or key prefix
-            # would redact those strings everywhere in the logs.
-            while IFS= read -r line; do
-              k="${line%%=*}"
-              v="${line#*=}"
-              [ -n "$v" ] && [ "$k" != "$line" ] || continue
-              case "$k" in
-                *TOKEN*|*SECRET*|*PASSWORD*) echo "::add-mask::$v" ;;
-              esac
-            done < "$env_file"
-            cat "$env_file" >> "$GITHUB_ENV"
-            # This endpoint accepts direct PUTs to nested keys, just like the
-            # code-mode assets. Skip WebDAV's per-directory PROPFIND and MKCOL.
-            echo "SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true" >> "$GITHUB_ENV"
-            # The server checks the WebDAV backend before it reports ready, and the
-            # client's default 10s wait can run out. This limit has no env var.
-            sccache_conf="$RUNNER_TEMP/sccache.toml"
-            echo 'server_startup_timeout_ms = 60000' > "$sccache_conf"
-            echo "SCCACHE_CONF=$sccache_conf" >> "$GITHUB_ENV"
-            # Force the next compiler invocation to start a server with the new remote
-            # backend even if a setup hook happened to launch one already.
-            sccache --stop-server >/dev/null 2>&1 || true
-          else
-            echo "::warning::Namespace remote sccache setup failed; using local cache fallback"
-          fi
+      - name: Setup
+        uses: ./.github/actions/setup-reqs-web
+        with:
+          playwright: 'true'
+      - name: Start sccache server
+        run: sccache --start-server
       - name: Build code-mode assets
         run: |
           set -euo pipefail
@@ -435,21 +475,168 @@ jobs:
           else
             echo "::warning::Could not save code-mode assets to the remote cache"
           fi
-      - name: Set up Deno
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+      - name: raise the postgres connection limit
+        run: |
+          set -euo pipefail
+
+          # Every scenario runs two services with their own connection pools, and
+          # several scenarios run at once. The setting takes effect when the next step
+          # restarts the server.
+          postgres_container="$(docker ps --format '{{.ID}} {{.Image}}' | awk '$2 == "pgvector/pgvector:pg14" { print $1; exit }')"
+          docker exec "$postgres_container" psql -U user -d macrodb -c "ALTER SYSTEM SET max_connections = 600;"
+      - name: configure postgres for concurrent tests
+        run: |
+          postgres_container="$(docker ps --format '{{.ID}} {{.Image}}' | awk '$2 == "pgvector/pgvector:pg14" { print $1; exit }')"
+          if [ -z "$postgres_container" ]; then
+            echo "pgvector/pgvector:pg14 service container not found" >&2
+            docker ps
+            exit 1
+          fi
+
+          docker exec -i "$postgres_container" psql -U user -d macrodb <<'SQL'
+          ALTER SYSTEM SET fsync = off;
+          ALTER SYSTEM SET synchronous_commit = off;
+          ALTER SYSTEM SET full_page_writes = off;
+          ALTER SYSTEM SET max_wal_size = '4GB';
+          ALTER SYSTEM SET checkpoint_timeout = '30min';
+          ALTER SYSTEM SET max_locks_per_transaction = 8192;
+          ALTER SYSTEM SET max_connections = 600;
+          SQL
+          docker restart "$postgres_container"
+          until docker exec "$postgres_container" pg_isready -U user -d macrodb; do
+            sleep 1
+          done
+          docker exec "$postgres_container" psql -U user -d macrodb -c "SHOW max_locks_per_transaction;"
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
+      - name: build the email suite
+        id: build
+        run: |
+          set -euo pipefail
+
+          bundle_log="$RUNNER_TEMP/email-e2e-bundle.log"
+          renderer_log="$RUNNER_TEMP/email-e2e-renderer.log"
+          bundle_built="$RUNNER_TEMP/email-e2e-bundle.built"
+          rm -f -- "$bundle_built"
+
+          # Finish both processes before Boba saves the runner.
+          (
+            cd apps/web
+            unset RUSTFLAGS
+            just build-email-e2e > "$bundle_log" 2>&1 || exit 90
+            touch "$bundle_built"
+            just test-email-renderer-browser --shard "$EMAIL_E2E_SHARD" > "$renderer_log" 2>&1
+          ) &
+          web=$!
+          # A service that does not compile ends the step: say what the web side was
+          # doing and stop it.
+          trap 'pkill -P "$web" 2>/dev/null || true; kill "$web" 2>/dev/null || true; tail -n 40 "$bundle_log" || true' ERR
+
+          # The same builds as the Rust suite, so both share sccache entries.
+          flags=(--locked --config 'profile.dev.package."*".debug=false')
+          cargo test --no-run "${flags[@]}" -p email_service --test service_binary_builds
+          cargo build "${flags[@]}" -p email_scheduled_handler
+          cargo test --no-run "${flags[@]}" -p document_storage_service --test service_binary_builds
+          # The server that starts a stack for each browser test.
+          cargo build "${flags[@]}" -p email_e2e --bin email_e2e_stacks
+          trap - ERR
+
+          renderer_status=0
+          wait "$web" || renderer_status=$?
+          if [ ! -e "$bundle_built" ]; then
+            cat "$bundle_log"
+            echo "the web bundle did not build" >&2
+            exit 1
+          fi
+          tail -n 5 "$bundle_log"
+
+          if [ "$renderer_status" -eq 0 ]; then
+            # Report counts and name tests that passed only on a retry. Print the
+            # whole log when the renderer suite fails.
+            awk '/^Running|^ +[0-9]+ (passed|skipped|did not run)/ { names = 0; print; next }
+              /^ +[0-9]+ flaky$/ { names = 1; print; next }
+              names && /^    / { print; next }
+              { names = 0 }' "$renderer_log"
+          else
+            cat "$renderer_log"
+          fi
+          echo "renderer_status=$renderer_status" >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_PSD_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_PSD_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_AI_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
+          WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
+          WASM_PKG_HTTP_CACHE: '1'
+      - name: run the email browser suite on Boba
+        uses: coldteadotai/boba@v1
         with:
-          deno-version: '2.9.6'
-      - name: Test
-        run: cargo test -p agent_language
-      - name: Differential (curated corpus and cases)
-        run: just agent-language-differential
-      - name: Differential (generated programs)
-        run: just agent-language-generated 500
-      - name: Fuzz each target for 30 s
-        run: just agent-language-fuzz 30
-      - name: Teardown Nix
+          command: env -u LD_LIBRARY_PATH bunx playwright test
+          working-directory: apps/web
+          config: apps/web/tests/email-e2e/playwright.config.ts
+          playwright-args: --shard ${{ env.EMAIL_E2E_SHARD }}
+          outputs: apps/web/tests/email-e2e/ledger-results/gating/evidence
+          turbo: ${{ inputs.turbo }}
+          check-name: Boba (${{ matrix.shard }}/3)
+          fail-fast: false
+          timeout-minutes: 60
+        env:
+          CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_PSD_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_PSD_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_AI_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
+          WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
+          WASM_PKG_HTTP_CACHE: '1'
+          # One test at a time per Boba fork: the fork is 4 vCPU, their runner 32.
+          EMAIL_E2E_BROWSER_WORKERS: '1'
+      - name: Require the renderer suite to pass
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        env:
+          RENDERER_STATUS: ${{ steps.build.outputs.renderer_status }}
+        run: test "$RENDERER_STATUS" = 0
+      - name: report tests for known bugs
+        if: '!cancelled() && (github.event_name == ''schedule'' || inputs.known_bugs == true)'
+        run: just test-email-e2e-browser --pass-with-no-tests --retries 0 --shard "$EMAIL_E2E_SHARD" --output tests/email-e2e/test-results/known-bugs
+        env:
+          EMAIL_E2E_KNOWN_BUGS: '1'
+        continue-on-error: true
+        working-directory: apps/web
+      - name: Upload email-e2e-browser-recorded-${{ matrix.shard }} artifact
+        if: '!cancelled()'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/ledger-results
+          name: email-e2e-browser-recorded-${{ github.run_attempt }}-${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: '7'
+          overwrite: 'true'
+      - name: Upload email-e2e-browser-logs-${{ matrix.shard }} artifact
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: target/debug/email-e2e
+          name: email-e2e-browser-logs-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: '7'
+          overwrite: 'true'
+      - name: Upload email-e2e-browser-traces-${{ matrix.shard }} artifact
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/test-results
+          name: email-e2e-browser-traces-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: '7'
+          overwrite: 'true'
+      - name: show sccache stats
         if: always()
-        uses: ./.github/actions/teardown-nix
+        run: sccache --show-stats || true
       - name: Seal the kept cargo target
         run: |
           node --disable-warning=ExperimentalWarning --input-type=module-typescript <<'NODE_SCRIPT'
@@ -747,3 +934,55 @@ jobs:
 
           await seal();
           NODE_SCRIPT
+
+  email-e2e-browser-coverage:
+    needs:
+      - email-e2e-browser
+    if: '!cancelled()'
+    name: Email end-to-end (browser) coverage
+    runs-on: coldtea-boba
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          clean: 'false'
+          persist-credentials: 'false'
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '10000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          seed-cache: sccache-ci
+      - name: Setup
+        uses: ./.github/actions/setup-reqs-web
+      - name: Download what the shards recorded
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: email-e2e-browser-recorded-${{ github.run_attempt }}-*
+          path: apps/web/tests/email-e2e/ledger-results
+          merge-multiple: 'true'
+      - name: Require the current gating report and evidence
+        run: |
+          for shard in 1 2 3; do test -s "apps/web/tests/email-e2e/ledger-results/gating/playwright-$shard.json"; done
+          test -n "$(find apps/web/tests/email-e2e/ledger-results/gating/evidence -type f -name '*.json' -print -quit)"
+      - name: check the coverage of the email UI
+        if: '!cancelled()'
+        run: just email-e2e-ledger --enforce ${WITHOUT_KNOWN_BUGS:+"$WITHOUT_KNOWN_BUGS"}
+        env:
+          WITHOUT_KNOWN_BUGS: ${{ !(github.event_name == 'schedule' || inputs.known_bugs == true) && '--without-known-bugs' || '' }}
+        working-directory: apps/web
+      - name: Upload email-e2e-browser-coverage artifact
+        if: '!cancelled()'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/ledger-results/report
+          name: email-e2e-browser-coverage
+          if-no-files-found: error
+          retention-days: '30'
+          overwrite: 'true'
