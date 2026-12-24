@@ -945,7 +945,7 @@ jobs:
       - email-e2e-browser
     if: '!cancelled()'
     name: Email end-to-end (browser) coverage
-    runs-on: coldtea-boba
+    runs-on: ${{ inputs.size && format('coldtea-boba-{0}vcpu', inputs.size) || 'coldtea-boba' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
