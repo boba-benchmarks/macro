@@ -1,7 +1,14 @@
-import type { SoupProperty } from '@service-storage/generated/schemas/soupProperty';
+import type { SoupPropertyWithOptions } from '@entity/types/entity';
+import { SYSTEM_PROPERTY_IDS } from '@property/identifiers';
+import {
+  isCompletedStatus,
+  type SelectedOption,
+  selectedOption,
+} from '@property/utils/task-status';
 import type {
   SoupAgentSessionFieldsFragment,
   SoupPropertyFieldsFragment,
+  TaskDependencyStateFieldsFragment,
 } from '@service-storage/graphql/generated/graphql';
 import type { GraphqlSoupItem } from '@service-storage/graphql-soup';
 import { match } from 'ts-pattern';
@@ -75,35 +82,77 @@ function mapGraphqlPropertyValue(
     .exhaustive(() => null);
 }
 
-/** Maps GraphQL property fragments to the shared Soup property shape. */
-export function mapGraphqlProperties(
-  properties: SoupPropertyFieldsFragment[]
-): SoupProperty[] {
-  return properties.map((property) => ({
-    id: property.id,
-    definition: {
-      id: property.propertyDefinitionId,
-      display_name: property.displayName,
-      data_type: property.dataType,
-      is_multi_select: property.isMultiSelect,
-      specific_entity_type: property.specificEntityType ?? null,
-      is_system: property.isSystem,
-      is_metadata: property.isMetadata,
-      owner: { scope: 'system' as const },
-      created_at: '',
-      updated_at: '',
-    },
-    value: mapGraphqlPropertyValue(property.value),
+/** The options the server described with a select value. */
+export function mapSelectedOptions(
+  value: GraphqlPropertyValue | null | undefined
+): SelectedOption[] | undefined {
+  if (value?.__typename !== 'GraphqlSelectOptionPropertyValue') return;
+  return value.selectedOptions?.map((option) => ({
+    id: option.id,
+    group: option.group,
+    source_option_id: option.sourceOptionId,
+    display_order: option.displayOrder,
   }));
 }
 
-export function mapDocumentSubType(subType: GraphqlSoupDocument['subType']) {
+/** Maps GraphQL property fragments to the shared Soup property shape. */
+export function mapGraphqlProperties(
+  properties: SoupPropertyFieldsFragment[],
+  taskProperties?: SoupPropertyFieldsFragment[]
+): SoupPropertyWithOptions[] {
+  const overrides = new Set(
+    taskProperties?.map((property) => property.propertyDefinitionId)
+  );
+  const merged = [
+    ...properties.filter(
+      (property) => !overrides.has(property.propertyDefinitionId)
+    ),
+    ...(taskProperties ?? []),
+  ];
+  return merged.map((property) => {
+    const selected = mapSelectedOptions(property.value);
+    return {
+      id: property.id,
+      definition: {
+        id: property.propertyDefinitionId,
+        display_name: property.displayName,
+        data_type: property.dataType,
+        is_multi_select: property.isMultiSelect,
+        specific_entity_type: property.specificEntityType ?? null,
+        is_system: property.isSystem,
+        is_metadata: property.isMetadata,
+        owner: { scope: 'system' as const },
+        created_at: '',
+        updated_at: '',
+      },
+      value: mapGraphqlPropertyValue(property.value),
+      ...(selected ? { selected_options: selected } : {}),
+    };
+  });
+}
+
+export function mapDocumentSubType(
+  subType: GraphqlSoupDocument['subType'],
+  taskState?: TaskDependencyStateFieldsFragment | null
+) {
   if (!subType) return undefined;
   return match(subType)
-    .with({ __typename: 'GraphqlTaskSubType' }, ({ isCompleted }) => ({
-      type: 'task' as const,
-      is_completed: isCompleted,
-    }))
+    .with({ __typename: 'GraphqlTaskSubType' }, ({ isCompleted }) => {
+      if (!taskState)
+        return { type: 'task' as const, is_completed: isCompleted };
+      const status = taskState.properties.find(
+        (property) =>
+          property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS
+      )?.value;
+      return {
+        type: 'task' as const,
+        is_completed:
+          status?.__typename === 'GraphqlSelectOptionPropertyValue' &&
+          status.optionIds.some((id) =>
+            isCompletedStatus(selectedOption(mapSelectedOptions(status), id))
+          ),
+      };
+    })
     .with({ __typename: 'GraphqlSnippetSubType' }, () => ({
       type: 'snippet' as const,
     }))

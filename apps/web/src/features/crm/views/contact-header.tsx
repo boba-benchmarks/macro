@@ -1,21 +1,29 @@
+import { t } from '@app/lib/i18n';
+import { usePending } from '@app/observability/flow';
 import { InlineTitleEditor } from '@core/component/InlineTitleEditor';
-import { formatDateAndTime, formatRelativeTimestamp } from '@entity';
 import ContactIcon from '@icon/system/regular/address-book.svg';
-import ClockIcon from '@icon/system/regular/clock.svg';
-import { Avatar, Tooltip } from '@ui';
+import { Avatar } from '@ui';
 import { Skeleton } from '@ui/components/Skeleton';
 import { Show } from 'solid-js';
 import { AddToPipeline } from '../add-to-pipeline';
+import { RecordLastInteracted } from '../components/record-last-interacted';
 import { useCrmContext } from '../context/crm-context';
-import type { CrmContact as CrmContactResponse } from '../core/contact';
+import {
+  type CrmContact as CrmContactResponse,
+  contactArchived,
+} from '../core/contact';
 import {
   ContactCompanyField,
   ContactEmailField,
   ContactLinkedinField,
+  ContactPhonesField,
 } from './contact-properties';
 import { ContactVisibilityButton } from './contact-visibility-button';
 import { ContactHeadingActions } from './record-actions';
-import { useSetContactNameMutation } from './use-crm';
+import { RecordDeleteButton } from './record-deletion';
+import { RecordPrivacyControl } from './record-privacy-menu';
+import { RecordVisibilityBadge } from './record-visibility-badge';
+import { useCompanyQuery, useSetContactNameMutation } from './use-crm';
 
 // Renames overwrite `crm_contacts.name`, which is already team-scoped —
 // no global directory involved (unlike company renames).
@@ -40,10 +48,6 @@ function TitleEditor(props: { contact: CrmContactResponse }) {
   );
 }
 
-/**
- * Contact overview header laid out like a project: the name, then the
- * contact's facts as pills beneath it.
- */
 /** The profile photo of the Macro user with this address, when there is one. */
 function ContactPhoto(props: { email: string }) {
   const photo = useCrmContext().createContactPhoto?.(props.email);
@@ -52,11 +56,18 @@ function ContactPhoto(props: { email: string }) {
   );
 }
 
+/**
+ * Contact overview header laid out like a project: the name, then the
+ * contact's facts as pills beneath it, then Email, Task, Add to pipeline and
+ * Archive, which wrap together and take their own line on phones.
+ */
 export function ContactHeader(props: {
   contact?: CrmContactResponse;
   onOpenCompany?: (companyId: string) => boolean;
 }) {
   const context = useCrmContext();
+  const parent = useCompanyQuery(() => props.contact?.companyId ?? '');
+  usePending('crm.contact.email_status', () => parent.query.isLoading);
   const getInitialsFromName = context.contactInitials;
   // Initials until a profile photo exists for this address.
   const initials = () => {
@@ -100,6 +111,14 @@ export function ContactHeader(props: {
         </h1>
         <Show when={props.contact}>
           {(contact) => (
+            <RecordVisibilityBadge
+              private={!!contact().private}
+              archived={contactArchived(contact())}
+            />
+          )}
+        </Show>
+        <Show when={props.contact}>
+          {(contact) => (
             <ContactVisibilityButton
               identity
               contactId={contact().id}
@@ -108,6 +127,11 @@ export function ContactHeader(props: {
           )}
         </Show>
       </div>
+      <Show when={parent.company()?.emailSync === false}>
+        <span class="self-start text-xs text-ink-muted">
+          {t('crmRecord.emailBlocked')}
+        </span>
+      </Show>
       <Show
         when={props.contact}
         fallback={
@@ -131,23 +155,36 @@ export function ContactHeader(props: {
                 onOpenCompany={props.onOpenCompany}
               />
               <ContactLinkedinField contact={contact()} surface="header" />
-              <ContactHeadingActions contact={contact()} />
-              <AddToPipeline
-                record={{
-                  type: 'contact',
-                  id: contact().id,
-                  name: contact().name || (contact().email ?? ''),
-                  detail: contact().email ?? '',
-                }}
-              />
+              <ContactPhonesField contact={contact()} surface="header" />
+              <div class="flex shrink-0 items-center gap-2 mobile:w-full">
+                <ContactHeadingActions contact={contact()} />
+                <AddToPipeline
+                  record={{
+                    type: 'contact',
+                    id: contact().id,
+                    name: contact().name || (contact().email ?? ''),
+                    detail: contact().email ?? '',
+                  }}
+                />
+                <RecordPrivacyControl
+                  kind="contact"
+                  id={contact().id}
+                  private={!!contact().private}
+                />
+                <ContactVisibilityButton
+                  contactId={contact().id}
+                  onOpenCompany={props.onOpenCompany}
+                />
+                <RecordDeleteButton
+                  record={{
+                    type: 'contact',
+                    id: contact().id,
+                    name: contact().name || (contact().email ?? ''),
+                  }}
+                />
+              </div>
             </div>
-            <Tooltip label={formatDateAndTime(contact().lastInteraction)}>
-              <span class="inline-flex items-center gap-1 self-start text-xs text-ink-muted">
-                <ClockIcon class="size-3" />
-                Last interacted{' '}
-                {formatRelativeTimestamp(contact().lastInteraction)}
-              </span>
-            </Tooltip>
+            <RecordLastInteracted at={contact().lastInteraction} />
           </>
         )}
       </Show>

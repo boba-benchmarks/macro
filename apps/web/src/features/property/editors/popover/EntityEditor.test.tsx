@@ -1,3 +1,4 @@
+import { NOOP_SPAN, type Span } from '@macro-inc/observability';
 import type { EntityType } from '@service-properties/generated/schemas/entityType';
 import {
   cleanup,
@@ -23,11 +24,25 @@ import {
   PropertyRootContext,
   type PropertyRootContextValue,
 } from '../../core/context';
-import type { EntityProperty } from '../../types';
+import type { EntityProperty, PropertyApiValues } from '../../types';
 import type { CreatedEntity } from '../selectors/types';
 import { EntityEditor, EntitySheetEditor } from './EntityEditor';
 
 const agentId = 'bot|00000000-0000-0000-0000-000000000123';
+const otherAgentId = 'bot|00000000-0000-0000-0000-000000000456';
+// The viewer's own and team agents; `undefined` while they load.
+const ownAgents = vi.hoisted(() => ({
+  list: [{ id: 'bot|00000000-0000-0000-0000-000000000456' }] as
+    | { id: string }[]
+    | undefined,
+}));
+// What the project question answers, and the saves it was asked about.
+const projectQuestion = vi.hoisted(() => ({
+  answer: true,
+  asked: [] as { projectId: string; after: string[] }[],
+}));
+// Agent setups the menu opened.
+const agentSetups = vi.hoisted(() => [] as unknown[]);
 const userId = 'macro|alice@example.com';
 const TEAM = ['macro|alice@example.com', 'macro|teammate@example.com'];
 // `null` is an account without a team: `GET /team` answers 204.
@@ -48,6 +63,8 @@ const outsideTeamAnswers = vi.hoisted(
 const invites = vi.hoisted(() => [] as { taskId: string; email: string }[]);
 // What each invite calls to give the pill focus back as its Share closes.
 const inviteFocusReturns = vi.hoisted(() => [] as (() => void)[]);
+// What each invite calls once its Share has reached the address.
+const inviteDeliveries = vi.hoisted(() => [] as (() => void)[]);
 
 // jsdom has no layout, so the virtualized list would render no rows.
 vi.mock('virtua/solid', async () => {
@@ -68,6 +85,8 @@ vi.mock('@core/user', () => ({
   getShownEmailFor: (id: string | undefined, email?: string) =>
     id?.startsWith('macro|') ? id.slice('macro|'.length) : email || undefined,
   useAugmentUserWithDmActivity: () => (user: unknown) => user,
+  hasNoAccount: () => false,
+  tryMacroId: (id: string) => (id.startsWith('macro|') ? id : undefined),
 }));
 vi.mock('@core/user/util', () => ({
   idToEmail: (id: string) => id.replace('macro|', ''),
@@ -116,10 +135,12 @@ vi.mock('./task-share-invite', () => ({
   TaskShareInvite: (props: {
     taskId: string;
     email: string;
+    onInvited: (span: Span) => void;
     returnFocus: () => void;
   }) => {
     invites.push({ taskId: props.taskId, email: props.email });
     inviteFocusReturns.push(props.returnFocus);
+    inviteDeliveries.push(() => props.onInvited(NOOP_SPAN));
     return null;
   },
 }));
@@ -224,16 +245,44 @@ vi.mock('@queries/team/teams', () => ({
   }),
 }));
 vi.mock('../../queries/agent-assignees', () => ({
-  useAgentAssignees: (enabled: () => boolean) => () =>
-    enabled()
-      ? [
-          {
-            id: 'bot|00000000-0000-0000-0000-000000000123',
-            name: 'Research assistant',
-            email: '@research',
-          },
-        ]
-      : [],
+  useAssignableAgents: (enabled: () => boolean) => ({
+    agents: () =>
+      enabled()
+        ? [
+            {
+              id: 'bot|00000000-0000-0000-0000-000000000123',
+              name: 'Research assistant',
+              email: '@research',
+            },
+            {
+              id: 'bot|00000000-0000-0000-0000-000000000456',
+              name: 'Bid assistant',
+              email: '@bid',
+            },
+          ]
+        : [],
+    own: () => (enabled() ? ownAgents.list : undefined),
+  }),
+}));
+// The question reads the project's tasks and opens a dialog; this stands in
+// for a person answering it.
+vi.mock('../../agent-assignee/project-agent-guard', () => ({
+  useProjectAgentGuard:
+    (options: { projectId: string }) =>
+    async (
+      _before: { entity_id: string }[],
+      after: { entity_id: string }[]
+    ) => {
+      projectQuestion.asked.push({
+        projectId: options.projectId,
+        after: after.map((ref) => ref.entity_id),
+      });
+      return projectQuestion.answer;
+    },
+}));
+vi.mock('@app/features/agents-view/primitives/open-page', () => ({
+  openAgentsPage: (_layout: unknown, page: string, params: unknown) =>
+    agentSetups.push({ page, params }),
 }));
 vi.mock('../../utils', async () => ({
   ...(await import('../../utils/typeGuards')),
@@ -305,9 +354,18 @@ function setup(
   value = property,
   Editor = EntityEditor,
   // An editor opened where no properties panel keeps its picks listed.
-  { withPanel = true } = {}
+  {
+    withPanel = true,
+    section,
+  }: { withPanel?: boolean; section?: 'agents' | 'agents-only' } = {}
 ) {
-  const onSave = vi.fn(async () => undefined);
+  const onSave = vi.fn(
+    async (
+      _property: unknown,
+      _value: PropertyApiValues,
+      _names?: ReadonlyMap<string, string>
+    ) => undefined
+  );
   const [currentValue, setCurrentValue] = createSignal(value);
   const [editorOpen, setEditorOpen] = createSignal(true);
   const changeEditorOpen = (open: boolean) => setEditorOpen(open);
@@ -318,6 +376,7 @@ function setup(
     canEdit: () => true,
     editorOpen,
     openEditor: () => changeEditorOpen(true),
+    editorSection: () => section,
     closeEditor: () => changeEditorOpen(false),
     restoreFocus,
     onSave,
@@ -365,9 +424,14 @@ beforeEach(() => {
   failedLookups.clear();
   invites.length = 0;
   inviteFocusReturns.length = 0;
+  inviteDeliveries.length = 0;
   outsideTeam.clear();
   outsideTeamAnswers.clear();
   localStorage.clear();
+  ownAgents.list = [{ id: otherAgentId }];
+  projectQuestion.answer = true;
+  projectQuestion.asked.length = 0;
+  agentSetups.length = 0;
 });
 
 afterEach(() => {
@@ -416,31 +480,31 @@ describe('assigning an agent through task and project properties', () => {
     async ({ Editor, search }) => {
       const onSave = setup(undefined, property, Editor);
       if (search) {
-        const input = screen.getByRole('textbox');
+        const input = screen.getByRole('combobox');
         fireEvent.input(input, { target: { value: 'research' } });
         await waitFor(() => expect(screen.queryByText('Alice')).toBeNull());
         await screen.findByText('Research assistant');
       }
       // Unsearched, Teammate sits between the viewer and the agent.
       for (let step = 0; step < (search ? 1 : 2); step++) {
-        fireEvent.keyDown(screen.getByRole('textbox'), {
+        fireEvent.keyDown(screen.getByRole('combobox'), {
           key: 'ArrowDown',
         });
       }
       // Confirming an IME candidate must not select the highlighted assignee.
       for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
         expect(
-          fireEvent.keyDown(screen.getByRole('textbox'), {
+          fireEvent.keyDown(screen.getByRole('combobox'), {
             key: 'Enter',
             ...composition,
           })
         ).toBe(true);
-        expect(screen.getByRole('textbox')).toHaveProperty(
+        expect(screen.getByRole('combobox')).toHaveProperty(
           'value',
           search ? 'research' : ''
         );
       }
-      fireEvent.keyDown(screen.getByRole('textbox'), {
+      fireEvent.keyDown(screen.getByRole('combobox'), {
         key: 'Enter',
       });
       fireEvent.click(
@@ -477,13 +541,8 @@ describe('assigning an agent through task and project properties', () => {
     async ({ selfFilter }) => {
       const onSave = setup(selfFilter);
       expect(screen.getByText('Alice')).toBeTruthy();
-      expect(screen.getByText('Agent')).toBeTruthy();
-      expect(
-        screen.queryByText(
-          'Agents assigned to this project automatically take on tasks created in or moved into it. Use a shared team agent for tasks added by teammates.'
-        ) !== null
-      ).toBe(selfFilter?.entityType === 'INITIATIVE');
-      fireEvent.input(screen.getByRole('textbox'), {
+      expect(screen.getByText('Agents')).toBeTruthy();
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'research' },
       });
       await waitFor(() => expect(screen.queryByText('Alice')).toBeNull());
@@ -540,11 +599,152 @@ describe('assigning an agent through task and project properties', () => {
     );
     expect(screen.getByText('Alice')).toBeTruthy();
     expect(screen.queryByText('Research assistant')).toBeNull();
+    expect(screen.queryByText('Agents')).toBeNull();
+  });
+});
+
+/** The assignee ids the first save wrote. */
+function savedIds(onSave: ReturnType<typeof setup>) {
+  const value = onSave.mock.calls[0]?.[1];
+  return value?.valueType === 'ENTITY'
+    ? value.refs?.map((ref) => ref.entity_id)
+    : undefined;
+}
+
+describe('the Agents section', () => {
+  const withAgent = (...agents: string[]): EntityProperty => ({
+    ...property,
+    value: [
+      { entity_id: userId, entity_type: 'USER' },
+      ...agents.map((id) => ({ entity_id: id, entity_type: 'USER' as const })),
+    ],
+  });
+  const task = { entityType: 'TASK' as const, blockId: 'task-id' };
+  const project = { entityType: 'INITIATIVE' as const, blockId: 'project-id' };
+
+  it('says what assigning an agent does, and what each agent would do', () => {
+    setup(task, withAgent(agentId));
     expect(
-      screen.queryByText(
-        'Agents assigned to this project automatically take on tasks created in or moved into it. Use a shared team agent for tasks added by teammates.'
+      screen.getByText(
+        'Agents start working as soon as you assign them, using your AI allowance.'
       )
-    ).toBeNull();
+    ).toBeTruthy();
+    expect(screen.getByText('Works automatically')).toBeTruthy();
+    expect(screen.getByText('Replaces Research assistant')).toBeTruthy();
+  });
+
+  it('replaces the assigned agent in one write that keeps the people', async () => {
+    const assigned = withAgent(agentId);
+    const onSave = setup(task, assigned);
+    fireEvent.click(screen.getByText('Bid assistant'));
+    expect(screen.getByText('Replaces Bid assistant')).toBeTruthy();
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0]?.[1]).toEqual({
+      valueType: 'ENTITY',
+      refs: [
+        { entity_id: userId, entity_type: 'USER' },
+        { entity_id: otherAgentId, entity_type: 'USER' },
+      ],
+    });
+  });
+
+  it('keeps a legacy pair of agents until another agent is picked', async () => {
+    const legacy = withAgent(agentId, otherAgentId);
+    const people = setup(task, legacy);
+    fireEvent.click(screen.getByText('Teammate'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(people).toHaveBeenCalledOnce());
+    expect(savedIds(people)).toEqual([
+      userId,
+      agentId,
+      otherAgentId,
+      'macro|teammate@example.com',
+    ]);
+    cleanup();
+
+    const onSave = setup(task, legacy);
+    fireEvent.click(screen.getByText('Research assistant'));
+    fireEvent.click(screen.getByText('Research assistant'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(savedIds(onSave)).toEqual([userId, agentId]);
+  });
+
+  it('starts at the first agent when opened from the agent pill', async () => {
+    const onSave = setup(task, property, EntityEditor, { section: 'agents' });
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter' });
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(savedIds(onSave)).toEqual([userId, agentId]);
+  });
+
+  it('lists agents alone when opened from Assign to agent', async () => {
+    const onSave = setup(task, property, EntityEditor, {
+      section: 'agents-only',
+    });
+    expect(screen.queryByText('People')).toBeNull();
+    expect(screen.queryByText('Alice')).toBeNull();
+    expect(screen.getByText('Research assistant')).toBeTruthy();
+    // A search finds agents, never people.
+    fireEvent.input(screen.getByRole('combobox'), {
+      target: { value: 'alice' },
+    });
+    await waitFor(() =>
+      expect(screen.getByText('No agents found')).toBeTruthy()
+    );
+    fireEvent.input(screen.getByRole('combobox'), {
+      target: { value: 'bid' },
+    });
+    await waitFor(() =>
+      expect(screen.queryByText('Research assistant')).toBeNull()
+    );
+    fireEvent.click(screen.getByText('Bid assistant'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    // The people already assigned stay.
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(savedIds(onSave)).toEqual([userId, otherAgentId]);
+  });
+
+  it('offers to create an agent only to someone with none of their own', () => {
+    setup(task);
+    expect(screen.queryByText('Create an agent')).toBeNull();
+    cleanup();
+
+    ownAgents.list = [];
+    setup(task);
+    fireEvent.click(screen.getByText('Create an agent'));
+    expect(agentSetups).toEqual([
+      { page: 'agents', params: { createAgentKind: 'agent' } },
+    ]);
+  });
+
+  it('asks before a project gets a new agent, and saves nothing when declined', async () => {
+    projectQuestion.answer = false;
+    const declined = setup(project);
+    fireEvent.click(screen.getByText('Research assistant'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() =>
+      expect(projectQuestion.asked).toEqual([
+        { projectId: 'project-id', after: [userId, agentId] },
+      ])
+    );
+    expect(declined).not.toHaveBeenCalled();
+    cleanup();
+
+    projectQuestion.answer = true;
+    const accepted = setup(project);
+    fireEvent.click(screen.getByText('Research assistant'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(accepted).toHaveBeenCalledOnce());
+  });
+
+  it('never asks about a task', async () => {
+    const onSave = setup(task);
+    fireEvent.click(screen.getByText('Research assistant'));
+    fireEvent.click(screen.getByText('Dismiss'));
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(projectQuestion.asked).toEqual([]);
   });
 });
 
@@ -566,7 +766,7 @@ describe('team-first assignees', () => {
       expect(row('Teammate')).toBeLessThan(row('Research assistant'));
 
       // "Research assistant | @research" holds t…e…a only as scattered letters.
-      fireEvent.input(screen.getByRole('textbox'), {
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'tea' },
       });
       await waitFor(() => expect(screen.queryByText('Alice')).toBeNull());
@@ -576,7 +776,7 @@ describe('team-first assignees', () => {
   );
 
   it.each([EntityEditor, EntitySheetEditor])(
-    'keeps agents past a full page of team members, and ahead of people they match better',
+    'keeps agents past a full page of team members, in their own section',
     async (Editor) => {
       team.members = [
         ...TEAM,
@@ -588,17 +788,14 @@ describe('team-first assignees', () => {
       setup(undefined, { ...property, value: null }, Editor);
       expect(screen.getByText('Research assistant')).toBeTruthy();
 
-      // Every person's address holds "res"; only the agent's name starts with it.
-      fireEvent.input(screen.getByRole('textbox'), {
+      // Every person's address holds "res"; the agent still has its section.
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'res' },
       });
       await waitFor(() => expect(screen.queryByText('Alice')).toBeNull());
       expect(
-        screen
-          .getByText('Research assistant')
-          .closest('[data-entity-index]')
-          ?.getAttribute('data-entity-index')
-      ).toBe('0');
+        screen.getByText('Research assistant').closest('[data-agent-section]')
+      ).not.toBeNull();
     }
   );
 
@@ -664,7 +861,7 @@ describe('team-first assignees', () => {
       const onSave = setup(undefined, assigned, Editor);
       fireEvent.click(screen.getByText('Outside'));
 
-      const input = screen.getByRole('textbox');
+      const input = screen.getByRole('combobox');
       fireEvent.input(input, { target: { value: 'outside' } });
       const option = await screen.findByText('Outside');
       fireEvent.click(option);
@@ -707,7 +904,7 @@ describe('team-first assignees', () => {
       });
       onSave.setEditorOpen(true);
 
-      const input = screen.getByRole('textbox');
+      const input = screen.getByRole('combobox');
       fireEvent.input(input, { target: { value: 'outside' } });
       const option = await screen.findByText('Outside');
       fireEvent.click(option);
@@ -739,7 +936,7 @@ describe('team-first assignees', () => {
     onSave.setProperty({ ...property, propertyId: 'saved-assignees' });
     onSave.setEditorOpen(true);
 
-    fireEvent.input(screen.getByRole('textbox'), {
+    fireEvent.input(screen.getByRole('combobox'), {
       target: { value: 'outside' },
     });
     await screen.findByText('No users found');
@@ -750,7 +947,7 @@ describe('team-first assignees', () => {
     'does not assign a non-team contact through search or Enter',
     async (Editor) => {
       const onSave = setup(undefined, property, Editor);
-      const input = screen.getByRole('textbox');
+      const input = screen.getByRole('combobox');
       expect(screen.getByText('Teammate')).toBeTruthy();
       expect(screen.queryByText('Outside')).toBeNull();
       fireEvent.input(input, { target: { value: 'outside' } });
@@ -804,7 +1001,7 @@ describe('assigning by a whole address', () => {
     async (Editor) => {
       accounts.set(freelancerId, 'Free Lancer');
       const onSave = setup(undefined, property, Editor);
-      fireEvent.input(screen.getByRole('textbox'), {
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: ' Freelancer@Example.com ' },
       });
       const option = await screen.findByText('Free Lancer');
@@ -830,7 +1027,7 @@ describe('assigning by a whole address', () => {
   it('assigns someone outside the team from the keyboard', async () => {
     accounts.set(freelancerId, 'Free Lancer');
     const onSave = setup({ entityType: 'TASK', blockId: 'task-id' });
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole('combobox');
     fireEvent.input(input, { target: { value: 'freelancer@example.com' } });
     await screen.findByText('Free Lancer');
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -853,7 +1050,7 @@ describe('assigning by a whole address', () => {
   it('finds no outsider by part of their address or their name', async () => {
     accounts.set(freelancerId, 'Free Lancer');
     setup();
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole('combobox');
     for (const text of ['freelancer@example', 'freelancer', 'Free Lancer']) {
       fireEvent.input(input, { target: { value: text } });
       await screen.findByText('No users found');
@@ -863,7 +1060,7 @@ describe('assigning by a whole address', () => {
 
   it('lists a teammate typed by address alone', async () => {
     setup();
-    fireEvent.input(screen.getByRole('textbox'), {
+    fireEvent.input(screen.getByRole('combobox'), {
       target: { value: 'teammate@example.com' },
     });
     await waitFor(() => expect(screen.queryByText('Alice')).toBeNull());
@@ -872,14 +1069,14 @@ describe('assigning by a whole address', () => {
   });
 
   it.each([EntityEditor, EntitySheetEditor])(
-    'invites an address without an account to an existing task instead of assigning it',
+    'invites an address without an account to an existing task and assigns it once Share reaches them',
     async (Editor) => {
       const onSave = setup(
         { entityType: 'TASK', blockId: 'task-id' },
         property,
         Editor
       );
-      fireEvent.input(screen.getByRole('textbox'), {
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'new@example.com' },
       });
       fireEvent.click(await screen.findByText('Invite new@example.com'));
@@ -893,8 +1090,31 @@ describe('assigning by a whole address', () => {
       // Closing its Share gives the property's pill focus back.
       inviteFocusReturns[0]?.();
       expect(onSave.restoreFocus).toHaveBeenCalledOnce();
+
+      inviteDeliveries[0]?.();
+      await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+      expect(savedIds(onSave)).toEqual([userId, 'macro|new@example.com']);
     }
   );
+
+  it('assigns an invited address once, under its lowercase id', async () => {
+    const onSave = setup({ entityType: 'TASK', blockId: 'task-id' });
+    fireEvent.input(screen.getByRole('combobox'), {
+      target: { value: 'New@Example.com' },
+    });
+    fireEvent.click(await screen.findByText('Invite new@example.com'));
+    await waitFor(() => expect(inviteDeliveries).toHaveLength(1));
+    onSave.setProperty({
+      ...property,
+      value: [
+        { entity_id: userId, entity_type: 'USER' },
+        { entity_id: 'macro|New@Example.com', entity_type: 'USER' },
+      ],
+    });
+    inviteDeliveries[0]?.();
+    await Promise.resolve();
+    expect(onSave).not.toHaveBeenCalled();
+  });
 
   it('invites from a sheet without applying the picks made before', async () => {
     const onSave = setup(
@@ -903,7 +1123,7 @@ describe('assigning by a whole address', () => {
       EntitySheetEditor
     );
     fireEvent.click(screen.getByText('Teammate'));
-    fireEvent.input(screen.getByRole('textbox'), {
+    fireEvent.input(screen.getByRole('combobox'), {
       target: { value: 'new@example.com' },
     });
     fireEvent.click(await screen.findByText('Invite new@example.com'));
@@ -916,7 +1136,7 @@ describe('assigning by a whole address', () => {
   it('drops a found person once the address names someone else', async () => {
     accounts.set(freelancerId, 'Free Lancer');
     setup();
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole('combobox');
     fireEvent.input(input, { target: { value: 'freelancer@example.com' } });
     await screen.findByText('Free Lancer');
     fireEvent.input(input, { target: { value: 'new@example.com' } });
@@ -927,7 +1147,7 @@ describe('assigning by a whole address', () => {
   it('says when an address could not be looked up, offering nothing to pick', async () => {
     failedLookups.add(freelancerId);
     const onSave = setup({ entityType: 'TASK', blockId: 'task-id' });
-    const input = screen.getByRole('textbox');
+    const input = screen.getByRole('combobox');
     fireEvent.input(input, { target: { value: 'freelancer@example.com' } });
     await screen.findByText('Couldn’t look up freelancer@example.com.');
     expect(screen.queryByText(/Invite/)).toBeNull();
@@ -946,7 +1166,7 @@ describe('assigning by a whole address', () => {
     'says an address has no account in $name, offering nothing to pick',
     async ({ selfFilter }) => {
       const onSave = setup(selfFilter);
-      const input = screen.getByRole('textbox');
+      const input = screen.getByRole('combobox');
       fireEvent.input(input, { target: { value: 'new@example.com' } });
       await screen.findByText(/new@example\.com isn’t on Macro yet/);
       expect(screen.queryByText(/Invite/)).toBeNull();
@@ -988,7 +1208,7 @@ describe('people outside your team', () => {
       expect(row(contractor)).toBeLessThan(row('Research assistant'));
       expect(headedRow()?.textContent).toContain(contractor);
 
-      fireEvent.input(screen.getByRole('textbox'), {
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'contr' },
       });
       await waitFor(() => expect(screen.queryByText('Teammate')).toBeNull());
@@ -1054,7 +1274,7 @@ describe('people outside your team', () => {
         Editor,
         { withPanel }
       );
-      const input = screen.getByRole('textbox');
+      const input = screen.getByRole('combobox');
       fireEvent.input(input, { target: { value: 'freelancer@example.com' } });
       await screen.findByText('Free Lancer');
       fireEvent.keyDown(input, { key: 'Enter' });
@@ -1199,7 +1419,7 @@ describe('assigning yourself', () => {
     async ({ Editor }) => {
       team.members = null;
       setup(undefined, unassigned, Editor);
-      fireEvent.input(screen.getByRole('textbox'), {
+      fireEvent.input(screen.getByRole('combobox'), {
         target: { value: 'ali' },
       });
       await waitFor(() =>
@@ -1228,7 +1448,7 @@ describe('people in a picker sheet', () => {
   it('drops the picks on Escape and saves them on Done', async () => {
     const dropped = setup(undefined, property, EntitySheetEditor);
     fireEvent.click(screen.getByText('Research assistant'));
-    fireEvent.keyDown(screen.getByRole('textbox'), {
+    fireEvent.keyDown(screen.getByRole('combobox'), {
       key: 'Escape',
     });
     expect(screen.queryByRole('dialog')).toBeNull();

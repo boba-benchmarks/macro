@@ -2,9 +2,14 @@ import { NIL_UUID } from '@app/features/next-soup/filters/filter-store';
 import { analytics } from '@app/lib/analytics';
 import { captureQueryAuthorization } from '@app/lib/urql-solid/authorization';
 import { fireAndForget } from '@core/util/fireAndForget';
-import { thrownResultErrorHasCode, throwOnErr } from '@core/util/result';
+import {
+  catchToResult,
+  ThrownResultError,
+  thrownResultErrorHasCode,
+  throwOnErr,
+} from '@core/util/result';
 import type { CrmCompanyEntity } from '@entity';
-import { Telemetry } from '@macro-inc/observability';
+import { Telemetry, type TraceContext } from '@macro-inc/observability';
 import { refreshActiveGraphqlSoupQueries } from '@queries/soup/graphql/active-queries';
 import { soupKeys } from '@queries/soup/keys';
 import { invalidateCachedCrmContacts } from '@service-storage/crm-contacts';
@@ -19,6 +24,7 @@ import {
 import {
   editGraphqlCrmCompanyDomain,
   renameGraphqlCrmCompany,
+  setGraphqlCrmCompanyLogo,
 } from '@service-storage/graphql-crm-edits';
 import {
   type Query,
@@ -29,9 +35,13 @@ import {
 } from '@tanstack/solid-query';
 import { type Accessor, createMemo } from 'solid-js';
 import type { CompanyImporter } from '../context/crm-sources';
-import type { CompanyDomainChange } from '../core/company';
+import {
+  type CompanyDomainChange,
+  CompanyDomainTakenError,
+} from '../core/company';
 import { contactCompanySummary } from '../core/contact';
 import { isCompanyContactsQuery } from './company-contacts';
+import { responseToEntity } from './company-entity';
 import {
   invalidateCrmCreateQueries,
   refreshCrmCompanyEditLists,
@@ -42,14 +52,16 @@ import type {
   CrmRecordDependencies,
 } from './dependencies';
 import { crmKeys } from './keys';
+import { inputCanIncludeCrm, inputCanIncludeCrmContacts } from './list-refresh';
+import { invalidatePipelineRecordQueries } from './pipeline-record-previews';
 import {
-  inputCanIncludeCrm,
-  inputCanIncludeCrmContacts,
-  inputReadsCompanyEmail,
-  inputReadsCrmEmail,
-} from './list-refresh';
+  hasRecordData,
+  readFailedRecordAgainOnOpen,
+} from './record-ready-gate';
+import { readRecord } from './record-refusal';
 import {
-  updateVisibilityDetails,
+  refreshVisibilityDetails,
+  showVisibilityChange,
   visibilityDetailsFilter,
   visibilityQueryFilter,
 } from './visibility-refresh';
@@ -64,8 +76,10 @@ function companyQueryOptions(deps: CrmRecordDependencies, companyId: string) {
         throw new Error('company id is required to fetch company');
       }
       const canCache = captureQueryAuthorization();
-      const company = await throwOnErr(() =>
-        deps.storage.getCompany({ companyId, includeContacts: false })
+      const company = await readRecord(deps, () =>
+        throwOnErr(() =>
+          deps.storage.getCompany({ companyId, includeContacts: false })
+        )
       );
       // A merged company's id answers with the company it was merged into,
       // which its view then opens under that company's own id.
@@ -104,55 +118,47 @@ export function useCompanyQuery(
   deps: CrmRecordDependencies,
   companyId: Accessor<string>
 ) {
+  readFailedRecordAgainOnOpen(
+    deps.client,
+    () => crmKeys.company(companyId()).queryKey
+  );
   const query = useQuery(
     () => companyQueryOptions(deps, companyId()),
     () => deps.client
   );
 
   const company = createMemo<CrmCompanyEntity | undefined>(() => {
-    const data = query.isSuccess ? query.data : undefined;
-    if (!data) return undefined;
-    return responseToEntity(data);
+    if (!hasRecordData(query)) return undefined;
+    return responseToEntity(query.data);
   });
 
   return { query, company };
 }
 
-function responseToEntity(response: CrmCompanyResponse): CrmCompanyEntity {
-  return {
-    type: 'crm_company',
-    id: response.id,
-    // CrmCompanyEntity.name is a required string; the wire schema's
-    // primary-directory `name` is nullable. Fall back to the primary
-    // domain (or empty) so consumers don't have to special-case.
-    name: response.name ?? response.domains[0]?.domain ?? '',
-    // Companies are team-owned, not user-owned; the team id fills the
-    // ownerId slot (matching the soup/search mappers in transform-utils).
-    ownerId: response.teamId,
-    createdAt: response.createdAt,
-    updatedAt: response.updatedAt,
-    teamId: response.teamId,
-    description: response.description ?? undefined,
-    emailSync: response.emailSync,
-    hidden: response.hidden,
-    domains: response.domains.map((d) => ({
-      id: d.id,
-      companyId: d.companyId,
-      domain: d.domain,
-      createdAt: d.createdAt,
-    })),
-  };
-}
-
-/** The email domains of the cached company; none when it isn't loaded. */
-function companyDomains(
-  deps: CrmRecordDependencies,
-  companyId: string
-): string[] {
-  const company = deps.client.getQueryData<CrmCompanyResponse>(
-    crmKeys.company(companyId).queryKey
-  );
-  return company?.domains.map((d) => d.domain) ?? [];
+/**
+ * A create refused for its domain, as a {@link CompanyDomainTakenError} that
+ * names the company holding it when the person can see that company. The
+ * server gives every holder the same refusal, so the name comes from the
+ * by-domain lookup, which answers only for a company the person can see.
+ */
+async function namedDomainRefusal(
+  storage: CrmCreateDependencies['storage'],
+  domain: string | undefined,
+  error: unknown
+): Promise<unknown> {
+  if (!domain || !thrownResultErrorHasCode(error, 'CONFLICT')) return error;
+  return Telemetry.span('crm.company_create.domain_holder', async (span) => {
+    const found = await storage.getCompanyByDomain({ domain });
+    if (found.isErr()) {
+      span.setAttr('crm.domain_holder', 'unknown');
+      return error;
+    }
+    const holder = found.value.company;
+    span.setAttr('crm.domain_holder', holder ? 'visible' : 'hidden');
+    return new CompanyDomainTakenError(
+      holder ? holder.name?.trim() || domain : undefined
+    );
+  });
 }
 
 /** Creates a company and hands its Soup effects to the GraphQL cache. */
@@ -165,7 +171,11 @@ export function useCreateCompanyMutation(
       networkMode: 'always',
       onMutate: () => captureQueryAuthorization(),
       mutationFn: (input: { name: string; domain?: string }) =>
-        createGraphqlCrmCompany(input, allowQueue ? 'queue' : 'direct'),
+        createGraphqlCrmCompany(input, allowQueue ? 'queue' : 'direct').catch(
+          async (error: unknown) => {
+            throw await namedDomainRefusal(deps.storage, input.domain, error);
+          }
+        ),
       onSuccess: (record, _variables, canCache) => {
         if (record.queued) return;
         analytics.track('crm_company_created', { companyId: record.id });
@@ -241,6 +251,34 @@ export function useCreateContactMutation(
   );
 }
 
+/** Publish the server's authorized company row through the normal GraphQL effects. */
+export function useSetCompanyLogoMutation(
+  deps: CrmCreateDependencies,
+  uploadImage: (file: File) => Promise<string>
+) {
+  return useMutation(
+    () => ({
+      scope: { id: 'crm-company-logo-edits' },
+      mutationFn: async (input: { companyId: string; file: File | null }) => {
+        const canCache = captureQueryAuthorization();
+        const fileId = input.file ? await uploadImage(input.file) : null;
+        if (!canCache()) throw new Error('Your company access changed');
+        return setGraphqlCrmCompanyLogo({ companyId: input.companyId, fileId });
+      },
+      onSuccess: async (outcome, { companyId }) => {
+        await Promise.all([
+          deps.client.invalidateQueries({
+            queryKey: crmKeys.company(companyId).queryKey,
+          }),
+          invalidateCrmCreateQueries(deps.client, 'company'),
+          refreshCrmCompanyEditLists(deps.hasLiveCache(), outcome),
+        ]);
+      },
+    }),
+    () => deps.client
+  );
+}
+
 /**
  * Renames a company and applies the returned Soup row. The name is a
  * team-scoped override (`crm_companies.custom_name`) that read paths resolve
@@ -308,7 +346,7 @@ export function useSetCompanyNameMutation(deps: CrmCreateDependencies) {
       },
       onSuccess: (_data, { companyId }) =>
         refreshContactDetailsOfCompany(deps.client, companyId),
-      onSettled: async (outcome, _err, { companyId }, context) => {
+      onSettled: async (outcome, err, { companyId }, context) => {
         if (!context?.canCache()) return;
         await invalidateCachedCrmContacts();
         return Promise.all([
@@ -316,6 +354,12 @@ export function useSetCompanyNameMutation(deps: CrmCreateDependencies) {
             queryKey: crmKeys.company(companyId).queryKey,
           }),
           deps.client.invalidateQueries({ queryKey: soupKeys._def }),
+          !err &&
+            invalidatePipelineRecordQueries(
+              deps.client,
+              [companyId],
+              context.canCache
+            ),
           outcome && refreshCrmCompanyEditLists(deps.hasLiveCache(), outcome),
         ]);
       },
@@ -327,7 +371,8 @@ export function useSetCompanyNameMutation(deps: CrmCreateDependencies) {
 /**
  * Adds or removes a company domain and applies the returned Soup row. The server never changes the company's name
  * or primary domain, so the answer replaces only the domain list of the
- * cached company. Which of the company's contacts are on its domains changes
+ * cached company, then refreshes its server-computed email blocking status.
+ * Which of the company's contacts are on its domains changes
  * with it, so their details and the company's Team list refresh, and soup
  * refreshes the domains Customers listings show. Failures worth surfacing:
  * 409 when another company has the domain (its name in the error message),
@@ -388,18 +433,18 @@ async function editCompanyDomain(
         queryKey,
         (current) => current && { ...current, domains }
       );
-    } else {
-      // Replay publishes the Soup row. Mark the legacy detail stale so its
-      // next ordinary read can pick up the full domain records.
-      await deps.client.invalidateQueries({ queryKey, refetchType: 'none' });
     }
+    // Both direct and replayed writes have committed by here. Domain changes
+    // can change email blocking, which only the full company detail returns.
     await span.span('crm.company_domain_edit.refresh', () =>
       Promise.all([
+        deps.client.invalidateQueries({ queryKey }),
         refreshContactDetailsOfCompany(deps.client, companyId),
         deps.client.invalidateQueries({
           queryKey: crmKeys.companyContacts(companyId).queryKey,
         }),
         deps.client.invalidateQueries({ queryKey: soupKeys._def }),
+        invalidatePipelineRecordQueries(deps.client, [companyId], canCache),
         refreshCrmCompanyEditLists(deps.hasLiveCache(), outcome),
       ])
     );
@@ -460,10 +505,38 @@ function contactOfCompany(data: unknown, companyId: string): boolean {
   );
 }
 
+function readCompanyRoster(deps: CrmRecordDependencies, companyId: string) {
+  return catchToResult(() =>
+    throwOnErr(() => deps.storage.getCompany({ companyId }))
+  );
+}
+
+/**
+ * The company read alongside its archive or restore, so a page closed before it
+ * answers can't hold the write back; a failed read is tried once more after.
+ */
+async function companyRoster(
+  deps: CrmRecordDependencies,
+  companyId: string,
+  read: ReturnType<typeof readCompanyRoster>,
+  trace: TraceContext
+) {
+  const first = await read;
+  if (first.isOk()) return first;
+  return trace.run(() => readCompanyRoster(deps, companyId));
+}
+
+/**
+ * The newest archive or restore of each company. Its people are committed
+ * after the change settles, so an older change whose company read answers
+ * late leaves them, and the reads that follow, to the newer one.
+ */
+const latestCompanyVisibilityChange = new Map<string, symbol>();
+
 /**
  * Toggles `crm_companies.hidden` via `PUT /crm/companies/{id}/hidden`. Hiding
- * also disables `email_sync` and soft-hides the company's contacts; un-hide
- * restores contacts and sync unless a company domain is team-blocked.
+ * disables email sharing and soft-hides the company's contacts; un-hide
+ * restores contacts and uses the server's archive-aware email eligibility.
  * Invalidates soup (the company drops out of / returns to the listings) and the
  * company detail query so an open panel reflects the new hidden/email-sync state.
  */
@@ -481,83 +554,133 @@ export function useSetCompanyHiddenMutation(deps: CrmRecordDependencies) {
           span.setAttr('crm.record_type', 'company');
           span.setAttr('crm.record_id', companyId);
           span.setAttr('crm.hidden', hidden);
+          const attempt = Symbol(companyId);
+          latestCompanyVisibilityChange.set(companyId, attempt);
+          const isLatest = () =>
+            latestCompanyVisibilityChange.get(companyId) === attempt;
+          const release = () => {
+            if (isLatest()) latestCompanyVisibilityChange.delete(companyId);
+          };
           try {
             const cacheWrite = prepareCrmVisibilityWrite();
             // The write returns no affected contact IDs. A stale or empty roster
-            // would leave cascaded contacts eligible in normalized search.
-            const company = await throwOnErr(() =>
-              deps.storage.getCompany({ companyId })
-            );
-            if (!cacheWrite.isCurrent()) throw new Error('Session changed');
+            // would leave cascaded contacts eligible in normalized search, so
+            // the cached one stands in only when the fresh one can't be read.
+            const rosterRead = readCompanyRoster(deps, companyId);
             const result = await span.run(() =>
               throwOnErr(() =>
                 deps.storage.setCompanyHidden({ companyId, hidden })
               )
             );
-            if (!cacheWrite.isCurrent()) return result;
-            await span.span(
+            if (!cacheWrite.isCurrent()) {
+              release();
+              return result;
+            }
+            const cachedCompany = deps.client.getQueryData<CrmCompanyResponse>(
+              crmKeys.company(companyId).queryKey
+            );
+            const patched = await showVisibilityChange(
+              span,
+              deps.client,
+              { kind: 'company', id: companyId, hidden },
+              () => cacheWrite.commit({ companyId, contactIds: [], hidden }),
+              cacheWrite.isCurrent
+            );
+            // The company shows the change, so the confirmation can close
+            // while its people and the lists that hold it read again.
+            const refreshing = span.span(
               'crm.visibility_change.refresh',
               async (refresh) => {
                 try {
+                  const roster = await companyRoster(
+                    deps,
+                    companyId,
+                    rosterRead,
+                    refresh
+                  );
+                  refresh.setAttr(
+                    'crm.visibility.roster',
+                    roster.isOk() ? 'read' : 'failed'
+                  );
+                  if (!isLatest()) {
+                    refresh.setAttr('crm.visibility.superseded', true);
+                    return;
+                  }
+                  const company = roster.isOk() ? roster.value : cachedCompany;
                   const change = {
                     kind: 'company' as const,
                     id: companyId,
                     hidden,
-                    teamId: company.teamId,
+                    teamId: company?.teamId,
                   };
-                  const writes = await Promise.allSettled([
-                    cacheWrite.commit({
-                      companyId,
-                      // Both ways the server sets every contact of the company,
-                      // including ones hidden on their own.
-                      contactIds: company.contacts.map((contact) => contact.id),
-                      hidden,
-                    }),
-                    updateVisibilityDetails(
-                      deps.client,
-                      change,
-                      cacheWrite.isCurrent
-                    ),
-                  ]);
+                  // Both ways the server sets every contact of the company,
+                  // including ones hidden on their own.
+                  const contactIds =
+                    company?.contacts.map((contact) => contact.id) ?? [];
+                  const writes = await refresh.run(() =>
+                    Promise.allSettled([
+                      contactIds.length > 0 &&
+                        cacheWrite.commit({ contactIds, hidden }),
+                      refreshVisibilityDetails(
+                        deps.client,
+                        change,
+                        patched,
+                        cacheWrite.isCurrent
+                      ),
+                    ])
+                  );
                   if (!cacheWrite.isCurrent()) return;
-                  const reads = await Promise.allSettled([
-                    !hidden &&
-                      cacheWrite.refreshCompanyDeals(companyId, refresh),
-                    // A restore re-reads maintained lists too: restored
-                    // records may be missing from the cache.
-                    refreshActiveGraphqlSoupQueries({
-                      where: (input) =>
-                        inputCanIncludeCrm(input) &&
-                        !inputCanIncludeCrmContacts(input),
-                      unmaintainedOnly: hidden,
-                    }),
-                    // Both ways contact lists read again: a hidden contact
-                    // can hand its email to another the cache cannot vouch
-                    // for, as an email edit can.
-                    refreshActiveGraphqlSoupQueries({
-                      where: inputCanIncludeCrmContacts,
-                    }),
-                    deps.client.invalidateQueries({
-                      predicate: visibilityQueryFilter(change),
-                    }),
-                    deps.client.invalidateQueries({
-                      predicate: visibilityDetailsFilter(change),
-                      // Confirmed visibility is already patched.
-                      refetchType: 'none',
-                    }),
-                    deps.client.refetchQueries({
-                      type: 'active',
-                      predicate: (query) =>
-                        visibilityDetailsFilter(change)(query) &&
-                        (query.state.data === undefined ||
-                          // Restore also changes sync eligibility. Re-read open
-                          // record details, but not every loaded contact page.
-                          (!hidden && !isCompanyContactsQuery(query.queryKey))),
-                    }),
-                  ]);
+                  const reads = await refresh.run(() =>
+                    Promise.allSettled([
+                      !hidden &&
+                        cacheWrite.refreshCompanyDeals(companyId, refresh),
+                      // A restore re-reads maintained lists too: restored
+                      // records may be missing from the cache.
+                      refreshActiveGraphqlSoupQueries({
+                        where: (input) =>
+                          inputCanIncludeCrm(input) &&
+                          !inputCanIncludeCrmContacts(input),
+                        unmaintainedOnly: hidden,
+                      }),
+                      // Both ways contact lists read again: a hidden contact
+                      // can hand its email to another the cache cannot vouch
+                      // for, as an email edit can.
+                      refreshActiveGraphqlSoupQueries({
+                        where: inputCanIncludeCrmContacts,
+                      }),
+                      deps.client.invalidateQueries({
+                        predicate: visibilityQueryFilter(change),
+                      }),
+                      deps.client.invalidateQueries({
+                        predicate: visibilityDetailsFilter(change),
+                        // Confirmed visibility is already patched.
+                        refetchType: 'none',
+                      }),
+                      deps.client.refetchQueries({
+                        type: 'active',
+                        predicate: (query) =>
+                          visibilityDetailsFilter(change)(query) &&
+                          (query.state.data === undefined ||
+                            // The tab the change fills holds none of the people
+                            // it brings: Archived on an archive, and on a restore
+                            // Visible, which also gets people archived on their own.
+                            isCompanyContactsQuery(
+                              query.queryKey,
+                              companyId,
+                              hidden
+                            ) ||
+                            // Restore also changes sync eligibility. Re-read open
+                            // record details, but not every loaded contact page.
+                            (!hidden &&
+                              !isCompanyContactsQuery(query.queryKey))),
+                      }),
+                    ])
+                  );
                   const errors = [...writes, ...reads].flatMap((result) =>
                     result.status === 'rejected' ? [result.reason] : []
                   );
+                  if (roster.isErr())
+                    errors.push(new ThrownResultError(roster.error));
                   if (errors.length)
                     throw new AggregateError(
                       errors,
@@ -566,60 +689,21 @@ export function useSetCompanyHiddenMutation(deps: CrmRecordDependencies) {
                 } catch (error) {
                   refresh.error('Company visibility refresh failed');
                   Telemetry.error(error);
+                } finally {
+                  release();
                 }
               }
             );
+            fireAndForget(refreshing, 'crm.visibility_change.refresh');
             span.setAttr('crm.visibility.outcome', 'success');
             return result;
           } catch (error) {
+            release();
             span.setAttr('crm.visibility.outcome', 'error');
             span.error('Company visibility update failed');
             throw error;
           }
         }),
-    }),
-    () => deps.client
-  );
-}
-
-/**
- * Toggles `crm_companies.email_sync` via `PUT /crm/companies/{id}/email-sync`.
- * Blocks ingestion and CRM email visibility for the company's domains while
- * preserving its records. Re-enabling schedules a backfill for consenting
- * contributors.
- */
-export function useSetEmailSyncMutation(deps: CrmRecordDependencies) {
-  return useMutation(
-    () => ({
-      mutationFn: ({
-        companyId,
-        emailSync,
-      }: {
-        companyId: string;
-        emailSync: boolean;
-      }) =>
-        throwOnErr(() => deps.storage.setEmailSync({ companyId, emailSync })),
-      // Return the refresh promise so the mutation stays pending until the
-      // refetches resolve — the company entity, empty-state message, and
-      // emails list flip in one beat. Soup carries the team-wide email
-      // visibility change; the company detail query backs the panel's
-      // `emailSync` empty-state text.
-      onSuccess: (_data, { companyId }) => {
-        const domains = companyDomains(deps, companyId);
-        return Promise.all([
-          deps.client.invalidateQueries({ queryKey: soupKeys._def }),
-          // The server changes which email the company's lists may show.
-          refreshActiveGraphqlSoupQueries({
-            where: (input) =>
-              inputCanIncludeCrm(input) ||
-              inputReadsCrmEmail(input) ||
-              inputReadsCompanyEmail(input, domains),
-          }),
-          deps.client.invalidateQueries({
-            queryKey: crmKeys.company(companyId).queryKey,
-          }),
-        ]);
-      },
     }),
     () => deps.client
   );

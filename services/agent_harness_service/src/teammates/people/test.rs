@@ -390,6 +390,13 @@ impl TeamAgentManagers for ManagedByOwner {
             TeamAgentManager::NotATeammate
         })
     }
+
+    async fn managed_by(
+        &self,
+        _manager: &MacroUserIdStr<'_>,
+    ) -> Result<Vec<MacroUserIdStr<'static>>, NeverFails> {
+        Ok(Vec::new())
+    }
 }
 
 /// Nobody else is on the team.
@@ -440,6 +447,7 @@ impl macro_authorization_core::ports::JwtValidator for Sessions {
                 agent_id: None,
                 agent_via: None,
                 routine_id: None,
+                artifact_id: None,
                 user_id: OWNER.to_owned(),
                 fusion_user_id: "fusion".to_owned(),
                 permissions: None,
@@ -456,8 +464,8 @@ fn owners_routes(guest: GuestPeople) -> axum::Router {
     flags.set(
         MacroUserIdStr::parse_from_str(OWNER).unwrap().into_owned(),
         Ok(FlagSnapshot::new([
-            (TEAMMATE_PEOPLE_FLAG.to_owned(), FlagValue::Boolean(true)),
-            (AGENT_TEAMMATES_FLAG.to_owned(), FlagValue::Boolean(true)),
+            (TEAMMATE_PEOPLE_FLAG.into(), FlagValue::Boolean(true)),
+            (AGENT_TEAMMATES_FLAG.into(), FlagValue::Boolean(true)),
         ])),
     );
     let mut creators = FakeAgentCreators::default();

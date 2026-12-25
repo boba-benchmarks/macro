@@ -13,6 +13,7 @@ import type { NamedSubType } from '@entity';
 import EyeSlash from '@icon/system/regular/eye-slash.svg';
 import TrashSimple from '@icon/system/regular/trash-simple.svg';
 import { SYSTEM_PROPERTY_IDS } from '@property/identifiers';
+import { getSelectedTaskStatus } from '@property/utils/typeGuards';
 import {
   enqueuePreviewWakeup,
   type ItemEntity,
@@ -33,6 +34,7 @@ import {
   Show,
   Suspense,
   Switch,
+  splitProps,
 } from 'solid-js';
 import { PopupPreview } from './DocumentPreview';
 import {
@@ -40,8 +42,9 @@ import {
   type EntityIconProps,
   getPreviewItemIconType,
 } from './EntityIcon';
+import { ICON_SIZE_CLASSES } from './entity-icon-sizes';
 import { HoverCard } from './HoverCard';
-import { TaskStatusIcon } from './TaskStatusIcon';
+import { resolveTaskStatusColor, TaskStatusIcon } from './TaskStatusIcon';
 
 export function useItemPreviewData(
   entity: Accessor<ItemEntity>,
@@ -112,6 +115,7 @@ export function useItemPreviewData(
   const ItemEntityIcon = (
     localProps?: Partial<Omit<ComponentProps<typeof EntityIcon>, 'targetType'>>
   ) => {
+    const [layout, iconProps] = splitProps(localProps ?? {}, ['size', 'class']);
     const statusId = () => {
       const preview = item();
       if (!isAccessiblePreviewItem(preview) || preview.type !== 'document')
@@ -120,9 +124,7 @@ export function useItemPreviewData(
         (property) =>
           property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS
       );
-      return property?.valueType === 'SELECT_STRING'
-        ? property.value?.[0]
-        : undefined;
+      return property ? getSelectedTaskStatus(property) : undefined;
     };
     const completed = () => {
       const preview = item();
@@ -131,12 +133,32 @@ export function useItemPreviewData(
         ? preview.subType.is_completed
         : undefined;
     };
+    const blocked = () => {
+      const preview = item();
+      return isAccessiblePreviewItem(preview) && preview.type === 'document'
+        ? preview.documentMetadata?.isBlocked
+        : undefined;
+    };
     return (
       <Show
         when={targetType() === 'task'}
         fallback={
           <EntityIcon
             targetType={targetType()}
+            iconUrl={(() => {
+              const preview = item();
+              return isAccessiblePreviewItem(preview) &&
+                preview.type === 'crm_company'
+                ? preview.iconUrl
+                : undefined;
+            })()}
+            customLogoFileId={(() => {
+              const preview = item();
+              return isAccessiblePreviewItem(preview) &&
+                preview.type === 'crm_company'
+                ? preview.customLogoFileId
+                : undefined;
+            })()}
             appearance={
               isAccessiblePreviewItem(item()) &&
               supportsEntityAppearance(item())
@@ -147,11 +169,25 @@ export function useItemPreviewData(
           />
         }
       >
-        <TaskStatusIcon
-          {...localProps}
-          statusId={statusId()}
-          completed={completed()}
-        />
+        <span
+          class={cn(
+            ICON_SIZE_CLASSES[layout.size ?? 'xs'],
+            iconProps.theme === 'monochrome'
+              ? 'text-current'
+              : resolveTaskStatusColor(statusId(), completed()),
+            layout.class,
+            'overflow-visible'
+          )}
+        >
+          <TaskStatusIcon
+            {...iconProps}
+            size="fill"
+            theme="monochrome"
+            status={statusId()}
+            completed={completed()}
+            blocked={blocked()}
+          />
+        </span>
       </Show>
     );
   };

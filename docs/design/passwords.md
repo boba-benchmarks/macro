@@ -80,12 +80,15 @@ must enforce that bound and synchronized clocks with JWT leeway disabled.
 
 ## Team ownership and deletion
 
-Items belong to the team; `Record.user_id` records the immutable creator. New items
-include a team Edit grant unless `private=true`. Updates preserve grants; sharing
-replaces grants explicitly. Current human team administrators can view, edit,
+Items belong to the team; `Record.user_id` records the immutable creator. New human items
+include a team Edit grant unless `private=true`. Items created by an agent teammate receive
+only an Edit grant for the agent's owner (`GranteeKind::User`) and the revocable creator
+Agent Edit grant — never a default team grant — and the agent's owner may manage them
+(share, delete, and review agent access) alongside team administrators. Updates preserve
+grants; sharing replaces grants explicitly. Current human team administrators can view, edit,
 delete and change access to private items after their creator leaves. `canManage`,
 `canEdit` and `sharedWithTeam` are actor-specific response fields, never stored
-authority. `canEdit` reflects current edit grants or administrator access; a view-only
+authority. `canEdit` reflects current edit grants, management rights, or administrator access; a view-only
 recipient can reveal/copy but cannot edit fields or verification-code enrollment.
 Edit recipients can edit without creator/administrator grant-management privileges.
 Private means no team grant; direct recipients and administrators may retain access.
@@ -103,7 +106,18 @@ first create cannot race the proof. If data appears under that lease, release it
 before DSS takes the same lease for namespace purge. Any retained item or tombstone requires
 the trusted internal team purge, independent of user rollout. Absent provider
 configuration or failed purge blocks ordinary team cleanup. Namespace erasure precedes metadata purge; incomplete
-erasure retains retry identities and the closed-team fence.
+erasure retains retry identities and the closed-team fence. A finished purge
+records `purged_at` on the fence, so a retried team deletion (a later deletion
+step failed) returns at once without the provider; a closed team never requests
+a new setup, so no write recreates a namespace after the purge.
+A vault whose automatic setup never finished and that holds no item, intent or
+verification-code seed is the exception: purge asks the provisioner whether the
+setup created a namespace and erases it if so, but when the provisioner cannot
+answer it closes the fence and deletes the metadata anyway (`passwords.team.purge`
+outcome `namespace_unverified`). A namespace such a setup created partly stays
+at the provider, holding no values: it is the `team-<id>` namespace of a team
+whose closed-team fence outlives its `team` row, and the lifecycle role setup
+writes first can still erase it.
 
 Human admission evaluates `enable-passwords-v1` for the authenticated user through
 the shared strict feature_flags transport, matching frontend discovery. Disabled,
@@ -127,7 +141,9 @@ the namespace from the authenticated team's identity, never a caller-supplied
 provider path. The bootstrap script provisions mounts and JWT roles idempotently.
 
 Macro-issued JWTs use a dedicated audience, short expiry, and a team claim bound
-by the namespace's JWT role. Value-role policy allows only the required KV/TOTP
+by the namespace's JWT role. They are ES256, signed by an asymmetric KMS key
+only the document storage service's role may use; no private signing key exists
+outside KMS, and the JWT mounts trust only its public key. Value-role policy allows only the required KV/TOTP
 paths; the separate lifecycle role permits exact-team namespace read/delete.
 The service reuses each team's value-role token in memory until 20 seconds before
 its lease ends (never trusting a lease beyond 60 seconds), logging in once per team
@@ -140,7 +156,7 @@ to the browser or use it for hosted runtime requests. That identity's root
 policy (`openbao-provisioner`) may create `team-*` namespaces and their pinned
 mounts, keys, policy and roles, but cannot read values, delete, or write root
 policies. DSS holds it: its provisioner logs in at `macro-provisioner` with a
-JWT from the Passwords signing key. A team's first write asks it to create what
+JWT from the same KMS signing key as its team logins. A team's first write asks it to create what
 is missing; a namespace that existed and vanished is recorded for recovery, never
 recreated (`crates/passwords/passwords` AGENTS.md). Agents may become typed
 grantees later, but v1 exposes no agent tool, requests, approvals, or agent UI.
@@ -228,7 +244,7 @@ server mode with single-node integrated Raft on a named Compose volume per insta
 Startup initializes a new vault once and unseals it automatically using a generated
 32-byte static seal key. Raft storage, the seal key, and bootstrap credentials
 live together on the local volume and stay outside git; application services
-receive only their JWT signing identity. Container and stack restarts
+receive only the alias of their LocalStack JWT signing key. Container and stack restarts
 preserve values, history, TOTP seeds, namespaces, and JWT configuration. The
 [local bootstrap](../../infra/local/openbao/README.md) provisions each team
 idempotently without replacing stored values. Keep the vault volume and its seal

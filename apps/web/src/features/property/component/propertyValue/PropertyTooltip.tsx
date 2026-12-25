@@ -1,5 +1,7 @@
-import { UserIcon } from '@core/component/UserIcon';
+import { t } from '@app/lib/i18n';
+import { ProxiedImage } from '@core/component/ProxiedImage';
 import { useUnfurl } from '@core/signal/unfurl';
+import { hasNoAccount, tryMacroId } from '@core/user';
 import ProjectIcon from '@icon/system/regular/cube.svg';
 import LinkIcon from '@icon/system/regular/link.svg';
 import { usePropertyEntityDisplay } from '@property/hooks';
@@ -20,7 +22,6 @@ import {
   hasValue as propertyHasValue,
 } from '@property/utils';
 import type { EntityReference } from '@service-properties/generated/schemas/entityReference';
-import { proxyResource } from '@service-unfurl/client';
 import {
   children,
   createSignal,
@@ -31,12 +32,23 @@ import {
   Show,
   Switch,
 } from 'solid-js';
+import { AssigneeAvatar } from '../../agent-assignee/AgentPortrait';
+import type { DependencyMember } from '../../core/task-dependencies';
+import {
+  propertyDisplayName,
+  propertyNameInSentence,
+} from '../../utils/system-labels';
 import { EntityDisplayName } from '../EntityDisplayName';
+import { TaskReference } from '../TaskReference';
 import { PropertyValueIcon } from './PropertyValueIcon';
 
 type PropertyTooltipProps = ParentProps<{
   property: Property;
   trailingAction?: JSX.Element;
+  /** The text the pill shows in place of the value, such as a date range. */
+  valueText?: string;
+  icon?: JSX.Element;
+  taskMembers?: readonly DependencyMember[];
 }>;
 
 /**
@@ -48,6 +60,8 @@ export const PropertyTooltip = (props: PropertyTooltipProps): JSX.Element => {
     <TooltipWrapper
       property={props.property}
       trailingAction={props.trailingAction}
+      valueText={props.valueText}
+      icon={props.icon}
     >
       <Switch>
         <Match when={isStringProperty(props.property) && props.property}>
@@ -69,7 +83,12 @@ export const PropertyTooltip = (props: PropertyTooltipProps): JSX.Element => {
           {(property) => <SelectTooltipContent property={property()} />}
         </Match>
         <Match when={isEntityProperty(props.property) && props.property}>
-          {(property) => <EntityTooltipContent property={property()} />}
+          {(property) => (
+            <EntityTooltipContent
+              property={property()}
+              taskMembers={props.taskMembers}
+            />
+          )}
         </Match>
         <Match when={isLinkProperty(props.property) && props.property}>
           {(property) => <LinkTooltipContent property={property()} />}
@@ -95,7 +114,11 @@ const TooltipWrapper = (props: PropertyTooltipProps) => {
       when={hasValue()}
       fallback={
         <div class="flex min-w-0 items-center gap-4">
-          <div class="text-xs">No {props.property.displayName} set</div>
+          <div class="text-xs">
+            {t('taskProperties.noValueSet', {
+              property: propertyNameInSentence(props.property),
+            })}
+          </div>
           {trailingAction()}
         </div>
       }
@@ -114,17 +137,26 @@ const TooltipWrapper = (props: PropertyTooltipProps) => {
         >
           <div class="flex min-w-0 items-center gap-2 text-ink-muted">
             <Show
-              when={isProject()}
+              when={props.icon}
               fallback={
-                <PropertyDataTypeIcon
-                  property={props.property}
-                  class="size-3.5 shrink-0 text-ink-muted"
-                />
+                <Show
+                  when={isProject()}
+                  fallback={
+                    <PropertyDataTypeIcon
+                      property={props.property}
+                      class="size-3.5 shrink-0 text-ink-muted"
+                    />
+                  }
+                >
+                  <ProjectIcon class="size-3.5 shrink-0" />
+                </Show>
               }
             >
-              <ProjectIcon class="size-3.5 shrink-0" />
+              {props.icon}
             </Show>
-            <span class="min-w-0 text-xs">{props.property.displayName}</span>
+            <span class="min-w-0 text-xs">
+              {propertyDisplayName(props.property)}
+            </span>
           </div>
           <Show when={stacked() && trailingAction.toArray().length > 0}>
             <div class="ml-auto shrink-0">{trailingAction()}</div>
@@ -248,6 +280,7 @@ const SelectValueIcon = (props: {
 
 const EntityTooltipContent = (props: {
   property: Property & { valueType: 'ENTITY' };
+  taskMembers?: readonly DependencyMember[];
 }) => {
   const entities = () => props.property.value ?? [];
   const isUserType = () => props.property.specificEntityType === 'USER';
@@ -259,6 +292,21 @@ const EntityTooltipContent = (props: {
           <div class="flex flex-col gap-1.5">
             <For each={entities()}>
               {(entity) => <UserEntityItem entity={entity} />}
+            </For>
+          </div>
+        </Match>
+        <Match when={props.property.specificEntityType === 'TASK'}>
+          <div class="flex w-full flex-col gap-1.5">
+            <For
+              each={
+                props.taskMembers ??
+                entities().map((entity) => ({
+                  id: entity.entity_id,
+                  visible: true,
+                }))
+              }
+            >
+              {(member) => <TaskReference {...member} size={16} link />}
             </For>
           </div>
         </Match>
@@ -301,9 +349,16 @@ const UserEntityItem = (props: { entity: EntityReference }) => {
   return (
     <ValueContainer>
       <div class="size-4 rounded-full overflow-hidden shrink-0">
-        <UserIcon id={props.entity.entity_id} isDeleted={false} size="fill" />
+        <AssigneeAvatar
+          id={props.entity.entity_id}
+          isDeleted={false}
+          size="fill"
+        />
       </div>
       <span class="min-w-0 truncate max-w-37.5">{name()}</span>
+      <Show when={hasNoAccount(tryMacroId(props.entity.entity_id))}>
+        <span class="shrink-0 text-ink-muted">{t('viewMenus.invited')}</span>
+      </Show>
     </ValueContainer>
   );
 };
@@ -335,7 +390,7 @@ const LinkValuePill = (props: { url: string }) => {
   const faviconUrl = () => {
     const data = unfurlData();
     if (data?.type === 'success' && data.data.favicon_url) {
-      return proxyResource(data.data.favicon_url);
+      return data.data.favicon_url;
     }
     return null;
   };
@@ -352,10 +407,9 @@ const LinkValuePill = (props: { url: string }) => {
         when={faviconUrl() && !imageError()}
         fallback={<LinkIcon class="size-4 text-ink-muted" />}
       >
-        <img
+        <ProxiedImage
           src={faviconUrl()!}
           class="size-4 object-cover rounded"
-          crossorigin="anonymous"
           alt=""
           onError={() => setImageError(true)}
         />

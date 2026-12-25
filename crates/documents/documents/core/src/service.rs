@@ -15,7 +15,7 @@ use permissions_types::share_permission::team_share::{
     authorize_team_share,
 };
 use permissions_types::share_permission::{
-    LinkShare, SharePermissionV2, UpdateSharePermissionRequestV2,
+    LinkShare, LinkShareState, SharePermissionV2, UpdateSharePermissionRequestV2,
 };
 use properties_types::EntityReference;
 use properties_types::api::SetPropertyValue;
@@ -56,8 +56,8 @@ use tracing;
 use uuid::Uuid;
 
 use crate::models::{
-    ASSIGNEES_PROPERTY_ID, InitialLinkShare, NOT_STARTED_STATUS_OPTION_ID, PropertyInput,
-    STATUS_PROPERTY_ID,
+    ASSIGNEES_PROPERTY_ID, InitialLinkShare, NOT_STARTED_STATUS_OPTION_ID, PROJECT_PROPERTY_ID,
+    PropertyInput, STATUS_PROPERTY_ID,
 };
 
 use super::branch_name::{build_task_branch_name, user_branch_prefix};
@@ -140,6 +140,51 @@ fn validate_spreadsheet_creation(
     if file_type == Some(FileType::Spreadsheet) && sha != EMPTY_SHA256 {
         return Err(DocumentError::BadRequest(
             "Native spreadsheet file imports are not supported; create a blank spreadsheet and paste cells instead".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// An artifact's content is its versions, saved by the artifact domain, and
+/// its link sharing starts exactly off. Only `DocumentCreator::create_artifact`
+/// makes documents that satisfy both, so an upload or a plain create naming
+/// the type is refused.
+fn validate_artifact_creation(document: &NewDocument) -> Result<(), DocumentError> {
+    let is_artifact_creation = document.sha == crate::models::EMPTY_SHA256
+        && document.initial_link_share == InitialLinkShare::Exact(LinkShareState::Off);
+    if document.file_type == Some(FileType::Artifact) && !is_artifact_creation {
+        return Err(DocumentError::BadRequest(
+            "artifacts are created through the artifacts API".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// An artifact's page is code that runs as whoever opens it, so nobody who
+/// arrives by its link may change anything: a link grants View at most. Can
+/// use (Comment) and Edit go to named people, teams and channels only. Anyone
+/// with the link is refused until the team switch for public artifact links
+/// exists; until then every team has it off.
+fn validate_artifact_link_share(
+    file_type: Option<&str>,
+    share_permission: Option<&UpdateSharePermissionRequestV2>,
+) -> Result<(), DocumentError> {
+    let Some(request) = share_permission else {
+        return Ok(());
+    };
+    if file_type != Some(FileType::Artifact.as_str()) {
+        return Ok(());
+    }
+
+    if matches!(request.link_share, Some(Some(LinkShare::Public))) {
+        return Err(DocumentError::BadRequest(
+            "an artifact cannot be shared with anyone who has the link".to_string(),
+        ));
+    }
+    if matches!(request.link_share_access_level, Some(Some(level)) if level > permissions_types::share_permission::access_level::AccessLevel::View)
+    {
+        return Err(DocumentError::BadRequest(
+            "an artifact's link can grant view access at most".to_string(),
         ));
     }
     Ok(())
@@ -1014,6 +1059,9 @@ impl<
         let mime_type = content_type.mime_type().to_string();
 
         let presigned_url = match file_type {
+            // An artifact's files belong to its versions, which the artifact
+            // domain stores; the document has no object of its own.
+            Some(FileType::Artifact) => Ok(None),
             Some(FileType::Spreadsheet) => {
                 if let Err(error) = self
                     .sync_service_client
@@ -1170,6 +1218,7 @@ impl<
         };
 
         let mut assigned = std::collections::HashSet::new();
+        let mut values = Vec::with_capacity(properties.len());
         for property_input in properties {
             let property_uuid = match uuid::Uuid::parse_str(&property_input.property_id) {
                 Ok(id) => id,
@@ -1180,26 +1229,27 @@ impl<
                 }
             };
             assigned.insert(property_uuid);
+            values.push((property_uuid, &property_input.value));
+        }
+        // The task joins its project last. Joining hands the project's agent
+        // to a task that has none (`agent_trigger`), so the task's own
+        // Assignees must already be stored when it joins, and nothing written
+        // afterwards may overwrite an agent it inherits.
+        let project = uuid::Uuid::parse_str(PROJECT_PROPERTY_ID)
+            .map_err(|error| DocumentError::Internal(error.into()))?;
+        let (project_values, own_values): (Vec<_>, Vec<_>) =
+            values.into_iter().partition(|(id, _)| *id == project);
 
-            let result = self
-                .task_properties_service
-                .set_entity_property(
-                    principal,
-                    document_id,
-                    property_uuid,
-                    Some(property_input.value.clone()),
-                )
-                .await;
-            if strict {
-                result.map_err(DocumentError::Internal)?;
-            } else if let Err(error) = result {
-                tracing::warn!(?error, ?property_uuid, "unable to set entity property");
-            }
+        for (property_uuid, value) in own_values {
+            self.write_task_property(principal, document_id, property_uuid, value, strict)
+                .await?;
         }
 
         // An empty selected field still belongs to the task. Persist its assignment
         // so every authorized viewer reads the definition through this entity,
-        // rather than depending on the creator's personal definition list.
+        // rather than depending on the creator's personal definition list. It
+        // is attached only where absent, so it never clears a value stored
+        // meanwhile, such as an agent inherited from the project.
         for definition_id in request.pinned_property_definition_ids.iter().flatten() {
             let property_uuid = match uuid::Uuid::parse_str(definition_id) {
                 Ok(id) => id,
@@ -1211,7 +1261,7 @@ impl<
             }
             let result = self
                 .task_properties_service
-                .set_entity_property(principal, document_id, property_uuid, None)
+                .attach_entity_property(principal, document_id, property_uuid)
                 .await;
             if strict {
                 result.map_err(DocumentError::Internal)?;
@@ -1220,6 +1270,33 @@ impl<
             }
         }
 
+        for (property_uuid, value) in project_values {
+            self.write_task_property(principal, document_id, property_uuid, value, strict)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Write one of a new task's values; outside strict mode a failure is
+    /// logged and the task keeps the rest.
+    async fn write_task_property(
+        &self,
+        principal: &CreationPrincipal,
+        document_id: &str,
+        property_uuid: uuid::Uuid,
+        value: &SetPropertyValue,
+        strict: bool,
+    ) -> Result<(), DocumentError> {
+        let result = self
+            .task_properties_service
+            .set_entity_property(principal, document_id, property_uuid, Some(value.clone()))
+            .await;
+        if strict {
+            result.map_err(DocumentError::Internal)?;
+        } else if let Err(error) = result {
+            tracing::warn!(?error, ?property_uuid, "unable to set entity property");
+        }
         Ok(())
     }
 }
@@ -1285,6 +1362,21 @@ impl<
                 .to_string(),
             file_type: Some(FileType::Md.to_string()),
         }))
+    }
+
+    async fn check_task_property_values(
+        &self,
+        principal: &CreationPrincipal,
+        property_values: Option<&[PropertyInput]>,
+    ) -> Result<(), DocumentError> {
+        for input in property_values.into_iter().flatten() {
+            if input.property_id == ASSIGNEES_PROPERTY_ID {
+                self.task_properties_service
+                    .check_new_task_assignees(principal, &input.value)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn task_content_exists(&self, document_id: &str) -> Result<bool, DocumentError> {
@@ -1484,6 +1576,7 @@ impl<
                 DocumentUpdatedMetadata {
                     appearance_change: Some([previous, appearance.clone()]),
                     document_id: id.clone(),
+                    is_task: Some(false),
                     owner: document.owner,
                     actor,
                     on_behalf_of,
@@ -1568,6 +1661,14 @@ impl<
             .file_type
             .as_deref()
             .and_then(|f| FileType::from_str(f).ok());
+
+        // An artifact has no object of its own: its versions' files are
+        // shown through the artifacts API, on the artifact's own origin.
+        if file_type == Some(FileType::Artifact) {
+            return Err(DocumentError::BadRequest(
+                "an artifact is opened through the artifacts API".to_string(),
+            ));
+        }
 
         let document_id = entity_access_receipt.entity().entity_id.clone();
         let content = self.content_for_document(&document_id, file_type).await?;
@@ -2044,6 +2145,7 @@ impl<
         job_id: Option<String>,
     ) -> Result<CreateDocumentResponseData, DocumentError> {
         validate_spreadsheet_creation(document.file_type, &document.sha)?;
+        validate_artifact_creation(&document)?;
         if document.document_name.graphemes(true).count() > MAX_DOCUMENT_NAME_GRAPHEMES {
             return Err(DocumentError::NameTooLong {
                 max: MAX_DOCUMENT_NAME_GRAPHEMES,
@@ -2082,10 +2184,16 @@ impl<
                     .get_owner_team(&owner)
                     .await
                     .map_err(|e| DocumentError::Internal(e.into()))?;
-                SharePermissionV2::new_document_share_permission(
-                    file_type,
-                    owner_team.map(|team| team.default_link_share),
-                )
+                // Unshared tasks must not inherit a team or public link default.
+                // Creation-time grants select their pinned policy scope.
+                if document.sub_type == Some(DocumentSubType::Task) && !document.share_with_team {
+                    SharePermissionV2::from_link_share_state(LinkShareState::Off)
+                } else {
+                    SharePermissionV2::new_document_share_permission(
+                        file_type,
+                        owner_team.map(|team| team.default_link_share),
+                    )
+                }
             }
             InitialLinkShare::Exact(state) => SharePermissionV2::from_link_share_state(state),
         };
@@ -2136,6 +2244,11 @@ impl<
                 max: MAX_DOCUMENT_NAME_GRAPHEMES,
             });
         }
+
+        validate_artifact_link_share(
+            document_context.file_type.as_deref(),
+            args.share_permission.as_ref(),
+        )?;
 
         let team_share = self
             .authorize_document_team_share(
@@ -2313,6 +2426,9 @@ impl<
             DocumentUpdatedMetadata {
                 appearance_change: None,
                 document_id: entity_access_receipt.entity().entity_id.clone(),
+                is_task: Some(
+                    document_context.sub_type == Some(document_sub_type::DocumentSubType::Task),
+                ),
                 owner: document_context.owner.clone(),
                 actor_user_id,
                 actor,
@@ -2350,6 +2466,14 @@ impl<
         if document_context.deleted_at.is_some() {
             return Err(DocumentError::BadRequest(
                 "cannot copy deleted document".to_string(),
+            ));
+        }
+
+        // An artifact's body is its version history, which a document copy
+        // does not carry; remixing an artifact is its own operation.
+        if document_context.file_type.as_deref() == Some(FileType::Artifact.as_str()) {
+            return Err(DocumentError::BadRequest(
+                "artifacts cannot be copied".to_string(),
             ));
         }
 

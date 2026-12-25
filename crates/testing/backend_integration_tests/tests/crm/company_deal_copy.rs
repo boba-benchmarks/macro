@@ -7,7 +7,7 @@ use databases_core::storage::DatabaseStorageService;
 use databases_outbound::{gateway_event_publisher::NoOpTableEventPublisher, wiring::build_service};
 use databases_types::{DatabaseId, position::Position};
 use entity_access_core::{
-    models::{EntityType as AccessEntityType, ViewAccessLevel},
+    models::{EntityType as AccessEntityType, MemberTeamRole, ViewAccessLevel},
     ports::EntityAccessService,
     service::EntityAccessServiceImpl,
 };
@@ -15,7 +15,9 @@ use entity_access_outbound::PgAccessRepository;
 use macro_db_migrator::MACRO_DB_MIGRATIONS;
 use macro_event_broker_core::NoopMacroEventBroker;
 use macro_user_id::{cowlike::CowLike, user_id::MacroUserIdStr};
-use properties_core::{TagColor, database_cell_writer::DatabaseCellWriter};
+use properties_core::{
+    PropertiesService, PropertiesServiceImpl, TagColor, database_cell_writer::DatabaseCellWriter,
+};
 use properties_outbound::properties_pg_repo::PropertiesPgRepo;
 use properties_types::{EntityReference, EntityType, service::property_value::PropertyValue};
 use serde_json::{Value, json};
@@ -48,8 +50,47 @@ const DEFAULT_STAGES: [&str; 7] = [
     "Churned",
 ];
 
+const RETRY_BEFORE_CLEANUP: i64 = 20261207220315;
+const CLEANUP_DEAL_VALUES: i64 = 20261207220738;
+
 async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
-    MACRO_DB_MIGRATIONS.run(pool).await
+    // These historical-copy tests intentionally stop before source deletion so
+    // lock tests do not contend with later unrelated DDL migrations.
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MACRO_DB_MIGRATIONS
+                .iter()
+                .filter(|migration| migration.version < RETRY_BEFORE_CLEANUP)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(pool)
+    .await
+}
+
+/// Applies the full current schema except the retry and source-deletion calls
+/// so tests that exercise current repositories (such as restore) see current
+/// columns while keeping uncopied source rows observable.
+async fn migrate_past_cleanup(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MACRO_DB_MIGRATIONS
+                .iter()
+                .filter(|migration| {
+                    !matches!(
+                        migration.version,
+                        RETRY_BEFORE_CLEANUP | CLEANUP_DEAL_VALUES
+                    )
+                })
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(pool)
+    .await
 }
 
 async fn migrate_below(pool: &PgPool, version: i64) {
@@ -155,13 +196,13 @@ async fn value(pool: &PgPool, company: Uuid, definition: Uuid, value: PropertyVa
 
 /// Stores JSON that no current writer produces.
 async fn corrupt(pool: &PgPool, company: Uuid, definition: Uuid, values: Value) {
-    let updated = sqlx::query(
+    let updated = sqlx::query!(
         "UPDATE entity_properties SET values = $3 \
          WHERE entity_type = 'COMPANY' AND entity_id = $1 AND property_definition_id = $2",
+        company.to_string(),
+        definition,
+        values,
     )
-    .bind(company.to_string())
-    .bind(definition)
-    .bind(values)
     .execute(pool)
     .await
     .unwrap();
@@ -357,7 +398,7 @@ async fn copies_company_values_into_one_company_deals_pipeline(pool: PgPool) {
         NoOpTableEventPublisher,
         NoopMacroEventBroker,
     )
-    .storage_tables(DatabaseId::from_uuid(database))
+    .storage_tables(DatabaseId::from_uuid(database), None)
     .await
     .unwrap();
     assert_eq!(tables.len(), 1);
@@ -605,6 +646,15 @@ async fn entries_that_already_hold_the_values_are_recorded_not_copied(pool: PgPo
         count!(&pool, "SELECT count(*) FROM database_rows"),
         sales_rows + 3
     );
+    MACRO_DB_MIGRATIONS.run(&pool).await.unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        0
+    );
+    assert_eq!(copy(&pool, same).await.unwrap().row, present.row);
 }
 
 #[sqlx::test(migrations = false)]
@@ -757,7 +807,9 @@ async fn a_team_whose_entries_stay_busy_has_its_companies_copied_alone(pool: PgP
     .await
     .unwrap();
 
-    migrate(&pool).await.unwrap();
+    // Keep the deliberately held property lock within the original copy:
+    // later, unrelated property DDL must not run under this test's writer.
+    migrate_below(&pool, COPY_FIELDS + 1).await;
 
     let copied = copy(&pool, busy).await.unwrap();
     assert!(copied.copied);
@@ -892,6 +944,665 @@ async fn customized_stages_copy_as_the_record_showed_them(pool: PgPool) {
         .await
         .unwrap(),
         Some(3)
+    );
+    migrate_past_cleanup(&pool).await.unwrap();
+    let retired_before = sqlx::query_scalar!(
+        "SELECT property_definition_id FROM crm_retired_company_deal_definitions WHERE property_definition_id = ANY($1::uuid[])",
+        &[definition, other_definition]
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retired_before,
+        vec![definition],
+        "only definitions handled by the copy are recorded in crm_retired_company_deal_definitions"
+    );
+    for target in [direct, mapped, by_label, unmapped, unmapped_only] {
+        assert!(
+            read_company_property_ids(&pool, OWNER, target)
+                .await
+                .is_empty(),
+            "company {target} hides all system and team Deal Stage fields unconditionally"
+        );
+    }
+    assert!(
+        sqlx::query_scalar!(
+            "SELECT stage_label FROM crm_company_deal_copies WHERE company_id = $1",
+            unmapped
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Even before `other_definition` is recorded in `crm_retired_company_deal_definitions`,
+    // company reads omit it under the shared write-freeze predicate; once the copy captures
+    // `other_definition` in `source_values`, the ledger records it too.
+    value(
+        &pool,
+        direct,
+        other_definition,
+        PropertyValue::SelectOption(vec![alpha]),
+    )
+    .await;
+    assert!(
+        read_company_property_ids(&pool, OWNER, direct)
+            .await
+            .is_empty(),
+        "unrecorded team Deal Stage is omitted on company reads before any ledger copy"
+    );
+    sqlx::query!(
+        "UPDATE property_options SET string_value = 'Closed Won' WHERE id = $1",
+        alpha
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!("SELECT crm_copy_company_deal_fields($1, true)", &[direct])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut retired = sqlx::query_scalar!(
+        "SELECT property_definition_id FROM crm_retired_company_deal_definitions WHERE property_definition_id = ANY($1::uuid[])",
+        &[definition, other_definition]
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    retired.sort();
+    let mut expected_retired = vec![definition, other_definition];
+    expected_retired.sort();
+    assert_eq!(retired, expected_retired);
+
+    // Changing the stored direct stage value keeps all retired deal fields hidden
+    // on company reads while leaving the stored row in place.
+    value(
+        &pool,
+        direct,
+        definition,
+        PropertyValue::SelectOption(vec![discovery]),
+    )
+    .await;
+    assert!(
+        read_company_property_ids(&pool, OWNER, direct)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1 AND property_definition_id = $2",
+            direct.to_string(),
+            definition
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(1)
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn company_property_reads_hide_retired_deal_definitions_unconditionally(pool: PgPool) {
+    use crm_core::companies_repo::CompaniesRepository;
+    use crm_outbound::companies_repo::CompaniesRepositoryImpl;
+
+    let team = fixture(&pool, DEAL_COPY).await;
+    let deal_stage = macro_uuid::generate_uuid_v7();
+    let region = macro_uuid::generate_uuid_v7();
+    for (id, name, data_type) in [
+        (deal_stage, "Deal Stage", "SELECT_STRING"),
+        (region, "Region", "STRING"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO property_definitions (id, team_id, display_name, data_type, is_multi_select, is_system) VALUES ($1, $2, $3, $4::property_data_type, false, false)",
+            id,
+            team,
+            name,
+            data_type as _
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let stage_opt = macro_uuid::generate_uuid_v7();
+    sqlx::query!(
+        "INSERT INTO property_options (id, property_definition_id, string_value, display_order) VALUES ($1, $2, 'Negotiation', 0)",
+        stage_opt,
+        deal_stage
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Copied company, mismatched-stage company (no stage_label in ledger),
+    // archived uncopied company, and a contact sharing the same team Deal Stage.
+    let copied_company = company(&pool, team, false).await;
+    value(
+        &pool,
+        copied_company,
+        deal_stage,
+        PropertyValue::SelectOption(vec![stage_opt]),
+    )
+    .await;
+    owner(&pool, copied_company, MEMBER).await;
+    revenue(&pool, copied_company, 400.0).await;
+    value(
+        &pool,
+        copied_company,
+        region,
+        PropertyValue::Str("North".into()),
+    )
+    .await;
+
+    let mismatched_company = company(&pool, team, false).await;
+    stage(&pool, mismatched_company, StageOption::Lead).await;
+    owner(&pool, mismatched_company, OWNER).await;
+    value(
+        &pool,
+        mismatched_company,
+        region,
+        PropertyValue::Str("East".into()),
+    )
+    .await;
+
+    let archived_company = company(&pool, team, true).await;
+    value(
+        &pool,
+        archived_company,
+        deal_stage,
+        PropertyValue::SelectOption(vec![stage_opt]),
+    )
+    .await;
+    stage(&pool, archived_company, StageOption::Qualified).await;
+    owner(&pool, archived_company, OWNER).await;
+    revenue(&pool, archived_company, 900.0).await;
+    value(
+        &pool,
+        archived_company,
+        region,
+        PropertyValue::Str("West".into()),
+    )
+    .await;
+
+    let contact_id = macro_uuid::generate_uuid_v7();
+    sqlx::query!(
+        "INSERT INTO crm_contacts (id, company_id, email, first_interaction, last_interaction) VALUES ($1, $2, 'person@example.com', now(), now())",
+        contact_id,
+        copied_company
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    {
+        let mut tx = pool.begin().await.unwrap();
+        let repo = PropertiesPgRepo::new(pool.clone());
+        for (def_id, prop_value) in [
+            (deal_stage, PropertyValue::SelectOption(vec![stage_opt])),
+            (region, PropertyValue::Str("North".into())),
+        ] {
+            repo.upsert_entity_property_in(
+                &mut tx,
+                &EntityReference {
+                    entity_type: EntityType::Contact,
+                    entity_id: contact_id.to_string(),
+                    specific_message_id: None,
+                },
+                def_id,
+                Some(prop_value),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    migrate_past_cleanup(&pool).await.unwrap();
+    sqlx::query!(
+        "UPDATE team_user SET team_role = 'owner' WHERE team_id = $1 AND user_id = $2",
+        team,
+        OWNER
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Uncopied visible company added after the copy (never in ledger), plus a
+    // second team whose Deal Stage was never recorded in
+    // crm_retired_company_deal_definitions.
+    let uncopied_company = company(&pool, team, false).await;
+    value(
+        &pool,
+        uncopied_company,
+        deal_stage,
+        PropertyValue::SelectOption(vec![stage_opt]),
+    )
+    .await;
+    stage(&pool, uncopied_company, StageOption::Lead).await;
+    owner(&pool, uncopied_company, MEMBER).await;
+    revenue(&pool, uncopied_company, 100.0).await;
+    value(
+        &pool,
+        uncopied_company,
+        region,
+        PropertyValue::Str("South".into()),
+    )
+    .await;
+
+    let other_team = macro_uuid::generate_uuid_v7();
+    sqlx::query!(
+        "INSERT INTO team (id, name, owner_id) VALUES ($1, 'Unrecorded team', $2)",
+        other_team,
+        OUTSIDER
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO team_user (team_id, user_id, team_role) VALUES ($1, $2, 'owner')",
+        other_team,
+        OUTSIDER
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO team_crm_settings (team_id, crm_enabled) VALUES ($1, true)",
+        other_team
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unrecorded_deal_stage = macro_uuid::generate_uuid_v7();
+    let other_region = macro_uuid::generate_uuid_v7();
+    for (id, name, data_type) in [
+        (unrecorded_deal_stage, "Deal Stage", "SELECT_STRING"),
+        (other_region, "Region", "STRING"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO property_definitions (id, team_id, display_name, data_type, is_multi_select, is_system) VALUES ($1, $2, $3, $4::property_data_type, false, false)",
+            id,
+            other_team,
+            name,
+            data_type as _
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let unrecorded_opt = macro_uuid::generate_uuid_v7();
+    sqlx::query!(
+        "INSERT INTO property_options (id, property_definition_id, string_value, display_order) VALUES ($1, $2, 'Qualified', 0)",
+        unrecorded_opt,
+        unrecorded_deal_stage
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT count(*) FROM crm_retired_company_deal_definitions WHERE property_definition_id = $1",
+            unrecorded_deal_stage
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(0)
+    );
+    let other_company = company(&pool, other_team, false).await;
+    value(
+        &pool,
+        other_company,
+        unrecorded_deal_stage,
+        PropertyValue::SelectOption(vec![unrecorded_opt]),
+    )
+    .await;
+    value(
+        &pool,
+        other_company,
+        other_region,
+        PropertyValue::Str("Central".into()),
+    )
+    .await;
+    let other_contact = macro_uuid::generate_uuid_v7();
+    sqlx::query!(
+        "INSERT INTO crm_contacts (id, company_id, email, first_interaction, last_interaction) VALUES ($1, $2, 'other@example.com', now(), now())",
+        other_contact,
+        other_company
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    {
+        let mut tx = pool.begin().await.unwrap();
+        let repo = PropertiesPgRepo::new(pool.clone());
+        for (def_id, prop_value) in [
+            (
+                unrecorded_deal_stage,
+                PropertyValue::SelectOption(vec![unrecorded_opt]),
+            ),
+            (other_region, PropertyValue::Str("Central".into())),
+        ] {
+            repo.upsert_entity_property_in(
+                &mut tx,
+                &EntityReference {
+                    entity_type: EntityType::Contact,
+                    entity_id: other_contact.to_string(),
+                    specific_message_id: None,
+                },
+                def_id,
+                Some(prop_value),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let service = properties_service(&pool);
+    let access = EntityAccessServiceImpl::new(PgAccessRepository::new(pool.clone()));
+    let viewer = MacroUserIdStr::parse_from_str(OWNER).unwrap();
+
+    let mut receipts = Vec::new();
+    for target in [
+        copied_company,
+        mismatched_company,
+        archived_company,
+        uncopied_company,
+    ] {
+        let receipt = access
+            .generate_entity_access_receipt::<ViewAccessLevel>(
+                &viewer,
+                None,
+                &target.to_string(),
+                AccessEntityType::CrmCompany,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .get_entity_properties(&receipt)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.property_definition_id)
+                .collect::<Vec<_>>(),
+            vec![region],
+            "get_entity_properties hides retired deal fields on company {target}"
+        );
+        assert_eq!(
+            service
+                .get_entity_properties_with_definitions(&receipt)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.definition.id)
+                .collect::<Vec<_>>(),
+            vec![region],
+            "get_entity_properties_with_definitions hides retired deal fields on company {target}"
+        );
+        for hidden_id in [
+            deal_stage,
+            unrecorded_deal_stage,
+            SystemPropertyKey::STAGE_UUID,
+            SystemPropertyKey::COMPANY_OWNER_UUID,
+            SystemPropertyKey::REVENUE_UUID,
+        ] {
+            assert!(
+                service
+                    .get_property_value(&receipt, hidden_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "get_property_value hides {hidden_id} on company {target}"
+            );
+        }
+        let by_ids = service
+            .get_property_values(
+                &receipt,
+                &[
+                    deal_stage,
+                    unrecorded_deal_stage,
+                    SystemPropertyKey::STAGE_UUID,
+                    SystemPropertyKey::COMPANY_OWNER_UUID,
+                    SystemPropertyKey::REVENUE_UUID,
+                    region,
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_ids.keys().copied().collect::<Vec<_>>(), vec![region]);
+        receipts.push(receipt);
+    }
+
+    // Company definition listings omit both recorded and unrecorded team Deal Stage,
+    // while contact and task definition listings keep them.
+    let team_receipt = access
+        .generate_entity_access_receipt::<MemberTeamRole>(
+            &viewer,
+            None,
+            &team.to_string(),
+            AccessEntityType::Team,
+        )
+        .await
+        .unwrap();
+    let other_viewer = MacroUserIdStr::parse_from_str(OUTSIDER).unwrap();
+    let other_team_receipt = access
+        .generate_entity_access_receipt::<MemberTeamRole>(
+            &other_viewer,
+            None,
+            &other_team.to_string(),
+            AccessEntityType::Team,
+        )
+        .await
+        .unwrap();
+    let other_company_receipt = access
+        .generate_entity_access_receipt::<ViewAccessLevel>(
+            &other_viewer,
+            None,
+            &other_company.to_string(),
+            AccessEntityType::CrmCompany,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .get_entity_properties(&other_company_receipt)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.property_definition_id)
+            .collect::<Vec<_>>(),
+        vec![other_region],
+        "unrecorded team Deal Stage is omitted on company property reads"
+    );
+    assert_eq!(
+        service
+            .get_entity_properties_with_definitions(&other_company_receipt)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.definition.id)
+            .collect::<Vec<_>>(),
+        vec![other_region]
+    );
+    assert!(
+        service
+            .get_property_value(&other_company_receipt, unrecorded_deal_stage)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        service
+            .get_property_values(
+                &other_company_receipt,
+                &[unrecorded_deal_stage, other_region],
+            )
+            .await
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![other_region]
+    );
+    let other_contact_receipt = access
+        .generate_entity_access_receipt::<ViewAccessLevel>(
+            &other_viewer,
+            None,
+            &other_contact.to_string(),
+            AccessEntityType::CrmContact,
+        )
+        .await
+        .unwrap();
+    let mut other_contact_ids: Vec<Uuid> = service
+        .get_entity_properties(&other_contact_receipt)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.property_definition_id)
+        .collect();
+    other_contact_ids.sort();
+    let mut expected_other_contact = vec![unrecorded_deal_stage, other_region];
+    expected_other_contact.sort();
+    assert_eq!(
+        other_contact_ids, expected_other_contact,
+        "unrecorded team Deal Stage stays visible on contacts"
+    );
+    let company_defs = service
+        .list_property_definitions(Some(&team_receipt), None, true, Some(EntityType::Company))
+        .await
+        .unwrap();
+    let company_def_ids: Vec<Uuid> = company_defs.iter().map(|d| d.id).collect();
+    assert!(company_def_ids.contains(&region));
+    for hidden_id in [
+        deal_stage,
+        SystemPropertyKey::STAGE_UUID,
+        SystemPropertyKey::COMPANY_OWNER_UUID,
+        SystemPropertyKey::REVENUE_UUID,
+    ] {
+        assert!(
+            !company_def_ids.contains(&hidden_id),
+            "company definition listing must omit {hidden_id}"
+        );
+    }
+    let other_company_defs = service
+        .list_property_definitions(
+            Some(&other_team_receipt),
+            None,
+            true,
+            Some(EntityType::Company),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !other_company_defs
+            .iter()
+            .any(|d| d.id == unrecorded_deal_stage),
+        "company definition listing must omit an unrecorded team Deal Stage"
+    );
+    for non_company_kind in [EntityType::Contact, EntityType::Task] {
+        let non_company_defs = service
+            .list_property_definitions(Some(&team_receipt), None, false, Some(non_company_kind))
+            .await
+            .unwrap();
+        assert!(non_company_defs.iter().any(|d| d.id == deal_stage));
+        let other_non_company_defs = service
+            .list_property_definitions(
+                Some(&other_team_receipt),
+                None,
+                false,
+                Some(non_company_kind),
+            )
+            .await
+            .unwrap();
+        assert!(
+            other_non_company_defs
+                .iter()
+                .any(|d| d.id == unrecorded_deal_stage)
+        );
+    }
+
+    let contact_receipt = access
+        .generate_entity_access_receipt::<ViewAccessLevel>(
+            &viewer,
+            None,
+            &contact_id.to_string(),
+            AccessEntityType::CrmContact,
+        )
+        .await
+        .unwrap();
+    let mut contact_ids: Vec<Uuid> = service
+        .get_entity_properties(&contact_receipt)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.property_definition_id)
+        .collect();
+    contact_ids.sort();
+    let mut expected_contact = vec![deal_stage, region];
+    expected_contact.sort();
+    assert_eq!(
+        contact_ids, expected_contact,
+        "team Deal Stage stays visible on contacts"
+    );
+
+    receipts.push(contact_receipt);
+    let bulk = service
+        .get_bulk_entity_properties(&receipts, Vec::new())
+        .await
+        .unwrap();
+    for target in [
+        copied_company,
+        mismatched_company,
+        archived_company,
+        uncopied_company,
+    ] {
+        let ids: Vec<Uuid> = bulk
+            .get(&properties_core::model::PropertyTargetKey {
+                entity_id: target.to_string(),
+                entity_type: AccessEntityType::CrmCompany,
+            })
+            .unwrap()
+            .iter()
+            .map(|p| p.definition.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![region],
+            "bulk read hides retired fields on {target}"
+        );
+    }
+    let mut bulk_contact: Vec<Uuid> = bulk
+        .get(&properties_core::model::PropertyTargetKey {
+            entity_id: contact_id.to_string(),
+            entity_type: AccessEntityType::CrmContact,
+        })
+        .unwrap()
+        .iter()
+        .map(|p| p.definition.id)
+        .collect();
+    bulk_contact.sort();
+    assert_eq!(bulk_contact, expected_contact);
+
+    // Stored values on the archived company remain intact, so restoring it still
+    // copies its deal into the team's Company deals pipeline.
+    assert!(copy(&pool, archived_company).await.is_none());
+    CompaniesRepositoryImpl::new(pool.clone())
+        .set_company_hidden_for_viewer(&team, &archived_company, false, None)
+        .await
+        .unwrap();
+    let restored = copy(&pool, archived_company)
+        .await
+        .expect("restore still copies stored legacy deal values");
+    assert_eq!(
+        cells(&pool, restored.row).await["Stage"],
+        json!("Negotiation")
+    );
+    assert_eq!(
+        cells(&pool, restored.row).await["Revenue"],
+        json!({"type": "Number", "value": 900.0})
     );
 }
 
@@ -1341,11 +2052,11 @@ async fn restoring_an_archived_company_copies_its_deal_once(pool: PgPool) {
     stage(&pool, archived, StageOption::Demo).await;
     owner(&pool, archived, MEMBER).await;
     revenue(&pool, archived, 1250.75).await;
-    migrate(&pool).await.unwrap();
+    migrate_past_cleanup(&pool).await.unwrap();
     assert!(copy(&pool, archived).await.is_none());
 
     let repo = CompaniesRepositoryImpl::new(pool.clone());
-    repo.set_company_hidden(&team, &archived, false)
+    repo.set_company_hidden_for_viewer(&team, &archived, false, None)
         .await
         .unwrap();
     let copied = copy(&pool, archived)
@@ -1361,7 +2072,7 @@ async fn restoring_an_archived_company_copies_its_deal_once(pool: PgPool) {
         copied_cells["Owner"],
         serde_json::to_value(user(MEMBER)).unwrap()
     );
-    repo.set_company_hidden(&team, &archived, false)
+    repo.set_company_hidden_for_viewer(&team, &archived, false, None)
         .await
         .unwrap();
     assert_eq!(copy(&pool, archived).await.unwrap().row, copied.row);
@@ -1369,7 +2080,6 @@ async fn restoring_an_archived_company_copies_its_deal_once(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_second_pass_copies_changed_values_without_overwriting_the_first_entry(pool: PgPool) {
-    use properties_core::PropertiesRepo;
     const SECOND_PASS: i64 = 20261205012340;
     let team = fixture(&pool, DEAL_COPY).await;
     let visible = company(&pool, team, false).await;
@@ -1380,7 +2090,15 @@ async fn a_second_pass_copies_changed_values_without_overwriting_the_first_entry
     let archived = company(&pool, team, true).await;
     owner(&pool, archived, OWNER).await;
 
-    migrate(&pool).await.unwrap();
+    migrate_past_cleanup(&pool).await.unwrap();
+    sqlx::query!(
+        "UPDATE team_user SET team_role = 'owner' WHERE team_id = $1 AND user_id = $2",
+        team,
+        OWNER
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let latest = copy(&pool, visible).await.unwrap();
     assert_ne!(original.row, latest.row);
     assert_eq!(
@@ -1392,26 +2110,37 @@ async fn a_second_pass_copies_changed_values_without_overwriting_the_first_entry
         serde_json::to_value(user(MEMBER)).unwrap()
     );
     assert!(copy(&pool, archived).await.is_none());
-    let repo = PropertiesPgRepo::new(pool.clone());
-    assert_eq!(
-        repo.copied_company_deal_properties(&[visible, archived])
-            .await
-            .unwrap(),
-        vec![(visible, SystemPropertyKey::COMPANY_OWNER_UUID)]
-    );
+    for target in [visible, archived] {
+        assert!(
+            read_company_property_ids(&pool, OWNER, target)
+                .await
+                .is_empty(),
+            "company {target} hides legacy Owner even when archived or uncopied"
+        );
+    }
 
     sqlx::query!("SELECT crm_copy_company_deal_fields($1, true)", &[visible])
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(copy(&pool, visible).await.unwrap().row, latest.row);
-    // A value written after even the second pass is readable until it is copied.
+    // A late value written after the second pass stays stored without resurfacing on company reads.
     owner(&pool, visible, OUTSIDER).await;
     assert!(
-        repo.copied_company_deal_properties(&[visible])
+        read_company_property_ids(&pool, OWNER, visible)
             .await
-            .unwrap()
             .is_empty()
+    );
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1 AND property_definition_id = $2",
+            visible.to_string(),
+            SystemPropertyKey::COMPANY_OWNER_UUID
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(1)
     );
 }
 
@@ -1429,10 +2158,10 @@ async fn a_failed_deal_copy_rolls_back_restore(pool: PgPool) {
         json!({"type":"Number","value":"invalid"}),
     )
     .await;
-    migrate(&pool).await.unwrap();
+    migrate_past_cleanup(&pool).await.unwrap();
     let repo = CompaniesRepositoryImpl::new(pool.clone());
     let error = repo
-        .set_company_hidden(&team, &archived, false)
+        .set_company_hidden_for_viewer(&team, &archived, false, None)
         .await
         .unwrap_err();
     assert!(
@@ -1450,8 +2179,7 @@ async fn a_failed_deal_copy_rolls_back_restore(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn renamed_mapped_stage_stays_readable_until_its_new_label_is_copied(pool: PgPool) {
-    use properties_core::PropertiesRepo;
+async fn renamed_mapped_stage_copies_new_label_without_showing_on_company(pool: PgPool) {
     let team = fixture(&pool, DEAL_COPY).await;
     let definition = macro_uuid::generate_uuid_v7();
     sqlx::query!("INSERT INTO property_definitions (id, team_id, display_name, data_type, is_multi_select, is_system) VALUES ($1, $2, 'Deal Stage', 'SELECT_STRING', false, false)", definition, team).execute(&pool).await.unwrap();
@@ -1467,13 +2195,11 @@ async fn renamed_mapped_stage_stays_readable_until_its_new_label_is_copied(pool:
     .unwrap();
     let visible = company(&pool, team, false).await;
     stage(&pool, visible, StageOption::Lead).await;
-    migrate(&pool).await.unwrap();
-    let repo = PropertiesPgRepo::new(pool.clone());
-    assert_eq!(
-        repo.copied_company_deal_properties(&[visible])
+    migrate_past_cleanup(&pool).await.unwrap();
+    assert!(
+        read_company_property_ids(&pool, OWNER, visible)
             .await
-            .unwrap(),
-        vec![(visible, SystemPropertyKey::STAGE_UUID)]
+            .is_empty()
     );
     let original = copy(&pool, visible).await.unwrap();
 
@@ -1485,9 +2211,8 @@ async fn renamed_mapped_stage_stays_readable_until_its_new_label_is_copied(pool:
     .await
     .unwrap();
     assert!(
-        repo.copied_company_deal_properties(&[visible])
+        read_company_property_ids(&pool, OWNER, visible)
             .await
-            .unwrap()
             .is_empty()
     );
     sqlx::query!("SELECT crm_copy_company_deal_fields($1, true)", &[visible])
@@ -1498,11 +2223,10 @@ async fn renamed_mapped_stage_stays_readable_until_its_new_label_is_copied(pool:
     assert_ne!(original.row, latest.row);
     assert_eq!(cells(&pool, original.row).await["Stage"], json!("Lead"));
     assert_eq!(cells(&pool, latest.row).await["Stage"], json!("Qualified"));
-    assert_eq!(
-        repo.copied_company_deal_properties(&[visible])
+    assert!(
+        read_company_property_ids(&pool, OWNER, visible)
             .await
-            .unwrap(),
-        vec![(visible, SystemPropertyKey::STAGE_UUID)]
+            .is_empty()
     );
 }
 
@@ -1640,5 +2364,428 @@ async fn concurrent_entry_changes_do_not_count_as_company_coverage(pool: PgPool)
         if change != "reference" {
             assert_ne!(preserved.pipeline, existing.pipeline);
         }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn cleanup_deletes_only_copied_values_and_preserves_archived_restore(pool: PgPool) {
+    use crm_core::companies_repo::CompaniesRepository;
+    use crm_outbound::companies_repo::CompaniesRepositoryImpl;
+
+    let team = fixture(&pool, DEAL_COPY).await;
+    let unchanged = company(&pool, team, false).await;
+    stage(&pool, unchanged, StageOption::Demo).await;
+    owner(&pool, unchanged, MEMBER).await;
+    revenue(&pool, unchanged, 1250.75).await;
+    let changed = company(&pool, team, false).await;
+    owner(&pool, changed, OWNER).await;
+    let archived = company(&pool, team, true).await;
+    stage(&pool, archived, StageOption::Lead).await;
+    owner(&pool, archived, MEMBER).await;
+    migrate(&pool).await.unwrap();
+    let old_entry = copy(&pool, changed).await.unwrap();
+    owner(&pool, changed, MEMBER).await;
+
+    // A customized team with only an unmappable system Stage has no copy.
+    let custom_team = another_team(&pool, OUTSIDER).await;
+    let definition = macro_uuid::generate_uuid_v7();
+    let option = macro_uuid::generate_uuid_v7();
+    sqlx::query!("INSERT INTO property_definitions (id, team_id, display_name, data_type, is_multi_select, is_system) VALUES ($1, $2, 'Deal Stage', 'SELECT_STRING', false, false)", definition, custom_team).execute(&pool).await.unwrap();
+    sqlx::query!("INSERT INTO property_options (id, property_definition_id, string_value, display_order) VALUES ($1, $2, 'Custom', 0)", option, definition).execute(&pool).await.unwrap();
+    let unresolved = company(&pool, custom_team, false).await;
+    stage(&pool, unresolved, StageOption::Lead).await;
+    // A ledger containing an unresolved Stage must not justify deleting it.
+    let partial = company(&pool, custom_team, false).await;
+    stage(&pool, partial, StageOption::Lead).await;
+    owner(&pool, partial, OWNER).await;
+    let direct = company(&pool, custom_team, false).await;
+    value(
+        &pool,
+        direct,
+        definition,
+        PropertyValue::SelectOption(vec![option]),
+    )
+    .await;
+    sqlx::query!(
+        "UPDATE team_crm_settings SET legacy_stage_ids = $2 WHERE team_id = $1",
+        custom_team,
+        json!({StageOption::Demo.uuid().to_string(): option})
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mapped = company(&pool, custom_team, false).await;
+    stage(&pool, mapped, StageOption::Demo).await;
+    // Entity properties allow non-company items to share the same definition.
+    let contact = macro_uuid::generate_uuid_v7().to_string();
+    sqlx::query!("INSERT INTO entity_properties (id, entity_id, entity_type, property_definition_id, values) VALUES ($1, $2, 'CONTACT', $3, $4)", macro_uuid::generate_uuid_v7(), contact, definition, json!({"type":"SelectOption","value":[option]})).execute(&pool).await.unwrap();
+
+    sqlx::query!("INSERT INTO entity_properties (id, entity_id, entity_type, property_definition_id, values) VALUES ($1, $2, 'DOCUMENT', $3, $4)", macro_uuid::generate_uuid_v7(), direct.to_string(), definition, json!({"type":"SelectOption","value":[option]})).execute(&pool).await.unwrap();
+
+    MACRO_DB_MIGRATIONS.run(&pool).await.unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        5
+    );
+    assert!(copy(&pool, archived).await.is_none());
+    assert!(copy(&pool, unresolved).await.is_none());
+    let latest = copy(&pool, changed).await.unwrap();
+    assert_ne!(old_entry.row, latest.row);
+    assert_eq!(
+        cells(&pool, old_entry.row).await["Owner"],
+        serde_json::to_value(user(OWNER)).unwrap()
+    );
+    assert_eq!(
+        cells(&pool, latest.row).await["Owner"],
+        serde_json::to_value(user(MEMBER)).unwrap()
+    );
+    assert_eq!(
+        cells(&pool, copy(&pool, unchanged).await.unwrap().row).await["Stage"],
+        json!("Demo")
+    );
+    assert_eq!(
+        cells(&pool, copy(&pool, direct).await.unwrap().row).await["Stage"],
+        json!("Custom")
+    );
+    assert_eq!(sqlx::query_scalar!("SELECT count(*) FROM entity_properties WHERE entity_type = 'CONTACT' AND property_definition_id = $1", definition).fetch_one(&pool).await.unwrap(), Some(1));
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT count(*) FROM property_definitions WHERE id = $1",
+            definition
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(1)
+    );
+
+    assert_eq!(sqlx::query_scalar!("SELECT count(*) FROM entity_properties WHERE entity_type = 'DOCUMENT' AND property_definition_id = $1", definition).fetch_one(&pool).await.unwrap(), Some(1));
+
+    CompaniesRepositoryImpl::new(pool.clone())
+        .set_company_hidden_for_viewer(&team, &archived, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        cells(&pool, copy(&pool, archived).await.unwrap().row).await["Stage"],
+        json!("Lead")
+    );
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        3
+    );
+    // Repeating the cleanup changes nothing, including the non-company value.
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        3
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn cleanup_preserves_complete_snapshots_for_restore(pool: PgPool) {
+    use crm_core::companies_repo::CompaniesRepository;
+    use crm_outbound::companies_repo::CompaniesRepositoryImpl;
+
+    let team = fixture(&pool, DEAL_COPY).await;
+    let locked = company(&pool, team, false).await;
+    stage(&pool, locked, StageOption::Lead).await;
+    owner(&pool, locked, OWNER).await;
+    revenue(&pool, locked, 123.0).await;
+    let extra = company(&pool, team, false).await;
+    owner(&pool, extra, OWNER).await;
+    migrate_past_cleanup(&pool).await.unwrap();
+    let removed = copy(&pool, locked).await.unwrap();
+    sqlx::query!("DELETE FROM database_rows WHERE id = $1", removed.row)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // An extra, unrecorded key must preserve the copied Owner as well.
+    revenue(&pool, extra, 456.0).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query!("SELECT id FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1 AND property_definition_id = '00000001-0000-0000-0000-000000000010' FOR UPDATE", locked.to_string())
+        .fetch_one(&mut *held).await.unwrap();
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        5
+    );
+    held.rollback().await.unwrap();
+    let repo = CompaniesRepositoryImpl::new(pool.clone());
+    repo.set_company_hidden_for_viewer(&team, &locked, true, None)
+        .await
+        .unwrap();
+    repo.set_company_hidden_for_viewer(&team, &locked, false, None)
+        .await
+        .unwrap();
+    assert_eq!(copy(&pool, locked).await.unwrap().row, removed.row);
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT count(*) FROM database_rows WHERE id = $1",
+            removed.row
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(0)
+    );
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The unchanged snapshot can now be removed in full. The extra-key
+    // company's full source remains available to the next copy.
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        2
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn cleanup_keeps_late_writes_renamed_stages_and_lock_skipped_copies(pool: PgPool) {
+    let team = fixture(&pool, DEAL_COPY).await;
+    let changed = company(&pool, team, false).await;
+    owner(&pool, changed, OWNER).await;
+    stage(&pool, changed, StageOption::Lead).await;
+    let renamed = company(&pool, team, false).await;
+    stage(&pool, renamed, StageOption::Demo).await;
+    let locked = company(&pool, team, false).await;
+    owner(&pool, locked, OWNER).await;
+    let generated = company(&pool, team, false).await;
+    let option_locked = Uuid::parse_str("50000000-0000-7000-8000-000000000001").unwrap();
+    sqlx::query!(
+        "UPDATE crm_companies SET id = $2 WHERE id = $1",
+        generated,
+        option_locked
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Pin source order: a later option conflict must preserve the Owner
+    // already verified for this company.
+    owner(&pool, option_locked, OWNER).await;
+    stage(&pool, option_locked, StageOption::Customer).await;
+    sqlx::query!("UPDATE entity_properties SET id = CASE WHEN property_definition_id = '00000001-0000-0000-0000-000000000011' THEN '40000000-0000-7000-8000-000000000001'::uuid ELSE '40000000-0000-7000-8000-000000000002'::uuid END WHERE entity_type = 'COMPANY' AND entity_id = $1", option_locked.to_string()).execute(&pool).await.unwrap();
+    let generated = company(&pool, team, false).await;
+    let uncontended = Uuid::parse_str("50000000-0000-7000-8000-000000000002").unwrap();
+    sqlx::query!(
+        "UPDATE crm_companies SET id = $2 WHERE id = $1",
+        generated,
+        uncontended
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    owner(&pool, uncontended, OWNER).await;
+    migrate(&pool).await.unwrap();
+    let no_settings_team = another_team(&pool, OUTSIDER).await;
+    let no_settings = company(&pool, no_settings_team, false).await;
+    stage(&pool, no_settings, StageOption::Lead).await;
+    sqlx::query!(
+        "SELECT crm_copy_company_deal_fields($1, true)",
+        &[no_settings]
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "DELETE FROM team_crm_settings WHERE team_id = $1",
+        no_settings_team
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    owner(&pool, changed, MEMBER).await;
+    sqlx::query!(
+        "UPDATE property_options SET string_value = 'Renamed' WHERE id = $1",
+        StageOption::Demo.uuid()
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query!(
+        "SELECT id FROM crm_companies WHERE id = $1 FOR UPDATE",
+        locked
+    )
+    .fetch_one(&mut *held)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "SELECT id FROM property_options WHERE id = $1 FOR UPDATE",
+        StageOption::Customer.uuid()
+    )
+    .fetch_one(&mut *held)
+    .await
+    .unwrap();
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count!(
+            &pool,
+            "SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY'"
+        ),
+        7
+    );
+    assert_eq!(sqlx::query_scalar!("SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1", uncontended.to_string()).fetch_one(&pool).await.unwrap(), Some(0));
+    held.rollback().await.unwrap();
+
+    // A busy append pipeline makes the retry defer this team's newer Owner.
+    let pipeline = copy(&pool, changed).await.unwrap().pipeline;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query!(
+        "SELECT id FROM crm_pipeline_entities WHERE id = $1 FOR UPDATE",
+        pipeline
+    )
+    .fetch_one(&mut *held)
+    .await
+    .unwrap();
+    // Stop after the cleanup migrations; later DDL on crm_pipeline_entities cannot run under held.
+    migrate_below(&pool, 20261207220739).await;
+    held.rollback().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar!(
+            "SELECT values FROM entity_properties WHERE entity_id = $1 AND entity_type = 'COMPANY' AND property_definition_id = '00000001-0000-0000-0000-000000000011'",
+            changed.to_string()
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        Some(serde_json::to_value(user(MEMBER)).unwrap())
+    );
+    assert_eq!(
+        cells(&pool, copy(&pool, changed).await.unwrap().row).await["Owner"],
+        serde_json::to_value(user(OWNER)).unwrap()
+    );
+    assert_eq!(sqlx::query_scalar!("SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1", changed.to_string()).fetch_one(&pool).await.unwrap(), Some(2));
+    sqlx::raw_sql("CALL crm_retry_company_deal_copies()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("CALL crm_cleanup_company_deal_values()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let latest = cells(&pool, copy(&pool, changed).await.unwrap().row).await;
+    assert_eq!(latest["Stage"], json!("Lead"));
+    assert_eq!(latest["Owner"], serde_json::to_value(user(MEMBER)).unwrap());
+    assert_eq!(sqlx::query_scalar!("SELECT count(*) FROM entity_properties WHERE entity_type = 'COMPANY' AND entity_id = $1", changed.to_string()).fetch_one(&pool).await.unwrap(), Some(0));
+}
+
+fn properties_service(
+    pool: &PgPool,
+) -> PropertiesServiceImpl<PropertiesPgRepo, NoPermissions, NoNotifications> {
+    PropertiesServiceImpl::new(
+        PropertiesPgRepo::new(pool.clone()),
+        None::<NoPermissions>,
+        None::<NoNotifications>,
+    )
+}
+
+async fn read_company_property_ids(pool: &PgPool, viewer: &str, company_id: Uuid) -> Vec<Uuid> {
+    let access = EntityAccessServiceImpl::new(PgAccessRepository::new(pool.clone()));
+    let viewer = MacroUserIdStr::parse_from_str(viewer).unwrap();
+    let receipt = access
+        .generate_entity_access_receipt::<ViewAccessLevel>(
+            &viewer,
+            None,
+            &company_id.to_string(),
+            AccessEntityType::CrmCompany,
+        )
+        .await
+        .unwrap();
+    properties_service(pool)
+        .get_entity_properties(&receipt)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|property| property.property_definition_id)
+        .collect()
+}
+
+struct NoPermissions;
+impl properties_core::PermissionService for NoPermissions {
+    type Err = anyhow::Error;
+    async fn mint_view_receipt<'a>(
+        &self,
+        _: Option<&'a MacroUserIdStr<'a>>,
+        _: &str,
+        _: AccessEntityType,
+    ) -> Result<properties_core::model::ViewReceipt, Self::Err> {
+        unreachable!("reads already hold a view receipt")
+    }
+    async fn mint_edit_receipt<'a>(
+        &self,
+        _: &MacroUserIdStr<'a>,
+        _: &str,
+        _: AccessEntityType,
+    ) -> Result<properties_core::model::EditReceipt, Self::Err> {
+        unreachable!("reads do not edit properties")
+    }
+    async fn mint_document_view_receipts<'a>(
+        &self,
+        _: &MacroUserIdStr<'a>,
+        _: &[Uuid],
+    ) -> Result<Vec<properties_core::model::ViewReceipt>, Self::Err> {
+        unreachable!("reads do not read task relationships")
+    }
+    async fn mint_document_edit_receipts<'a>(
+        &self,
+        _: &MacroUserIdStr<'a>,
+        _: &[Uuid],
+    ) -> Result<Vec<properties_core::model::EditReceipt>, Self::Err> {
+        unreachable!("reads do not edit task relationships")
+    }
+    async fn check_crm_reference_visibility<'a>(
+        &self,
+        _: Option<&MacroUserIdStr<'a>>,
+        _: &[Uuid],
+        _: &[Uuid],
+    ) -> Result<(), Self::Err> {
+        unreachable!("reads do not edit CRM reference properties")
+    }
+    async fn grant_permissions_to_task<'a>(
+        &self,
+        _: &[MacroUserIdStr<'a>],
+        _: &str,
+    ) -> Result<(), Self::Err> {
+        unreachable!("reads do not grant task access")
+    }
+}
+
+struct NoNotifications;
+impl properties_core::NotificationService for NoNotifications {
+    type Err = anyhow::Error;
+    async fn send_task_assigned<'a>(
+        &self,
+        _: properties_core::model::TaskAssignedNotification<'a>,
+    ) -> Result<(), Self::Err> {
+        unreachable!("reads do not assign tasks")
     }
 }

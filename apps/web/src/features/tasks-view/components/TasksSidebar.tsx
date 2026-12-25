@@ -5,6 +5,7 @@ import { FavoriteContextMenu } from '@app/features/favorites/FavoriteContextMenu
 import { FavoriteIcon } from '@app/features/favorites/FavoriteIcon';
 import { FavoriteUnreadIndicator } from '@app/features/favorites/FavoriteUnreadIndicator';
 import { useProjectSavedViews } from '@app/features/projects/context/project-saved-views-context';
+import { openProject } from '@app/features/projects/open-project';
 import { ProjectSavedViewsList } from '@app/features/projects/views/project-saved-views';
 import { SidebarRoutineSuggestions } from '@app/features/routine-suggestions/routine-suggestions';
 import { useFeatureFlag } from '@app/lib/analytics/posthog';
@@ -48,11 +49,17 @@ function TasksNavigation(props: {
   const { state } = useTasksView();
   const projectViews = useProjectSavedViews();
   const timeView = useTasksTimeView();
+
+  // A selected project view, or a new one's draft, replaces the built-in
+  // project scopes, as saved task views and their drafts replace task tabs.
+  const projectViewShown = () =>
+    Boolean(projectViews?.selectedId()) || Boolean(projectViews?.creating());
+
   const isActive = (id: TasksTab) =>
     !timeView() &&
     !state.savedViewActive &&
     state.tab === id &&
-    (!isProjectTab(id) || !projectViews?.selectedId());
+    (!isProjectTab(id) || !projectViewShown());
 
   return (
     <ViewSidebar.Nav aria-label={props.label}>
@@ -102,12 +109,15 @@ function TaskFavorites(props: {
   const data = useFavoritesData();
   const layout = useSplitLayout();
   const { openTask } = useTasksView();
+  // Tasks, projects and folders, mixed in the user's favorite order.
   const favorites = createMemo(() =>
     (data()?.favorites ?? [])
       .filter(
         (favorite) =>
-          favorite.entityType === 'document' &&
-          favorite.documentSubType === 'task'
+          (favorite.entityType === 'document' &&
+            favorite.documentSubType === 'task') ||
+          favorite.entityType === 'initiative' ||
+          favorite.entityType === 'project'
       )
       .sort((left, right) => left.sortOrder - right.sortOrder)
   );
@@ -116,14 +126,22 @@ function TaskFavorites(props: {
     fallbackName: string,
     event: MouseEvent
   ) => {
-    if (openTask({ id: favorite.entityId, fallbackName }, { event })) return;
+    if (favorite.entityType === 'initiative') {
+      openProject(layout, favorite.entityId, { newSplit: event.shiftKey });
+      return;
+    }
+    if (
+      favorite.entityType === 'document' &&
+      openTask({ id: favorite.entityId, fallbackName }, { event })
+    )
+      return;
 
     const result = layout.openWithSplit(favoriteSplitContent(favorite), {
       referredFrom: 'sidebar',
       preferNewSplit: event.shiftKey,
     });
     if (result.status === 'reused' && result.owner !== result.sourceOwner) {
-      toast.alert('Content already open');
+      toast.alert(t('nav.contentAlreadyOpen'));
     }
   };
 
@@ -131,18 +149,18 @@ function TaskFavorites(props: {
     <Show when={favorites().length > 0}>
       <CollapsibleSection.Root
         sectionId="favorites"
-        sectionLabel="Favorites"
+        sectionLabel={t('viewMenus.favorites')}
         open={props.open}
         onOpenChange={props.onOpenChange}
       >
         <CollapsibleSection.Header>
           <CollapsibleSection.Trigger>
-            <span class="min-w-0 truncate">Favorites</span>
+            <span class="min-w-0 truncate">{t('viewMenus.favorites')}</span>
             <CollapsibleSection.Indicator />
           </CollapsibleSection.Trigger>
         </CollapsibleSection.Header>
         <CollapsibleSection.Content>
-          <ViewSidebar.Nav aria-label="Favorite tasks">
+          <ViewSidebar.Nav aria-label={t('viewMenus.favorites')}>
             <For each={favorites()}>
               {(favorite) => (
                 <FavoriteRow favorite={favorite} onOpen={openFavorite} />
@@ -236,17 +254,21 @@ export function TasksSidebar() {
   return (
     <ViewSidebar.Root
       reorderId="tasks"
-      aria-label="Tasks navigation"
+      aria-label={t('tasksView.navigation')}
       class="relative"
     >
       <SidebarCreateHeader
-        title="Tasks"
+        title={t('nav.tasks')}
         createAction={
           !isTouchDevice() ? (
             <TasksCreateAction presentation="sidebar" />
           ) : undefined
         }
-        label={isProjectTab(state.tab) ? t('viewMenus.newProject') : 'New task'}
+        label={
+          isProjectTab(state.tab)
+            ? t('viewMenus.newProject')
+            : t('viewMenus.newTask')
+        }
         onCreate={() =>
           layout.popoverSplit({
             type: 'component',

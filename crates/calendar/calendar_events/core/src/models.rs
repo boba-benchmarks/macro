@@ -6,7 +6,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use super::acting::{ActorInboxes, OwnOrganizers, OwnedInbox};
+use super::time_zone::ReminderTimeZones;
+
+pub use super::acting::{ActorInboxes, InboxOwnership, OwnOrganizers, OwnedInbox};
 pub use super::capabilities::{GuestPolicy, ViewerCapabilities};
 
 /// Read and write events on every calendar the user can access. Covers the
@@ -592,6 +594,9 @@ pub struct CalendarEventSourceContent {
     pub creator_email: Option<String>,
     /// Provider-reported creator display name.
     pub creator_name: Option<String>,
+    /// Provider event color identifier on this copy (`"1"`–`"11"` on Google).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_id: Option<String>,
 }
 
 /// A stable, first-class Macro calendar event entity.
@@ -652,6 +657,11 @@ pub struct CalendarEvent {
     /// Provider-reported creator display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_name: Option<String>,
+    /// Provider event color identifier of the canonical copy (`"1"`–`"11"` on
+    /// Google). Omitted from stored projections when absent so events synced
+    /// without an event color still compare equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_id: Option<String>,
     /// Direct join URL when known.
     pub conference_url: Option<String>,
     /// Which conferencing system backs `conference_url`. `None` whenever no
@@ -718,6 +728,11 @@ pub struct CalendarEventOverride {
     pub description: Option<String>,
     /// Optional replacement location.
     pub location: Option<String>,
+    /// Replacement provider event color identifier for this occurrence alone
+    /// (`""` clears a series color back to the calendar's color). Omitted when
+    /// the occurrence inherits the series color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_id: Option<String>,
     /// Optional replacement status.
     pub status: Option<EventStatus>,
     /// Instance visibility, when explicitly supplied by the provider. Kept
@@ -742,6 +757,7 @@ impl CalendarEventOverride {
             title: self.title.as_deref(),
             description: self.description.as_deref(),
             location: self.location.as_deref(),
+            color_id: self.color_id.as_deref(),
             status: self.status,
         }
     }
@@ -780,6 +796,8 @@ pub struct OccurrenceContent<'a> {
     pub description: Option<&'a str>,
     /// Replacement location.
     pub location: Option<&'a str>,
+    /// Replacement provider event color identifier (`""` clears a series color).
+    pub color_id: Option<&'a str>,
     /// Replacement status.
     pub status: Option<EventStatus>,
 }
@@ -805,6 +823,13 @@ impl CalendarEvent {
             self.location = Some(location.to_string());
             for source in &mut self.sources {
                 source.location = Some(location.to_string());
+            }
+        }
+        if let Some(color_id) = content.color_id {
+            let next = (!color_id.is_empty()).then(|| color_id.to_string());
+            self.color_id.clone_from(&next);
+            for source in &mut self.sources {
+                source.color_id.clone_from(&next);
             }
         }
         if let Some(status) = content.status {
@@ -890,6 +915,8 @@ pub struct OccurrenceException {
     pub description: Option<String>,
     /// Replacement location.
     pub location: Option<String>,
+    /// Replacement provider event color identifier (`""` clears a series color).
+    pub color_id: Option<String>,
     /// Replacement status.
     pub status: Option<EventStatus>,
     /// Instance-scoped attendee list replacing the series list for this
@@ -904,6 +931,7 @@ impl OccurrenceException {
             title: self.title.as_deref(),
             description: self.description.as_deref(),
             location: self.location.as_deref(),
+            color_id: self.color_id.as_deref(),
             status: self.status,
         }
     }
@@ -934,9 +962,15 @@ impl OccurrenceListing {
             exception,
             ..
         } = self;
+        let has_override = exception.status.is_some() || exception.attendees.is_some();
         event.apply_occurrence_content(exception.content());
         if let Some(attendees) = exception.attendees {
             event.attendees = attendees;
+        }
+        if has_override {
+            event.viewer_can = event
+                .viewer_can
+                .for_occurrence_attendees(event.status, &event.attendees);
         }
         (event, occurrence)
     }
@@ -1567,12 +1601,11 @@ pub struct CalendarEventMutationTarget {
 }
 
 impl CalendarEventMutationTarget {
-    /// The actor's inbox the addressed copy syncs through: every write to the
-    /// copy goes out through its grant, so the actor organizes or attends the
-    /// copy only as this inbox. `None` when the actor does not own it, as for
-    /// a delegate.
+    /// The actor's directly owned inbox the addressed copy syncs through:
+    /// organizer and guest-invite policy on update and invite currently check
+    /// direct ownership only. `None` when the actor does not directly own it.
     pub fn copy_inbox(&self) -> Option<&OwnedInbox> {
-        self.actor.as_ref()?.inbox(self.email_link_id)
+        self.actor.as_ref()?.own_inbox(self.email_link_id)
     }
 
     /// Provider identifier the mutation must address: the recurring master
@@ -1581,6 +1614,14 @@ impl CalendarEventMutationTarget {
         self.provider_recurring_event_id
             .as_deref()
             .unwrap_or(&self.provider_event_id)
+    }
+
+    /// The stored source's own provider identifier when it is an expanded
+    /// instance standing in for its master.
+    pub fn stand_in_provider_event_id(&self) -> Option<&str> {
+        self.provider_recurring_event_id
+            .as_ref()
+            .map(|_| self.provider_event_id.as_str())
     }
 
     /// Build the provider target for a mutation over the supplied window.
@@ -1600,8 +1641,8 @@ impl CalendarEventMutationTarget {
     }
 }
 
-/// One of the requester's own copies of a meeting: the event held through
-/// one of their inboxes under the meeting's iCalendar UID.
+/// One of the requester's copies of a meeting: the event held through one of
+/// their own or linked inboxes under the meeting's iCalendar UID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeetingCopy {
     /// The copy's event id.
@@ -2080,8 +2121,8 @@ pub struct DueCalendarReminder {
     pub title: String,
     /// The occurrence's time.
     pub time: EventTime,
-    /// Zone for rendering local clock times: the event's, else its calendar's.
-    pub display_time_zone: Option<String>,
+    /// The zones its clock times could be shown in.
+    pub time_zones: ReminderTimeZones,
     /// Whether the owner declined this occurrence; declined events alert
     /// nobody, matching Google's default.
     pub declined: bool,
@@ -2232,6 +2273,9 @@ pub struct AppliedGoogleGrant {
     pub changed: bool,
     /// Newly scheduled idempotent work.
     pub jobs: Vec<CalendarBackfillJob>,
+    /// Whether this grant transition turned off a previously enabled calendar
+    /// projection and purged its local `calendar_events` rows.
+    pub calendar_disabled: bool,
 }
 
 /// A calendar in a provider account.

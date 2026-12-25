@@ -1,5 +1,5 @@
-import { useSoupFilterPersistence } from '@app/features/next-soup/use-soup-filter-persistence';
-import { useFeatureFlag } from '@app/lib/analytics/posthog';
+import { useDevtoolsAllowed } from '@app/features/devtools/primitives/allowed';
+import { openDevtools } from '@app/features/devtools/primitives/shell';
 import {
   clearAllDebugSettings,
   DEBUG_SETTINGS,
@@ -8,7 +8,7 @@ import {
   getDebugSetting,
   setDebugSetting,
 } from '@app/lib/debugSettings';
-import { enableSoupFilterPersistence } from '@core/constant/featureFlags';
+import { useSettingsState } from '@core/constant/SettingsState';
 import { Button, ToggleSwitch } from '@ui';
 import { For, Show } from 'solid-js';
 import { CacheSyncDebug } from './components/cache-sync-debug';
@@ -33,9 +33,8 @@ function DebugSettingRow(props: { setting: DebugSettingDef }) {
 
 export function Admin() {
   const hasActiveSettings = () => Object.keys(debugSettings()).length > 0;
-  const soupFilterPersistenceFlag = useFeatureFlag(enableSoupFilterPersistence);
-  const [shouldPersistSoupFilters, setShouldPersistSoupFilters] =
-    useSoupFilterPersistence();
+  const devtoolsAllowed = useDevtoolsAllowed();
+  const { closeSettings } = useSettingsState();
 
   return (
     <SettingsPage
@@ -52,17 +51,23 @@ export function Admin() {
         </Button>
       }
     >
-      <Show when={soupFilterPersistenceFlag().enabled}>
+      <Show when={devtoolsAllowed()}>
         <SettingsCard>
           <SettingsRow
-            label="Persist list filters"
-            description="Keep soup filters and the last selected tab across reloads on this device."
+            label="Devtools"
+            description="Feature flags, logs, and what the app reports while it runs."
           >
-            <ToggleSwitch
-              size="md"
-              checked={shouldPersistSoupFilters()}
-              onChange={setShouldPersistSoupFilters}
-            />
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                // Settings goes first: devtools opens over the page behind it.
+                closeSettings();
+                openDevtools();
+              }}
+            >
+              Open devtools
+            </Button>
           </SettingsRow>
         </SettingsCard>
       </Show>

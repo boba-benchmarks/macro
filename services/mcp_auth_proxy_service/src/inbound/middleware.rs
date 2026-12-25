@@ -143,6 +143,20 @@ pub async fn validate_bearer(
     mut request: Request<Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // A caller naming an account manager grant means to act for the managed
+    // person; MCP would act as the key's own account (the agent). Refuse it
+    // rather than act for someone the caller didn't mean.
+    if request
+        .headers()
+        .contains_key(macro_auth::credential::ACCOUNT_MANAGER_GRANT_HEADER)
+    {
+        tracing::warn!("refused an account manager grant header at the MCP endpoint");
+        let mut response = Response::new(Body::from(
+            macro_auth::credential::CredentialError::AccountManagerGrantWithoutUserApiKey.code(),
+        ));
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        return response;
+    }
     if let Some(keys) = &auth.user_api_keys
         && let Some(key) = request
             .headers()
@@ -179,13 +193,15 @@ pub async fn validate_bearer(
 
     // A code-mode credential signed with its session's scope is checked per
     // request path; MCP calls tools at one path and has no session to scope
-    // their own credentials to, so it accepts none of them.
+    // their own credentials to, so it accepts none of them. An artifact
+    // page's credential is scoped even if it signs no scope.
     if let JwtToken::MacroApiToken(api) = &jwt_token
-        && api.agent_scope.is_some()
+        && (api.agent_scope.is_some() || api.artifact_id.is_some())
     {
         tracing::warn!(
             agent_correlation_id = ?api.agent_correlation_id,
             agent_session_id = ?api.agent_session_id,
+            artifact_id = ?api.artifact_id,
             "refused a scoped code-mode credential at the MCP endpoint"
         );
         let mut response = Response::new(Body::empty());

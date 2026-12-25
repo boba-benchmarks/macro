@@ -466,7 +466,7 @@ fn the_roll_out_publishes_waits_for_staging_then_sets_both_families_with_only_th
         calls(temp.path()),
         [
             format!(
-                "--env dev images publish --version {VERSION} --manifest {} --by https://example.invalid/run/1|key=operator-key|doppler=none",
+                "--env dev images publish --version {VERSION} --manifest {} --by https://example.invalid/run/1 --yes|key=operator-key|doppler=none",
                 manifest.display()
             ),
             format!(
@@ -708,6 +708,9 @@ esac"#,
             "-c",
             "export PATH=\"$STUB_BIN:$PATH\"\nexec bash \"$STUB_SCRIPT\"",
         ])
+        // CI's dev shell sets `BASH_ENV`, which would put the real
+        // `realpath` back in front of the stand-in.
+        .env_remove("BASH_ENV")
         .current_dir(&root)
         .env("STUB_BIN", &bin)
         .env("STUB_DIR", temp.path())
@@ -779,4 +782,43 @@ fn the_build_job_pushes_to_the_nix_cache_even_when_its_build_fails() {
     let push = position("Push what the build built to the nix cache");
     assert!(snapshot < build && build < push);
     assert_eq!(steps[push]["if"].as_str(), Some("always()"));
+}
+
+#[test]
+fn the_rollout_cli_is_built_with_the_operator_commands() {
+    // Without `operator` the binary is only the guest daemon: no `--env`, no
+    // `images`, and the roll-out job fails on its first call.
+    let workflow: serde_yaml::Value =
+        serde_yaml::from_str(&super::firecracker_image_rollout().to_string().unwrap()).unwrap();
+    let build = workflow["jobs"]
+        .as_mapping()
+        .unwrap()
+        .values()
+        .flat_map(|job| job["steps"].as_sequence().into_iter().flatten())
+        .find(|step| step["name"].as_str() == Some("Build the rollout CLI"))
+        .expect("a step builds the rollout CLI");
+    assert_eq!(build["env"]["CLI_DEFAULT_FEATURES"].as_str(), Some("false"));
+    assert_eq!(build["env"]["CLI_FEATURE"].as_str(), Some("operator"));
+}
+
+/// A private repository refuses a fetch without a credential, and the
+/// checkout keeps none: `validate` sends the job's token when it fetches
+/// main's history.
+#[test]
+fn validate_fetches_main_with_the_job_token() {
+    let program = format!(
+        "git init -q\ngit remote add origin \"$TEST_URL\"\n{}",
+        include_str!("../scripts/firecracker_image_rollout_validate.sh")
+    );
+    assert_eq!(
+        crate::workflows::steps::test::authorization_sent(
+            &program,
+            &[
+                ("ENVIRONMENT", "dev"),
+                ("IMAGE_VERSION", "macro-box/2026-11-24a"),
+                ("SOURCE_SHA", "aee4f581307959e81aa25037175675219f3c9ab6"),
+            ],
+        ),
+        [crate::workflows::steps::test::TEST_TOKEN_AUTHORIZATION]
+    );
 }

@@ -20,7 +20,7 @@ fn agent(owner: BotOwner) -> Agent {
         instructions: "Fix the root cause and add tests.".to_string(),
         harness: "macrod".to_string(),
         harness_id: Some(HarnessId::new_from_uuid(Uuid::new_v4())),
-        default_model: "claude-sonnet-4-5".to_string(),
+        default_model: "claude-sonnet-5-5".to_string(),
         channel_scope: AgentChannelScope::Selected,
         channel_ids: vec![Uuid::new_v4()],
         mcp: AgentMcpServers::Selected {
@@ -112,4 +112,44 @@ fn named_fields_replace_and_travel_with_their_partners() {
     assert_eq!(update.auto_accept_permissions, Some(false));
     assert!(!update.is_coding);
     assert_eq!(update.instructions, current.instructions);
+}
+
+#[test]
+fn a_legacy_product_pin_reads_as_its_integration_once() {
+    let selected: AgentMcpServers = serde_json::from_value(serde_json::json!({
+        "scope": "selected",
+        "servers": [
+            { "app_slug": "google_drive", "server_name": "Google Drive" },
+            { "app_slug": "linear", "server_name": "Linear" },
+            { "app_slug": "google_sheets", "server_name": "Google Sheets" },
+            { "app_slug": "microsoft_onedrive", "server_name": "OneDrive" }
+        ]
+    }))
+    .unwrap();
+    let slugs = |servers: &AgentMcpServers| {
+        servers
+            .servers()
+            .iter()
+            .map(|server| server.app_slug.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        slugs(&selected),
+        ["google", "linear", "google", "microsoft"],
+        "read as the integration"
+    );
+    assert_eq!(
+        slugs(&selected.into_integrations()),
+        ["google", "linear", "microsoft"],
+        "each integration once, at its first place"
+    );
+    let stored = AgentMcpServers::from_columns(
+        "selected",
+        vec![AgentMcpServer {
+            app_slug: "google_docs".to_owned(),
+            server_name: "Google Docs".to_owned(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(slugs(&stored), ["google"], "a stored pin too");
 }

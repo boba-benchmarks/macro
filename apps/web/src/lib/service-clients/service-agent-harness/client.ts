@@ -8,6 +8,7 @@ import {
 } from '../ai-usage-limit';
 import { getCreateComputerScreenTicketUrl } from './generated/client';
 import type {
+  AgentDefaultsBody,
   AgentModeChoiceResponse,
   AgentRepositoriesResponse,
   AgentRepositoryBranchesResponse,
@@ -52,6 +53,7 @@ import {
 } from './no-runtime-access';
 
 export type {
+  AgentDefaultsBody,
   ArchiveCause,
   AutoArchiveOverridesBody,
   AutoArchivePreferencesBody,
@@ -480,6 +482,24 @@ export const agentHarnessServiceClient = {
     );
   },
 
+  getAgentDefaults() {
+    return fetchWithToken<AgentDefaultsBody>(
+      `${agentHarnessHost}/agent-defaults`,
+      { method: 'GET' }
+    );
+  },
+
+  setAgentDefaults(defaults: AgentDefaultsBody) {
+    return fetchWithToken<AgentDefaultsBody>(
+      `${agentHarnessHost}/agent-defaults`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(defaults),
+      }
+    );
+  },
+
   getAutoArchivePreferences() {
     return fetchWithToken<AutoArchivePreferencesBody>(
       `${agentHarnessHost}/agent-auto-archive-preferences`,
@@ -663,4 +683,82 @@ export const agentHarnessServiceClient = {
       }
     );
   },
+
+  /** Live and persisted subagent runs for a parent session, newest first. */
+  listSubagentRuns(sessionId: string) {
+    return fetchWithToken<ListSubagentRunsResponse>(
+      `${agentHarnessHost}/agent-sessions/${sessionId}/subagents`,
+      { method: 'GET' }
+    );
+  },
+
+  /** Stop a running background subagent belonging to this session. */
+  stopSubagentRun(sessionId: string, runId: string) {
+    return fetchWithToken<SubagentRunActionResponse>(
+      `${agentHarnessHost}/agent-sessions/${sessionId}/subagents/${runId}/stop`,
+      { method: 'POST' }
+    );
+  },
+};
+
+export type SubagentMode = 'passive' | 'active';
+
+export type SubagentRunStatus =
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'running'
+  | 'needs_input';
+
+export type SubagentArtifact = {
+  kind: string;
+  id: string;
+  title?: string | null;
+};
+
+/** A call a subagent run holds for the owner's approval; answer it at
+ * `POST /agent-sessions/{runId}/tool-approvals/{approvalId}`. */
+export type SubagentPendingApproval = {
+  approvalId: string;
+  serverSlug: string;
+  serverName: string;
+  toolName: string;
+  /** For a `macro-sdk` hold, the held program: `{methods, sdk, module?}`. */
+  arguments: unknown;
+  requestedBy?: string | null;
+  approver?: string | null;
+};
+
+export type SubagentRunSnapshot = {
+  runId: string;
+  title: string;
+  mode: SubagentMode;
+  status: SubagentRunStatus;
+  model: string;
+  tier?: string | null;
+  reasoningEffort?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+  toolCount: number;
+  currentTool?: string | null;
+  recentSteps?: string[];
+  artifacts?: SubagentArtifact[];
+  resultPreview?: string | null;
+  /** Omitted when none wait. */
+  pendingApprovals?: SubagentPendingApproval[];
+};
+
+export type ListSubagentRunsResponse = {
+  runs: SubagentRunSnapshot[];
+};
+
+export type SubagentRunActionResponse = {
+  runId: string;
+  title: string;
+  mode: SubagentMode;
+  status: SubagentRunStatus;
+  model: string;
+  tier?: string | null;
+  reasoningEffort?: string | null;
+  result: string;
 };

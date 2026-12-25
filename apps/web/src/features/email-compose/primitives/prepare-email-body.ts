@@ -26,11 +26,16 @@ import {
   type ClassedBlockNode,
 } from '@macro-inc/lexical-core';
 import {
+  addChecklistMarkers,
+  removeChecklistMarkers,
+} from '@macro-inc/lexical-core/email-checklists';
+import {
   $addUpdateTag,
   $createLineBreakNode,
   $createParagraphNode,
   $createTextNode,
   $getRoot,
+  $isElementNode,
   $isLineBreakNode,
   $setSelection,
   COMMAND_PRIORITY_EDITOR,
@@ -223,6 +228,7 @@ const $appendPreviousEmail = (
       });
       quoteNode.append(htmlNode);
     } else {
+      removeChecklistMarkers(dom);
       const nodes = $generateNodesFromDOM(editor, dom);
       nodes.forEach((node) => {
         quoteNode.append(node);
@@ -274,6 +280,29 @@ function removeAppendedThread(
     },
     { discrete: true }
   );
+}
+
+/**
+ * The caret at the end of what the user wrote: before the appended thread
+ * when there is one, which may be folded out of sight, else at the body's end.
+ */
+export function $selectEndOfNote(replyingToId: string | undefined) {
+  for (const node of $findPreviousEmailNode(replyingToId)) {
+    if (!node) break;
+    const quote = node.getTopLevelElement() ?? node;
+    const note = quote.getPreviousSibling();
+    if ($isElementNode(note)) {
+      note.selectEnd();
+    } else {
+      // Nothing above the quote yet, or a block such as an image whose end
+      // is the quote's start: give the note a line of its own.
+      const line = $createParagraphNode();
+      quote.insertBefore(line);
+      line.select();
+    }
+    return;
+  }
+  $getRoot().selectEnd();
 }
 
 /** Whether the appended thread forwards or quotes, read from its header. */
@@ -470,6 +499,20 @@ export function prepareEmailBody(
   return prepareEmailBodyFromHtml(generatedHtml, appendReply);
 }
 
+/** Editor HTML with the thread a saved draft appends, marked to reopen as it. */
+export function appendThreadToEditorHtml(
+  html: string,
+  { replyingTo, replyType }: Omit<AppendedReply, 'reopenable'>
+) {
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  if (!parsed.body.querySelector('.macro_quote')) {
+    parsed.body.appendChild(
+      getAppendedReplyElement(replyingTo, replyType, true)
+    );
+  }
+  return parsed.body.innerHTML;
+}
+
 /**
  * Same pipeline as {@link prepareEmailBody}, but starting from
  * editor-generated HTML instead of a live editor — for callers holding a
@@ -513,10 +556,25 @@ export function prepareEmailBodyFromHtml(
     parsed.body.appendChild(appendedReplyElement);
   }
 
+  const hasWrittenContent = bodyHasWrittenContent(parsed.body);
+  addChecklistMarkers(parsed.body);
+
   const html = encodeBase64UrlUtf8(parsed.body.outerHTML);
   const bodyHtml = html;
-  const bodyText = parsed.body.firstChild?.textContent ?? '';
-  const hasWrittenContent = bodyHasWrittenContent(parsed.body);
+  // Preserve quoted styles in HTML, but exclude CSS from the plain-text part.
+  for (const style of parsed.body.querySelectorAll('style')) style.remove();
+  // Keep list-item boundaries when textContent discards the HTML structure.
+  // Lexical nests lists either inside a labeled item or in a wrapper item.
+  for (const list of parsed.body.querySelectorAll('ul, ol')) {
+    for (const item of Array.from(list.children).slice(1)) item.before('\n');
+    if (list.parentElement?.tagName === 'LI' && list.previousSibling) {
+      list.before('\n');
+    }
+  }
+  // A checklist can follow an introductory block; include every body block.
+  const bodyText = Array.from(parsed.body.childNodes)
+    .map((node) => node.textContent ?? '')
+    .join('\n');
 
   return { bodyHtml, bodyText, hasWrittenContent, mentions };
 }
@@ -527,9 +585,7 @@ const STANDALONE_MEDIA_SELECTOR = 'img, video, audio, iframe, svg';
 /**
  * Whether any block outside the quoted thread holds text or media. Every
  * block counts, not just the first: a reply can open with an image, an empty
- * line before a list, or a heading. The free plan's watermark, which Send
- * Later saves with the draft and a reopened draft wraps in a block, is not
- * the user's writing either.
+ * line before a list, or a heading.
  */
 function bodyHasWrittenContent(body: HTMLElement): boolean {
   return Array.from(body.childNodes).some((block) => {
@@ -542,14 +598,8 @@ function bodyHasWrittenContent(body: HTMLElement): boolean {
       if (isMedia) return true;
     }
 
-    return textWithoutWatermark(block).trim() !== '';
+    return (block.textContent ?? '').trim() !== '';
   });
-}
-
-function textWithoutWatermark(node: Node): string {
-  if (!(node instanceof Element)) return node.textContent ?? '';
-  if (node.classList.contains('macro-watermark-node')) return '';
-  return Array.from(node.childNodes).map(textWithoutWatermark).join('');
 }
 
 /**

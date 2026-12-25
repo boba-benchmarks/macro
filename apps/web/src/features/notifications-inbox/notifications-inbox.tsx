@@ -4,6 +4,7 @@ import { enablePasswords } from '@core/constant/featureFlags';
 import { useSettingsState } from '@core/constant/SettingsState';
 import { useUserId } from '@core/context/user';
 import { getDisplayNameParts, tryMacroId } from '@core/user';
+import { getShownEmailFor } from '@core/user/displayName';
 import { openExternalUrl } from '@core/util/url';
 import { createUserScopedStorage } from '@core/util/userScopedStorage';
 import {
@@ -95,6 +96,7 @@ function createAppNotificationsInboxContext(
         revalidateNotifications: revalidateNotificationReaders,
       }),
     userName,
+    memberEmail: getShownEmailFor,
     senderName,
     openUrl: openExternalUrl,
     filterStorage: {
@@ -152,10 +154,11 @@ export function NotificationsInbox() {
               isOpen: calendarPreview.isOpen,
               refocus: calendarPreview.refocus,
             }}
-            onOpen={(row, { newSplit, newTab, notification }) =>
+            onOpen={(row, { newSplit, newTab, forceInApp, notification }) =>
               openNotificationInSplit(row, {
                 newSplit,
                 newTab,
+                forceInApp,
                 notification,
                 splitHandle: panel.handle,
                 passwords,

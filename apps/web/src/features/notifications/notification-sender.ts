@@ -1,4 +1,5 @@
 import { match } from 'ts-pattern';
+import { joinedMemberName } from './team-member-joined';
 import type { UnifiedNotification } from './types';
 
 type MetadataAgent = { name: string; avatarUrl?: string | null };
@@ -11,6 +12,8 @@ type SenderMetadataContent = {
   botName?: string;
   routineName?: string;
   computerName?: string;
+  /** An account manager notice names the agent as it was when sent. */
+  managerName?: string | null;
   /**
    * An agent teammate's computer setup names the agent; a ping from agent
    * code also carries its avatar.
@@ -36,6 +39,9 @@ export const UNKNOWN_SENDER_NAME = 'Someone';
 export function getNotificationSenderFallbackName(
   notification: UnifiedNotification
 ): string | undefined {
+  const metadata = notification.notification_metadata;
+  if (metadata.tag === 'team_member_joined')
+    return joinedMemberName(metadata.content);
   const content = senderContent(notification);
 
   return match(notification.notification_metadata.tag)
@@ -43,6 +49,7 @@ export function getNotificationSenderFallbackName(
     .with('ai_response', () => 'Macro agent')
     .with('routine_run_finished', () => content?.routineName)
     .with('agent_sign_in_expiry', () => content?.computerName)
+    .with('account_manager_notice', () => content?.managerName ?? undefined)
     .with('computer_setup', () => content?.agent?.name ?? content?.computerName)
     .with(
       'ping',

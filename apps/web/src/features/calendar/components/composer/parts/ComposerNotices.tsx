@@ -9,12 +9,22 @@ export function ComposerNotices() {
   const providerDeclines = () =>
     model.controller.selectedCalendarOption()?.provider === 'outlook' &&
     model.state().outOfOffice?.autoDeclineMode !== 'decline_none';
+  // Undo leaves with its notice: focus moves to the call row it restored.
+  const undoConferenceRemoval = (event: { currentTarget: HTMLElement }) => {
+    const form = event.currentTarget.closest('form');
+    model.undoConferenceRemoval();
+    queueMicrotask(() =>
+      form
+        ?.querySelector<HTMLElement>('[data-composer-call]:not(:disabled)')
+        ?.focus({ preventScroll: true })
+    );
+  };
   return (
     <>
       <Show when={model.options.detailsReadOnlyReason}>
         {(reason) => <p class="text-xs text-ink-muted">{reason()}</p>}
       </Show>
-      <Show when={model.conferenceLocked()}>
+      <Show when={model.conferenceLocked() || model.conferenceRemovalPending()}>
         <Show
           when={model.conferenceRemovalPending()}
           fallback={
@@ -25,7 +35,7 @@ export function ComposerNotices() {
         >
           <div
             role="status"
-            class="flex min-w-0 gap-3 rounded-lg border border-accent/30 bg-accent-bg p-3 text-xs text-ink"
+            class="flex min-w-0 gap-2 rounded-lg border border-accent/30 bg-accent-bg p-3 text-xs text-ink"
           >
             <InfoIcon class="mt-px size-4 shrink-0 text-accent" />
             <div class="flex min-w-0 flex-col items-start gap-2.5">
@@ -35,7 +45,7 @@ export function ComposerNotices() {
                 variant="secondary"
                 size="sm"
                 disabled={model.formIsDisabled()}
-                onClick={model.undoConferenceRemoval}
+                onClick={undoConferenceRemoval}
               >
                 {t('calendar.undoConferenceRemoval')}
               </Button>

@@ -1,11 +1,14 @@
 //! Unit tests for PropertiesServiceImpl using mockall-generated repo.
 
+mod agent_assignees;
+mod attach;
 mod company_deal_fields;
 mod database_rows;
 mod initiatives;
 mod options_batch;
 mod project_agents;
 mod start_and_due;
+mod task_dependency_receipts;
 mod time_logged;
 
 use super::service_impl::PropertiesServiceImpl;
@@ -174,13 +177,9 @@ impl MacroEventBroker for RecordingEventBroker {
 }
 
 fn service_with_event_broker<B: MacroEventBroker>(
-    mut repo: MockPropertiesRepo,
+    repo: MockPropertiesRepo,
     event_broker: B,
 ) -> PropertiesServiceImpl<MockPropertiesRepo, MockPermissionService, MockNotificationService, B> {
-    repo.expect_copied_company_deal_properties()
-        .returning(|_| Box::pin(async { Ok(Vec::new()) }));
-    repo.expect_retired_company_deal_definitions()
-        .returning(|_| Box::pin(async { Ok(Vec::new()) }));
     PropertiesServiceImpl::new(
         repo,
         None::<MockPermissionService>,
@@ -246,9 +245,24 @@ fn property_option_for_event(
         display_order,
         value,
         color: color.map(str::to_string),
+        group: None,
+        owner: None,
+        source_option_id: None,
+        archived: false,
         created_at,
         updated_at,
     }
+}
+
+/// The Status option row a write stores, as the repository returns it.
+fn stored_status_option(id: Uuid) -> PropertyOption {
+    property_option_for_event(
+        id,
+        SystemPropertyKey::STATUS_UUID,
+        0,
+        PropertyOptionValue::String("Status".to_string()),
+        None,
+    )
 }
 
 fn expect_owned_modifiable_definition(
@@ -1635,6 +1649,21 @@ fn create_mock_permission_service() -> MockPermissionService {
             Box::pin(async move { Ok(receipt) })
         });
     perm_checker
+        .expect_mint_document_edit_receipts()
+        .returning(|_, ids| {
+            let receipts = ids
+                .iter()
+                .map(|id| {
+                    EditReceipt::dangerously_assert_authenticated_user(
+                        caller_user_id(),
+                        &id.to_string(),
+                        entity_access_core::models::EntityType::Document,
+                    )
+                })
+                .collect();
+            Box::pin(async move { Ok(receipts) })
+        });
+    perm_checker
 }
 
 #[tokio::test]
@@ -1910,8 +1939,8 @@ async fn entity_property_event_task_permission_and_transaction_failures_publish_
     permission_repo.expect_link_parent_task().times(0);
     let mut permission_service = MockPermissionService::new();
     permission_service
-        .expect_mint_edit_receipt()
-        .return_once(|_, _, _| Box::pin(async { Err(anyhow!("permission denied")) }));
+        .expect_mint_document_edit_receipts()
+        .return_once(|_, _| Box::pin(async { Err(PropertiesErr::DependencyAccessDenied.into()) }));
     let permission_broker = RecordingEventBroker::default();
     let service = PropertiesServiceImpl::new(
         permission_repo,
@@ -1928,7 +1957,7 @@ async fn entity_property_event_task_permission_and_transaction_failures_publish_
         )
         .await;
 
-    assert!(matches!(result, Err(PropertiesErr::PermissionDenied)));
+    assert!(matches!(result, Err(PropertiesErr::DependencyAccessDenied)));
     assert!(permission_broker.events().is_empty());
 
     let mut transaction_repo = MockPropertiesRepo::new();
@@ -2042,8 +2071,8 @@ async fn test_link_parent_task_requires_edit_on_parent() {
 
     let mut perm_service = MockPermissionService::new();
     perm_service
-        .expect_mint_edit_receipt()
-        .returning(|_, _, _| Box::pin(async { Err(anyhow!("Access denied")) }));
+        .expect_mint_document_edit_receipts()
+        .returning(|_, _| Box::pin(async { Err(PropertiesErr::DependencyAccessDenied.into()) }));
 
     let service =
         PropertiesServiceImpl::new(repo, Some(perm_service), None::<MockNotificationService>);
@@ -2058,7 +2087,10 @@ async fn test_link_parent_task_requires_edit_on_parent() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, crate::error::PropertiesErr::PermissionDenied));
+    assert!(matches!(
+        err,
+        crate::error::PropertiesErr::DependencyAccessDenied
+    ));
 }
 
 #[tokio::test]
@@ -2251,8 +2283,8 @@ async fn test_link_subtasks_requires_edit_on_subtasks() {
 
     let mut perm_service = MockPermissionService::new();
     perm_service
-        .expect_mint_edit_receipt()
-        .returning(|_, _, _| Box::pin(async { Err(anyhow!("Access denied")) }));
+        .expect_mint_document_edit_receipts()
+        .returning(|_, _| Box::pin(async { Err(PropertiesErr::DependencyAccessDenied.into()) }));
 
     let service =
         PropertiesServiceImpl::new(repo, Some(perm_service), None::<MockNotificationService>);
@@ -2267,7 +2299,10 @@ async fn test_link_subtasks_requires_edit_on_subtasks() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, crate::error::PropertiesErr::PermissionDenied));
+    assert!(matches!(
+        err,
+        crate::error::PropertiesErr::DependencyAccessDenied
+    ));
 }
 
 #[tokio::test]
@@ -3330,7 +3365,7 @@ async fn entity_property_event_remove_option_no_mutation_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn canonical_document_task_write_uses_task_storage_type() {
+async fn canonical_document_task_status_write_stores_and_returns_the_task_option() {
     let task_id = Uuid::from_u128(0xA11CE);
     let mut repo = MockPropertiesRepo::new();
 
@@ -3357,11 +3392,26 @@ async fn canonical_document_task_write_uses_task_storage_type() {
     });
     repo.expect_count_valid_property_options()
         .returning(|_, _| Box::pin(async { Ok(1) }));
+    let copy = Uuid::from_u128(0xC0B1E);
+    let stored = PropertyOption {
+        group: Some("completed".to_owned()),
+        owner: Some(PropertyOwner::User {
+            user_id: caller_user_id().to_string(),
+        }),
+        source_option_id: Some(StatusOption::COMPLETED_UUID),
+        archived: false,
+        ..stored_status_option(copy)
+    };
+    let expected = stored.clone();
+    repo.expect_task_catalog_status_option()
+        .withf(|_, option| *option == StatusOption::COMPLETED_UUID)
+        .return_once(move |_, _| Box::pin(async move { Ok(stored) }));
     repo.expect_upsert_entity_property()
-        .withf(move |entity_id, entity_type, property_id, _| {
+        .withf(move |entity_id, entity_type, property_id, value| {
             entity_id == task_id.to_string()
                 && *entity_type == EntityType::Task
                 && *property_id == SystemPropertyKey::STATUS_UUID
+                && *value == Some(PropertyValue::SelectOption(vec![copy]))
         })
         .returning(|entity_id, entity_type, property_definition_id, _| {
             let property = entity_property(entity_id, entity_type, property_definition_id);
@@ -3399,6 +3449,33 @@ async fn canonical_document_task_write_uses_task_storage_type() {
         .unwrap();
 
     assert_eq!(property.property.entity_type, EntityType::Task);
+    assert_eq!(
+        property.value,
+        Some(PropertyValue::SelectOption(vec![copy]))
+    );
+    let selected = property
+        .selected_options()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|option| {
+            (
+                option.id,
+                option.group.clone(),
+                option.owner.clone(),
+                option.source_option_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selected,
+        vec![(
+            copy,
+            expected.group,
+            expected.owner,
+            expected.source_option_id
+        )],
+        "the result carries the stored option's group, owner and source",
+    );
 }
 
 #[tokio::test]
@@ -3639,7 +3716,7 @@ async fn mixed_document_bulk_read_batches_subtypes_and_returns_canonical_keys() 
             })
         });
     repo.expect_get_entity_properties_batch()
-        .withf(move |references| {
+        .withf(move |references, _| {
             references.len() == 2
                 && references.iter().any(|reference| {
                     reference.entity_id == task_id.to_string()
@@ -3650,7 +3727,7 @@ async fn mixed_document_bulk_read_batches_subtypes_and_returns_canonical_keys() 
                         && reference.entity_type == EntityType::Document
                 })
         })
-        .returning(|references| {
+        .returning(|references, _| {
             Box::pin(async move {
                 Ok(references
                     .iter()
@@ -3715,7 +3792,7 @@ async fn entity_properties_cleared_event_publishes_once_for_internal_cleanup() {
             .withf(|entity| {
                 entity.entity_id == "doc1" && entity.entity_type == EntityType::Document
             })
-            .return_once(|_| Box::pin(async { Ok(()) }));
+            .return_once(|_| Box::pin(async { Ok(vec![]) }));
         let event_broker = RecordingEventBroker::default();
         let service = service_with_event_broker(repo, event_broker.clone());
 
@@ -3737,6 +3814,59 @@ async fn entity_properties_cleared_event_publishes_once_for_internal_cleanup() {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn entity_properties_cleanup_publishes_surviving_task_receipts() {
+    let survivor = Uuid::now_v7().to_string();
+    let deleted = Uuid::now_v7().to_string();
+    let previous_value = Some(PropertyValue::EntityRef(vec![
+        properties_types::EntityReference::new(deleted.clone(), EntityType::Task),
+    ]));
+    let mut receipt = entity_property_mutation(
+        &survivor,
+        EntityType::Task,
+        SystemPropertyKey::DEPENDS_ON_UUID,
+        None,
+    );
+    receipt.previous_value = previous_value;
+    let mut repo = MockPropertiesRepo::new();
+    repo.expect_get_document_sub_types()
+        .return_once(|_| Box::pin(async { Ok(HashMap::new()) }));
+    repo.expect_delete_entity_properties()
+        .return_once(|_| Box::pin(async move { Ok(vec![receipt]) }));
+    let event_broker = RecordingEventBroker::default();
+    let service = service_with_event_broker(repo, event_broker.clone());
+    service
+        .delete_entity_properties(&EditReceipt::dangerously_assert_internal_user(
+            &deleted,
+            AccessEntityType::Document,
+        ))
+        .await
+        .unwrap();
+    let published = event_broker.events();
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0].key, survivor);
+    assert_eq!(
+        published[0].envelope["event_type"],
+        "entity_property.updated"
+    );
+    assert_eq!(published[0].envelope["metadata"]["entity_type"], "TASK");
+    assert_eq!(
+        published[0].envelope["metadata"]["value"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        published[0].envelope["metadata"]["previous_value"],
+        serde_json::json!({
+            "type": "EntityReference", "value": [{"entity_id": deleted, "entity_type": "TASK"}]
+        })
+    );
+    assert_eq!(published[1].key, deleted);
+    assert_eq!(
+        published[1].envelope["event_type"],
+        "entity_properties.cleared"
+    );
 }
 
 #[tokio::test]
@@ -4089,6 +4219,64 @@ async fn bulk_entity_property_event_removal_only_no_row_does_not_publish() {
         EntityOptionUpdateOutcome::Applied { option_ids } if option_ids.is_empty()
     ));
     assert!(event_broker.events().is_empty());
+}
+
+#[tokio::test]
+async fn bulk_option_deltas_reject_dependency_ids_before_repository_work() {
+    use crate::model::EntityPropertyOptionUpdate;
+    use system_properties_core::model::SystemPropertyKey;
+
+    for property_id in [
+        SystemPropertyKey::DEPENDS_ON_UUID,
+        SystemPropertyKey::BLOCKING_UUID,
+    ] {
+        for (add_option_ids, remove_option_ids) in [
+            (vec![Uuid::from_u128(0xB2)], vec![]),
+            (vec![], vec![Uuid::from_u128(0xB3)]),
+        ] {
+            let service = PropertiesServiceImpl::new(
+                MockPropertiesRepo::new(),
+                None::<MockPermissionService>,
+                None::<MockNotificationService>,
+            );
+            let result = service
+                .bulk_update_entity_property_options(
+                    &edit_receipt("doc1", EntityType::Document),
+                    vec![
+                        EntityPropertyOptionUpdate {
+                            property_definition_id: Uuid::from_u128(0xA1),
+                            add_option_ids: vec![Uuid::from_u128(0xB1)],
+                            remove_option_ids: vec![],
+                        },
+                        EntityPropertyOptionUpdate {
+                            property_definition_id: property_id,
+                            add_option_ids: add_option_ids.clone(),
+                            remove_option_ids: remove_option_ids.clone(),
+                        },
+                    ],
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(PropertiesErr::DependencyOptionDeltaUnsupported)
+            ));
+
+            for receipts in [vec![], vec![edit_receipt("doc1", EntityType::Document)]] {
+                let result = service
+                    .bulk_update_entities_property_options(
+                        &receipts,
+                        property_id,
+                        add_option_ids.clone(),
+                        remove_option_ids.clone(),
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(PropertiesErr::DependencyOptionDeltaUnsupported)
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -5027,6 +5215,34 @@ async fn get_or_create_option_rejects_unowned_definition() {
     assert!(matches!(result, Err(PropertiesErr::NotFound)));
 }
 
+#[tokio::test]
+async fn blocked_completion_preserves_typed_storage_rejection_without_publishing() {
+    let definition_id = SystemPropertyKey::STATUS_UUID;
+    let mut repo = MockPropertiesRepo::new();
+    repo.expect_get_property_definition().return_once(move |_| {
+        Box::pin(async move { Ok(Some(multi_select_definition(definition_id, false))) })
+    });
+    repo.expect_upsert_entity_property()
+        .return_once(|_, _, _, _| {
+            Box::pin(async {
+                Err(anyhow::Error::new(PropertiesErr::TaskCompletionBlocked)
+                    .context("atomic completion admission failed"))
+            })
+        });
+    let broker = RecordingEventBroker::default();
+    let service = service_with_event_broker(repo, broker.clone());
+    let result = service
+        .set_entity_property_with_effects(
+            &edit_receipt("doc1", EntityType::Document),
+            definition_id,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(PropertiesErr::TaskCompletionBlocked)));
+    assert!(broker.events().is_empty());
+}
+
 fn add_tag_request(value: &str) -> AddPropertyOptionRequest {
     AddPropertyOptionRequest::SelectString {
         option: AddStringOptionRequest {
@@ -5173,4 +5389,254 @@ async fn a_nil_option_id_is_refused() {
         )
         .await;
     assert!(matches!(refused, Err(PropertiesErr::Validation(_))));
+}
+
+#[tokio::test]
+async fn set_entity_property_refuses_only_invisible_private_crm_references() {
+    use entity_access_core::models::{
+        AccessLevel, BotId, BotReceiptScope, Entity, EntityPermission,
+    };
+
+    let task_id = Uuid::now_v7().to_string();
+    let visible_company_uuid = Uuid::now_v7();
+    let visible_company = visible_company_uuid.to_string();
+    let private_company_uuid = Uuid::now_v7();
+    let private_company = private_company_uuid.to_string();
+    let private_contact_uuid = Uuid::now_v7();
+    let private_contact = private_contact_uuid.to_string();
+    let archived_team_company_uuid = Uuid::now_v7();
+    let archived_team_company = archived_team_company_uuid.to_string();
+    let companies_def = PropertyDefinition {
+        id: SystemPropertyKey::COMPANIES_UUID,
+        owner: properties_types::PropertyOwner::System,
+        display_name: "Companies".to_string(),
+        data_type: properties_types::DataType::Entity,
+        is_multi_select: true,
+        specific_entity_type: Some(EntityType::Company),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        is_system: true,
+        is_metadata: false,
+    };
+    let contacts_def = PropertyDefinition {
+        id: SystemPropertyKey::CONTACTS_UUID,
+        owner: properties_types::PropertyOwner::System,
+        display_name: "Contacts".to_string(),
+        data_type: properties_types::DataType::Entity,
+        is_multi_select: true,
+        specific_entity_type: Some(EntityType::Contact),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        is_system: true,
+        is_metadata: false,
+    };
+
+    let make_repo =
+        |def: PropertyDefinition, existing: Option<PropertyValue>, expect_write: bool| {
+            let mut repo = MockPropertiesRepo::new();
+            repo.expect_get_document_sub_types()
+                .returning(|_| Box::pin(async { Ok(std::collections::HashMap::new()) }));
+            repo.expect_get_property_definition().returning(move |_| {
+                let def = def.clone();
+                Box::pin(async move { Ok(Some(def)) })
+            });
+            repo.expect_get_entity_property_value()
+                .returning(move |_, _, _| {
+                    let existing = existing.clone();
+                    Box::pin(async move { Ok(existing) })
+                });
+            if expect_write {
+                repo.expect_upsert_entity_property().returning(
+                    |entity_id, entity_type, def_id, value| {
+                        let prop = EntityProperty {
+                            id: Uuid::now_v7(),
+                            entity_id: entity_id.to_string(),
+                            entity_type,
+                            property_definition_id: def_id,
+                            created_at: chrono::Utc::now(),
+                            updated_at: chrono::Utc::now(),
+                        };
+                        Box::pin(async move {
+                            Ok(crate::model::EntityPropertyMutationSnapshot {
+                                property: prop,
+                                value,
+                                previous_value: None,
+                            })
+                        })
+                    },
+                );
+            }
+            repo
+        };
+
+    let human_receipt = EditReceipt::dangerously_assert_authenticated_user(
+        caller_user_id(),
+        &task_id,
+        entity_access_core::models::EntityType::Document,
+    );
+    let team_bot_receipt = EditReceipt::try_new_bot(
+        BotId::new_from_uuid(Uuid::now_v7()).into_storage_id(),
+        BotReceiptScope::Team {
+            team_id: Uuid::now_v7(),
+        },
+        Entity {
+            entity_id: task_id.clone(),
+            entity_type: entity_access_core::models::EntityType::Document,
+        },
+        EntityPermission::AccessLevel {
+            access_level: AccessLevel::Edit,
+        },
+    )
+    .unwrap();
+    let channel_bot_receipt = EditReceipt::try_new_bot(
+        BotId::new_from_uuid(Uuid::now_v7()).into_storage_id(),
+        BotReceiptScope::Channel {
+            channel_id: Uuid::now_v7(),
+        },
+        Entity {
+            entity_id: task_id.clone(),
+            entity_type: entity_access_core::models::EntityType::Document,
+        },
+        EntityPermission::AccessLevel {
+            access_level: AccessLevel::Edit,
+        },
+    )
+    .unwrap();
+
+    // 1. Adding an inaccessible private company or contact is refused for human callers and team/channel bots.
+    for receipt in [&human_receipt, &team_bot_receipt, &channel_bot_receipt] {
+        for (def, entity_type, blocked_id) in [
+            (
+                companies_def.clone(),
+                EntityType::Company,
+                private_company.clone(),
+            ),
+            (
+                contacts_def.clone(),
+                EntityType::Contact,
+                private_contact.clone(),
+            ),
+        ] {
+            let def_id = def.id;
+            let repo = make_repo(def, None, false);
+            let mut perm = create_mock_permission_service();
+            perm.expect_check_crm_reference_visibility()
+                .times(1)
+                .returning(|_, _, _| {
+                    Box::pin(async { Err(PropertiesErr::PermissionDenied.into()) })
+                });
+            let service =
+                PropertiesServiceImpl::new(repo, Some(perm), None::<MockNotificationService>);
+            let err = service
+                .set_entity_property(
+                    receipt,
+                    def_id,
+                    Some(
+                        properties_types::api::SetPropertyValue::MultiEntityReference {
+                            references: vec![properties_types::EntityReference::new(
+                                blocked_id,
+                                entity_type,
+                            )],
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PropertiesErr::PermissionDenied));
+        }
+    }
+
+    // 2. Team bots, channel bots, members without CRM access, and plain members adding an archived
+    // Team company succeed (user_id is None for team/channel bots and Some for human members).
+    for (receipt, expects_none_user) in [
+        (&team_bot_receipt, true),
+        (&channel_bot_receipt, true),
+        (&human_receipt, false),
+    ] {
+        let repo = make_repo(companies_def.clone(), None, true);
+        let mut perm = create_mock_permission_service();
+        perm.expect_check_crm_reference_visibility()
+            .times(1)
+            .returning(move |user, companies, contacts| {
+                assert_eq!(user.is_none(), expects_none_user);
+                assert_eq!(
+                    companies,
+                    &[visible_company_uuid, archived_team_company_uuid]
+                );
+                assert!(contacts.is_empty());
+                Box::pin(async { Ok(()) })
+            });
+        let service = PropertiesServiceImpl::new(repo, Some(perm), None::<MockNotificationService>);
+        service
+            .set_entity_property(
+                receipt,
+                SystemPropertyKey::COMPANIES_UUID,
+                Some(
+                    properties_types::api::SetPropertyValue::MultiEntityReference {
+                        references: vec![
+                            properties_types::EntityReference::new(
+                                visible_company.clone(),
+                                EntityType::Company,
+                            ),
+                            properties_types::EntityReference::new(
+                                archived_team_company.clone(),
+                                EntityType::Company,
+                            ),
+                        ],
+                    },
+                ),
+            )
+            .await
+            .expect("Team-visible and archived Team companies succeed for bots and members");
+    }
+
+    // 3. Non-UUID company/contact reference IDs are allowed without failing or querying CRM tables,
+    // and retaining an already-attached private company checks only newly added UUIDs.
+    let second_visible_uuid = Uuid::now_v7();
+    let repo = make_repo(
+        companies_def,
+        Some(PropertyValue::EntityRef(vec![
+            properties_types::EntityReference::new(private_company.clone(), EntityType::Company),
+        ])),
+        true,
+    );
+    let mut perm = create_mock_permission_service();
+    perm.expect_check_crm_reference_visibility()
+        .times(1)
+        .returning(move |user, companies, contacts| {
+            assert!(user.is_some());
+            assert_eq!(companies, &[visible_company_uuid, second_visible_uuid]);
+            assert!(contacts.is_empty());
+            Box::pin(async { Ok(()) })
+        });
+    let service = PropertiesServiceImpl::new(repo, Some(perm), None::<MockNotificationService>);
+    service
+        .set_entity_property(
+            &human_receipt,
+            SystemPropertyKey::COMPANIES_UUID,
+            Some(
+                properties_types::api::SetPropertyValue::MultiEntityReference {
+                    references: vec![
+                        properties_types::EntityReference::new(
+                            private_company,
+                            EntityType::Company,
+                        ),
+                        properties_types::EntityReference::new(
+                            "legacy-non-uuid-company-id".to_string(),
+                            EntityType::Company,
+                        ),
+                        properties_types::EntityReference::new(
+                            visible_company,
+                            EntityType::Company,
+                        ),
+                        properties_types::EntityReference::new(
+                            second_visible_uuid.to_string(),
+                            EntityType::Company,
+                        ),
+                    ],
+                },
+            ),
+        )
+        .await
+        .expect("retaining existing private ref and non-UUID ref while adding Team refs succeeds");
 }

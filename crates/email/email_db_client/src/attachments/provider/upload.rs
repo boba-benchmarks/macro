@@ -19,7 +19,8 @@ use sqlx::{Pool, Postgres, Row};
 /// sent a message to in the past. but those attachments are fetched once backfill is complete, in
 /// a different call.
 ///
-/// drafts' attachments are left out, as in [`new_email_document_atts`].
+/// drafts' attachments are left out, as in [`new_email_document_atts`], and so are
+/// attachments whose imported document was deleted.
 #[tracing::instrument(skip(db), err)]
 #[allow(clippy::disallowed_methods, reason = "legacy code. fix later")]
 pub async fn thread_document_atts_for_backfill(
@@ -56,6 +57,7 @@ pub async fn thread_document_atts_for_backfill(
         WHERE m.thread_id = $1
             AND NOT m.is_draft
             AND a.filename IS NOT NULL
+            AND a.import_deleted_at IS NULL
             -- attachment mime type filters injected below
             {}
             AND (
@@ -154,7 +156,8 @@ pub async fn thread_media_atts_for_backfill(
 /// Attachments that already have a live document are left out, using the same check the
 /// BackfillAttachment job runs before importing. Imports from
 /// fetch_attachment_threads_for_backfill that are still in flight can still overlap; the job's
-/// check skips those. Drafts' attachments are left out, as in [`new_email_document_atts`].
+/// check skips those. Drafts' attachments are left out, as in [`new_email_document_atts`], and
+/// so are attachments whose imported document was deleted.
 ///
 /// This reads the whole mailbox once per backfill, so it starts from the mailbox's document
 /// attachments and only reads the threads that hold them, instead of every message in every
@@ -189,6 +192,7 @@ pub async fn fetch_job_attachments_for_backfill(
                 AND m.has_attachments = true
                 AND NOT m.is_draft
                 AND a.filename IS NOT NULL
+                AND a.import_deleted_at IS NULL
                 AND NOT EXISTS (
                     SELECT 1
                     FROM public.document_email de
@@ -303,6 +307,7 @@ async fn message_has_unclaimed_document_attachment(
                 AND a.reference_url IS NULL
                 AND de.email_attachment_id IS NULL
                 AND a.upload_claimed_at IS NULL
+                AND a.import_deleted_at IS NULL
                 AND a.filename IS NOT NULL
                 AND (
                     a.mime_type = ANY($3::text[])
@@ -345,6 +350,9 @@ async fn message_has_unclaimed_document_attachment(
 /// deletes its message row, which would leave the imported document without its link and
 /// listed in Drive as an ordinary file. The sent message's own attachments are imported when
 /// it arrives, and opening a draft attachment still creates its document on demand.
+///
+/// An attachment whose imported document was deleted is never claimed again, so the deletion
+/// sticks; opening the attachment from its email still creates a document on demand.
 #[tracing::instrument(skip(db), err)]
 #[allow(clippy::disallowed_methods, reason = "legacy code. fix later")]
 pub async fn new_email_document_atts(
@@ -374,7 +382,9 @@ pub async fn new_email_document_atts(
         claimed AS (
             UPDATE email_attachments
             SET upload_claimed_at = NOW()
-            WHERE id IN (
+            -- Recheck ownership on the UPDATE target after a concurrent writer commits.
+            WHERE upload_claimed_at IS NULL AND import_deleted_at IS NULL
+                AND id IN (
                 SELECT a.id
                 FROM email_attachments a
                 JOIN email_messages m ON a.message_id = m.id
@@ -387,6 +397,7 @@ pub async fn new_email_document_atts(
                     {}
                     AND de.email_attachment_id IS NULL
                     AND a.upload_claimed_at IS NULL
+                    AND a.import_deleted_at IS NULL
                     AND (
                         -- condition 1: the thread contains a sent message
                         EXISTS (
@@ -456,8 +467,29 @@ pub async fn new_email_document_atts(
         return Ok(attachments);
     }
 
-    // query for condition 5: claim attachments atomically and return metadata
-    let query2 = format!(
+    // Both sides of the membership check can be large for a frequent recipient.
+    let mut tx = db.begin().await?;
+    sqlx::query!("SET LOCAL statement_timeout = '10s'")
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(&document_history_claim_sql())
+        .bind(message_provider_id)
+        .bind(link_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let attachments = rows
+        .into_iter()
+        .map(map_row_to_claimed_attachment)
+        .collect();
+
+    Ok(attachments)
+}
+
+/// Build the condition-5 claim with the shared document MIME allowlist.
+fn document_history_claim_sql() -> String {
+    format!(
         r#"
         WITH
         message_info AS (
@@ -482,13 +514,18 @@ pub async fn new_email_document_atts(
             UNION
             SELECT emr.contact_id
             FROM email_messages em
-            JOIN email_message_recipients emr ON emr.message_id = em.id
+            CROSS JOIN LATERAL (
+                SELECT contact_id FROM email_message_recipients
+                WHERE message_id = em.id OFFSET 0
+            ) emr
             WHERE em.thread_id = (SELECT thread_id FROM message_info)
         ),
         claimed AS (
             UPDATE email_attachments
             SET upload_claimed_at = NOW()
-            WHERE id IN (
+            -- Recheck ownership on the UPDATE target after a concurrent writer commits.
+            WHERE upload_claimed_at IS NULL AND import_deleted_at IS NULL
+                AND id IN (
                 SELECT a.id
                 FROM email_attachments a
                 JOIN email_messages m ON a.message_id = m.id
@@ -498,24 +535,61 @@ pub async fn new_email_document_atts(
                     AND NOT m.is_draft
                     AND de.email_attachment_id IS NULL
                     AND a.upload_claimed_at IS NULL
+                    AND a.import_deleted_at IS NULL
                     AND a.filename IS NOT NULL
                     {}
                     AND EXISTS (
                         SELECT 1
                         FROM participants p
-                        WHERE NOT EXISTS (
-                                SELECT 1
-                                FROM self_contact
-                                WHERE self_contact.id = p.contact_id
-                            )
-                            AND EXISTS (
-                                SELECT 1
-                                FROM email_message_recipients emr
-                                JOIN email_messages sent_message ON sent_message.id = emr.message_id
-                                WHERE emr.contact_id = p.contact_id
-                                    AND sent_message.link_id = $2
-                                    AND sent_message.is_sent = true
-                            )
+                        -- Self can occur on every incoming message. Exclude it before probing.
+                        WHERE CASE WHEN EXISTS (
+                            SELECT 1 FROM self_contact WHERE id = p.contact_id
+                        ) THEN FALSE ELSE (
+                            WITH RECURSIVE
+                            -- Keep the LIMIT/OFFSET probes in the order of the leading index
+                            -- key. A closed range is one contact (or mailbox); rows within it
+                            -- have no message order. With equality alone a bitmap can read
+                            -- every matching entry before returning even a small prefix.
+                            history AS NOT MATERIALIZED (
+                                SELECT message_id FROM email_message_recipients
+                                WHERE contact_id BETWEEN p.contact_id AND p.contact_id
+                                ORDER BY contact_id
+                            ),
+                            sent AS NOT MATERIALIZED (
+                                SELECT id FROM email_messages WHERE is_sent AND link_id BETWEEN $2 AND $2
+                                ORDER BY link_id
+                            ),
+                            -- Find a prefix that contains all of at least one side. Doubling
+                            -- bounds the index entries counted by the smaller side's size.
+                            sizes(n) AS (
+                                VALUES (32::bigint)
+                                UNION ALL
+                                SELECT n * 2 FROM sizes
+                                WHERE EXISTS (SELECT 1 FROM history OFFSET n)
+                                    AND EXISTS (SELECT 1 FROM sent OFFSET n)
+                            ),
+                            prefix AS (SELECT max(n) + 1 AS length FROM sizes)
+                            -- Test an early match before paying to size the two histories.
+                            SELECT CASE WHEN EXISTS (
+                                SELECT 1 FROM (SELECT message_id FROM history LIMIT 32) first_messages
+                                WHERE (SELECT m.is_sent AND m.link_id = $2 FROM email_messages m
+                                       WHERE m.id = first_messages.message_id)
+                            ) THEN TRUE WHEN (
+                                SELECT count(*) FROM (SELECT 1 FROM history LIMIT (SELECT length FROM prefix)) h
+                            ) > (
+                                SELECT count(*) FROM (SELECT 1 FROM sent LIMIT (SELECT length FROM prefix)) s
+                            ) THEN EXISTS (
+                                SELECT 1 FROM email_messages sent
+                                WHERE sent.link_id = $2 AND sent.is_sent
+                                  AND (SELECT TRUE FROM email_message_recipients r
+                                       WHERE r.message_id = sent.id AND r.contact_id = p.contact_id LIMIT 1)
+                            ) ELSE EXISTS (
+                                SELECT 1 FROM email_message_recipients history
+                                WHERE history.contact_id = p.contact_id
+                                  AND (SELECT m.is_sent AND m.link_id = $2 FROM email_messages m
+                                       WHERE m.id = history.message_id)
+                            ) END
+                        ) END
                     )
             )
             RETURNING id, upload_claimed_at
@@ -541,20 +615,7 @@ pub async fn new_email_document_atts(
         ORDER BY a.id
         "#,
         ATTACHMENT_MIME_TYPE_FILTERS
-    );
-
-    let rows = sqlx::query(&query2)
-        .bind(message_provider_id)
-        .bind(link_id)
-        .fetch_all(db)
-        .await?;
-
-    let attachments = rows
-        .into_iter()
-        .map(map_row_to_claimed_attachment)
-        .collect();
-
-    Ok(attachments)
+    )
 }
 
 /// Fetch and atomically claim videos and inline images for a new email for insertion into sfs.
@@ -574,7 +635,7 @@ pub async fn new_email_media_atts(
         WITH claimed AS (
             UPDATE email_attachments
             SET upload_claimed_at = NOW()
-            WHERE id IN (
+            WHERE upload_claimed_at IS NULL AND id IN (
                 SELECT a.id
                 FROM email_attachments a
                 JOIN email_messages m ON a.message_id = m.id
@@ -647,7 +708,8 @@ pub struct PendingUploadClaim {
 }
 
 /// The message's oldest upload claim that hasn't stored its attachment yet.
-/// An abandoned attachment keeps its claim but is never stored, so it is left out.
+/// An abandoned attachment keeps its claim but is never stored, so it is left out, and so is
+/// one whose imported document was deleted: it keeps the claim of its finished import.
 #[tracing::instrument(skip(db), err)]
 pub async fn oldest_pending_upload_claim(
     db: &Pool<Postgres>,
@@ -663,6 +725,7 @@ pub async fn oldest_pending_upload_claim(
         WHERE a.message_id = $1
             AND a.upload_claimed_at IS NOT NULL
             AND a.upload_abandoned_at IS NULL
+            AND a.import_deleted_at IS NULL
             AND NOT EXISTS(SELECT 1 FROM document_email d WHERE d.email_attachment_id = a.id)
             AND NOT EXISTS(SELECT 1 FROM email_attachments_sfs s WHERE s.attachment_id = a.id)
         ORDER BY a.upload_claimed_at, a.id

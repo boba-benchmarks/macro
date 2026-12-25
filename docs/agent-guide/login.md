@@ -14,6 +14,9 @@
    clears the boxes and refocuses them for retyping. The auth service allows five code
    checks a minute per address; past that the step shows "Too many attempts. Wait a minute,
    then try again." and keeps the code. Requesting a new code does not lift that wait.
+   Deployed auth also answers 429 to a new address (an existing one still gets its code)
+   while more than 10 new addresses asked for codes in five minutes, or 35 in an hour,
+   across the service; the local stack builds without it.
 5. First login auto-creates the user, seeds onboarding content (a "Macro Support x <name>"
    channel, a "Macro how to guide" doc favorite, three sample tasks), and lands on
    `/app/home`. The starter documents share a personal `docs` tag; the
@@ -100,10 +103,12 @@ calendar opens the selected provider's consent in the system browser. The app
 stays open. The consent returns to `/app/inbox-link-return.html` on the web
 origin, which says how the connect ended (finished, canceled, expired, needs
 admin approval, email permissions not granted, or failed), opens
-`macro:///inbox-link-callback?link_id=...` itself and keeps **Return to Macro**
+`macro:///inbox-link-callback?link_id=...&token=...` itself and keeps **Return to Macro**
 for a browser that blocked or dismissed it. The deep link provisions the inbox
 using the existing app session and restores the saved layout, including its
-query and hash. Check that the browser ends on that page, not on the
+query and hash. Every platform finishes a connect only with the `token` the
+consent returned to the browser that approved it (`/email/init`'s
+`completion_token`), so a consent URL approved elsewhere connects nothing. Check that the browser ends on that page, not on the
 provider's last page, and that its link names the same `link_id`; clicking the
 link again after the app connected only brings the app forward.
 Verify each enabled provider, including reconnects with email-only and calendar
@@ -353,7 +358,7 @@ cream background, black headings, muted warm text, and brighter ivory inputs and
 integration tiles. Dark mode retains its black palette. Verify both modes at
 desktop and mobile widths, including the below-fold security and pricing details.
 For a safe local walkthrough with simulated connections and billing, use the real
-view fixture documented in `apps/web/src/features/onboarding/browser-test/README.md`;
+view fixture documented in `apps/web/tests/ui/onboarding/README.md`;
 `/?view=flow&theme=cream` forces its cream preview without changing account settings.
 
 The steps are workspace color (titled **Welcome to &lt;team name&gt;** for someone
@@ -387,8 +392,7 @@ At desktop and phone widths, verify scrolling over the cards moves the page,
 the last row remains reachable, and Continue stays fully visible after searching.
 
 GitHub connects like any other tool: the server answers how (the Macro
-GitHub account link through `/app/connect/github`, or Macro Connect's consent
-page for someone on Connect), and the tile reads **Connected** only when the
+GitHub account link through `/app/connect/github`), and the tile reads **Connected** only when the
 server says GitHub is. Once it is, a **Configure GitHub repositories** action
 opens native GitHub App installation; repository access must not be inferred
 from the connection. No catalog GitHub card is offered. The same setup remains
@@ -462,7 +466,7 @@ to review their subscription and payment details. The “See more” scroll cue 
 below, comparing Free, Pro, and Max. The grid loads monthly subscription prices
 from the billing catalog and describes Max as 10× Pro usage, without displaying
 dollar-denominated included AI allowances. Monthly prices use the compact
-`/usr/mo` unit on one line; Free email branding reads “Sent with Macro”.
+`/usr/mo` unit on one line.
 Free completes onboarding without a
 card. Pro returns to the account-specific Pro offer; Max starts standard paid
 checkout with no trial period. The trial copy and button stay on the Pro offer.
@@ -502,7 +506,7 @@ For eligible customers, the primary CTA reads `Start 30 day trial`, with the bil
 note immediately below it. The quiet `Continue as Guest` scroll cue beneath it
 moves focus to the below-fold Guest and Pro comparison,
 using the same layout as the security details. The table includes email account
-limits, the email watermark, AI, storage, and calls. Each comparison column ends
+limits, AI, storage, and calls. Each comparison column ends
 with its own compact CTA. `Continue as Guest`
 finishes the preview without a confirmation modal; `Continue with Pro` in the
 comparison returns to the payment section and its heading.
@@ -517,8 +521,8 @@ Stripe Checkout as described above.
 
 - UI: `http://localhost:<mailpit-port>/`
 - API: `curl -s http://localhost:<mailpit-port>/api/v1/messages` — newest message first.
-  Login codes arrive as subject `Your Macro login code` with snippet
-  `Your Macro login code: NNNNNN`.
+  Open the message with subject `Your Macro login code` and copy the
+  case-sensitive code from the message body, for example `aB3kX9mQ`.
 
 ## Known crash on first landing (local)
 

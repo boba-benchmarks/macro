@@ -25,10 +25,10 @@ use recursion::CollapsibleExt;
 use sqlx::{Postgres, QueryBuilder};
 
 use super::{
-    DOCUMENT_TASK_PROPERTY_JOINS, DocumentIdArrays, ShareSourceSlots, build_chat_filter,
-    build_document_filter, build_notification_join, build_project_filter, build_properties_filter,
-    chat_literal_constant, document_filter_needs_task_property_joins, document_literal_constant,
-    project_literal_constant, push_not_inward, push_union_separator,
+    DOCUMENT_TASK_PROPERTY_JOINS, DocumentIdArrays, ExcludedSources, ShareSourceSlots,
+    build_chat_filter, build_document_filter, build_notification_join, build_project_filter,
+    build_properties_filter, chat_literal_constant, document_filter_needs_task_property_joins,
+    document_literal_constant, project_literal_constant, push_not_inward, push_union_separator,
 };
 
 /// The sort key main gives never-viewed items under `ViewedAt`.
@@ -153,7 +153,7 @@ pub(super) struct FeedArm {
     source_ids: usize,
     /// Optional parameter slot whose sources exclude a candidate (e.g. direct
     /// sources excluded when listing team/channel-only shares).
-    exclude_source_ids: Option<usize>,
+    exclude_source_ids: Option<ExcludedSources>,
     /// Joins `filter` needs, after the entity's table.
     joins: String,
     /// ` AND ...` predicates on the entity's table alias.
@@ -174,7 +174,7 @@ impl FeedArm {
         notified: bool,
         viewer: &str,
         source_ids: usize,
-        exclude_source_ids: Option<usize>,
+        exclude_source_ids: Option<ExcludedSources>,
         share_source_slots: Option<ShareSourceSlots>,
         document_ids: &mut DocumentIdArrays,
     ) -> Option<Self> {
@@ -309,7 +309,7 @@ impl FeedArm {
         properties: Option<&Expr<PropertiesLiteral>>,
         notified: bool,
         source_ids: usize,
-        exclude_source_ids: Option<usize>,
+        exclude_source_ids: Option<ExcludedSources>,
         share_source_slots: Option<ShareSourceSlots>,
     ) -> Option<Self> {
         let conjuncts = Conjuncts::of(filter_ast);
@@ -349,7 +349,7 @@ impl FeedArm {
         entity: FeedEntity,
         driver: Driver,
         source_ids: usize,
-        exclude_source_ids: Option<usize>,
+        exclude_source_ids: Option<ExcludedSources>,
         filter: String,
         properties: Option<&Expr<PropertiesLiteral>>,
         updated_at_bounds: Vec<DateLiteral>,
@@ -428,7 +428,7 @@ impl FeedArm {
     /// `array_position` so `source_items_pkey` performs one B-tree descent per
     /// candidate on `(entity_type, entity_id)` rather than one per direct source.
     fn exclude_sources_clause(&self, id_sql: &str) -> String {
-        let Some(exclude_slot) = self.exclude_source_ids else {
+        let Some(excluded) = self.exclude_source_ids else {
             return String::new();
         };
         format!(
@@ -438,7 +438,7 @@ impl FeedArm {
                             SELECT 1 FROM source_items ex
                             WHERE ex.entity_type = '{item_type}'
                             AND ex.entity_id = {id_sql}
-                            AND array_position(${exclude_slot}::text[], ex.source_id) IS NOT NULL
+                            AND array_position({excluded}::text[], ex.source_id) IS NOT NULL
                             LIMIT 1
                         ) direct_ex
                     )"#,
@@ -846,7 +846,8 @@ impl<T: Clone> Conjuncts<T> {
 /// The in-order scans a feed reads. They order stored timestamps before each scan's limit, which
 /// matches the page's `timestamptz` order only in UTC; source scans also read up to a page from
 /// every source the user holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(super) enum OrderedScans {
     /// Only the owner driver's scan of the viewer's documents.
     Owner,
@@ -859,6 +860,8 @@ pub(super) enum OrderedScans {
 pub(super) struct FeedReads {
     /// The in-order scans it reads, if any.
     pub(super) ordered: Option<OrderedScans>,
+    /// How many of documents, chats and projects it reads from `source_items`.
+    pub(super) arms: u8,
 }
 
 /// The `TopItems` members for documents, chats and projects.
@@ -898,6 +901,7 @@ impl Feed {
     pub(super) fn reads(&self) -> FeedReads {
         FeedReads {
             ordered: self.ordered_scans(),
+            arms: u8::try_from(self.arms.len()).unwrap_or(u8::MAX),
         }
     }
 

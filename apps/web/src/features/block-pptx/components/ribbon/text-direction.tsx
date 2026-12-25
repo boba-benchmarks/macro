@@ -4,10 +4,13 @@
  * with its "ab" picture, and Text Options… for the Format pane.
  */
 
-import type { TextDirection } from '@core/pptx-engine/types';
+import {
+  PopoverItem,
+  RibbonPopover,
+} from '@core/component/OfficeRibbon/controls';
+import type { TextDirection, TextDirectionName } from '@core/pptx-engine/types';
 import { For, Match, Switch } from 'solid-js';
 import { TEXT_DIRECTIONS } from '../../core/text-direction';
-import { PopoverItem, RibbonPopover } from './controls';
 
 const LETTERS = {
   'font-family': 'system-ui, sans-serif',
@@ -93,7 +96,7 @@ export function TextDirectionIcon(props: {
 
 /** The Text Direction dropdown. */
 export function TextDirectionMenu(props: {
-  current: TextDirection;
+  current: TextDirectionName;
   disabled?: boolean;
   testId: string;
   onPick: (direction: TextDirection) => void;

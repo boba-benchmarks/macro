@@ -2,7 +2,7 @@
 mod test;
 
 use analytics_client::MetaActionSource;
-use std::{collections::HashSet, future::Future};
+use std::{collections::HashSet, future::Future, time::Duration};
 
 use crate::service::signup_policy::SignupPolicy;
 use anyhow::Context;
@@ -17,18 +17,22 @@ use {
     macro_authorization_inbound::MacroAuthorizationExtractor,
 };
 
+use crate::outbound::signup_recovery::{AgentInviteLookup, SignupRecoveryAdapter};
 use crate::service::user::agent_signup::AGENT_SIGNUP_DATA_KEY;
 use crate::service::user::create_user::create_user;
 use crate::service::user::email_code_signup::created_by_email_code;
 use crate::service::user::signup_meta::{
     SignupClickIds, registration_user_data, sends_complete_registration, signup_event_id,
 };
+use crate::service::user::signup_recovery::{
+    ExistingAccountResolution, IncomingSignup, SignupRecoveryError, resolve_existing_signup_account,
+};
 use crate::service::user::support_channel_welcome::{
     AuthorizedSupportChannelMessages, post_support_channel_welcome,
 };
 use crate::{
     api::{
-        context::{ApiContext, AuthorizationService, TeamsServiceType},
+        context::{ApiContext, AuthorizationService},
         signup_policy::signup_forbidden_response,
     },
     rate_limit_config::RATE_LIMIT_CONFIG,
@@ -49,9 +53,12 @@ use shared_types::authentication::webhooks::{
 };
 use teams_core::team_repo::TeamService;
 use tracing::Instrument;
+use upstream_error::UpstreamError;
 
 /// Macro team members added to every new user's support channel.
-const MACRO_SUPPORT_EMAILS: [&str; 15] = [
+/// Includes an agent teammate (`agents.macro.invalid`) so it can follow
+/// those threads; existing channels are unchanged.
+const MACRO_SUPPORT_EMAILS: [&str; 16] = [
     "jacob@macro.com",
     "julia@macro.com",
     "teo@macro.com",
@@ -65,6 +72,7 @@ const MACRO_SUPPORT_EMAILS: [&str; 15] = [
     "peter@macro.com",
     "rahul@macro.com",
     "sean@macro.com",
+    "timmy-90eedb@agents.macro.invalid",
     "wolf@macro.com",
     "zhamilya@macro.com",
 ];
@@ -115,25 +123,14 @@ fn signup_requested_agent(user: &FusionAuthWebhookUser) -> bool {
         .unwrap_or(false)
 }
 
-async fn has_pending_agent_invite(
-    teams_service: &TeamsServiceType,
-    email: &str,
-) -> anyhow::Result<bool> {
-    let user_id = MacroUserIdStr::try_from_email(email)?;
-    let invites = teams_service.get_user_invites(&user_id).await?;
-
-    Ok(invites.iter().any(|invite| invite.is_agent))
-}
-
 /// FusionAuth create user webhook
 #[tracing::instrument(
     skip(ctx, req, _internal_authorization),
     fields(
         event_id = %req.event.id,
         event_type = %req.event.event_type,
-        email = %req.event.user.email,
         fusionauth_user_id = %req.event.user.id,
-        username = ?req.event.user.username,
+        has_username = req.event.user.username.is_some(),
         verified = req.event.user.verified,
         ip_address = %req.event.info.ip_address,
     )
@@ -180,15 +177,36 @@ pub async fn handler(
     Ok(StatusCode::OK.into_response())
 }
 
+#[derive(Debug, thiserror::Error)]
 enum UserCreateWebhookError {
+    #[error("signup denied by policy")]
     Forbidden,
-    Onboarding(anyhow::Error),
+    #[error(transparent)]
+    Upstream(UpstreamError),
+    #[error(transparent)]
+    Onboarding(#[from] anyhow::Error),
+}
+
+impl From<SignupRecoveryError> for UserCreateWebhookError {
+    fn from(error: SignupRecoveryError) -> Self {
+        match error {
+            SignupRecoveryError::FusionAuthUnavailable(upstream) => Self::Upstream(upstream),
+            other => Self::Onboarding(other.into()),
+        }
+    }
 }
 
 fn user_create_webhook_error_response(error: UserCreateWebhookError) -> Response {
     match error {
         // Already logged where the policy was evaluated.
         UserCreateWebhookError::Forbidden => signup_forbidden_response(),
+        UserCreateWebhookError::Upstream(upstream) => {
+            tracing::error!(
+                error = %upstream,
+                "upstream failure during user.create; FusionAuth user creation will be aborted"
+            );
+            upstream.into_response()
+        }
         UserCreateWebhookError::Onboarding(e) => {
             tracing::error!(error=?e, "unable to handle user.create; FusionAuth user creation will be aborted");
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
@@ -203,7 +221,7 @@ async fn dispatch_user_create_webhook<F, Fut>(
 ) -> Result<(), UserCreateWebhookError>
 where
     F: FnOnce(FusionAuthUserWebhook) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
+    Fut: Future<Output = Result<(), UserCreateWebhookError>>,
 {
     signup_policy
         .authorize_public_email(&req.event.user.email)
@@ -213,14 +231,12 @@ where
             UserCreateWebhookError::Forbidden
         })?;
 
-    onboard_user(req)
-        .await
-        .map_err(UserCreateWebhookError::Onboarding)
+    onboard_user(req).await
 }
 
 #[tracing::instrument(
     skip(ctx, req),
-    fields(email = %req.event.user.email, fusionauth_user_id = %req.event.user.id),
+    fields(fusionauth_user_id = %req.event.user.id),
     err
 )]
 async fn verify_user_email_webhook(
@@ -245,7 +261,7 @@ async fn verify_user_email_webhook(
 
 #[tracing::instrument(
     skip(ctx, req),
-    fields(email = %req.event.user.email, fusionauth_user_id = %req.event.user.id),
+    fields(fusionauth_user_id = %req.event.user.id),
     err
 )]
 async fn create_user_webhook_complete(
@@ -253,6 +269,15 @@ async fn create_user_webhook_complete(
     req: FusionAuthUserWebhook,
 ) -> anyhow::Result<()> {
     let fusionauth_user_id = req.event.user.id;
+
+    // `user.create.complete` fires only after FusionAuth committed the user.
+    // Record confirmation before registering so a transient registration error
+    // still marks the account real; a DB error here falls back to `populate_jwt`.
+    let _ = macro_db_client::macro_user::confirm_macro_user_signup(&ctx.db, &fusionauth_user_id)
+        .await
+        .inspect_err(|e| {
+            tracing::error!(error = ?e, "unable to confirm macro user signup; JWT populate will retry");
+        });
 
     match ctx.auth_client.register_user(&fusionauth_user_id).await {
         Ok(_) => {
@@ -280,17 +305,19 @@ async fn create_user_webhook_complete(
 #[tracing::instrument(
     skip(ctx, req),
     fields(
-        email = %req.event.user.email,
         fusionauth_user_id = %req.event.user.id,
         ip_address = %req.event.info.ip_address,
-        user_id = tracing::field::Empty,
         organization_id = tracing::field::Empty,
         is_agent = tracing::field::Empty,
         email_code_signup = created_by_email_code(req.event.user.data.as_ref()),
+        recovery = tracing::field::Empty,
     ),
     err
 )]
-async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> anyhow::Result<()> {
+async fn create_user_webhook(
+    ctx: &ApiContext,
+    req: FusionAuthUserWebhook,
+) -> Result<(), UserCreateWebhookError> {
     let ip_address = req.event.info.ip_address;
     let email = req.event.user.email.to_lowercase();
     let requested_agent = signup_requested_agent(&req.event.user);
@@ -299,15 +326,17 @@ async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> an
     // proof, domain team and referral wait for the first code used
     // (`service::user::email_code_signup`).
     let email_code_signup = created_by_email_code(req.event.user.data.as_ref());
+    let is_verified = req.event.user.verified && !email_code_signup;
     let (first_name, last_name) = identity_provider_name(&req.event.user);
     let username = req.event.user.username.unwrap_or(email.clone());
     let fusionauth_user_id = req.event.user.id;
+    let fusionauth_user_uuid = macro_uuid::string_to_uuid(&fusionauth_user_id)?;
 
     // FusionAuth's own email validation is more permissive than ours (e.g. it allows
     // single quotes). The user.create event is transactional (AbsoluteMajority), so
     // returning an error here aborts the FusionAuth user creation entirely.
     if let Err(e) = Email::parse_from_str(&email) {
-        anyhow::bail!("email is not a valid macro email: {e}");
+        return Err(anyhow::anyhow!("email is not a valid macro email: {e}").into());
     }
 
     // rate limit check for user creation
@@ -324,35 +353,66 @@ async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> an
             limit = RATE_LIMIT_CONFIG.create_user_hourly.0,
             "create user hourly rate limit exceeded for ip address"
         );
-        anyhow::bail!("rate limit exceeded")
+        return Err(anyhow::anyhow!("rate limit exceeded").into());
     }
 
-    if let Some((user_id, organization_id)) =
-        macro_db_client::user::get::get_user_profile_by_fusionauth_user_id_and_email(
-            &ctx.db,
-            &fusionauth_user_id,
-            &email,
-        )
-        .await?
-    {
-        tracing::info!(user_id=?user_id, organization_id=?organization_id, "user profile already exists for FusionAuth user; skipping onboarding");
-        return Ok(());
+    let recovery_adapter = SignupRecoveryAdapter::new(
+        &ctx.db,
+        &ctx.auth_client,
+        ctx.teams_service.as_ref(),
+        ctx.user_deletion.as_ref(),
+        Some(&ctx.sqs_client),
+    );
+    let incoming = IncomingSignup {
+        fusionauth_user_id: &fusionauth_user_uuid,
+        email: &email,
+        username: &username,
+        is_verified,
+        requested_agent,
+    };
+
+    let span = tracing::Span::current();
+    match resolve_existing_signup_account(&recovery_adapter, &incoming).await? {
+        ExistingAccountResolution::AlreadyOnboarded {
+            user_id: _,
+            organization_id,
+        } => {
+            if let Some(organization_id) = organization_id {
+                span.record("organization_id", organization_id);
+            }
+            span.record("recovery", "already_onboarded");
+            return Ok(());
+        }
+        ExistingAccountResolution::AdoptedAbortedSignup(adopted) => {
+            if let Some(organization_id) = adopted.organization_id {
+                span.record("organization_id", organization_id);
+            }
+            span.record("is_agent", adopted.is_agent);
+            span.record("recovery", "adopted_aborted_signup");
+
+            await_post_signup_cache_updates(ctx, &email, &ip_address).await;
+
+            if first_name.is_some() || last_name.is_some() {
+                spawn_update_idp_name(&ctx.db, &fusionauth_user_id, first_name, last_name);
+            }
+            if adopted.became_verified {
+                spawn_domain_team_join(ctx, &adopted.user_id);
+            }
+            if adopted.became_human {
+                spawn_human_signup_content(ctx, &adopted.user_id, &email);
+            }
+
+            return Ok(());
+        }
+        ExistingAccountResolution::ProceedToCreate { cleaned_up_orphan } => {
+            if cleaned_up_orphan {
+                span.record("recovery", "cleaned_up_orphaned_account");
+            }
+        }
     }
 
-    // check if user exists
-    if let Ok((user_id, _stripe_customer_id)) =
-        macro_db_client::user::get::get_user_id_and_stripe_customer_id_by_email(&ctx.db, &email)
-            .await
-    {
-        // The macro_user already exists for that email
-        // We do not allow a user to login through their secondary linked account for SSO so we shouldn't allow for passwordless either
-        tracing::warn!(existing_user_id=?user_id, "email already belongs to an existing user; rejecting signup through secondary account link");
-
-        anyhow::bail!("cannot login through secondary account link");
-    }
-
-    let is_agent = requested_agent || has_pending_agent_invite(&ctx.teams_service, &email).await?;
-    tracing::Span::current().record("is_agent", is_agent);
+    let is_agent = requested_agent || ctx.teams_service.has_pending_agent_invite(&email).await?;
+    span.record("is_agent", is_agent);
 
     tracing::info!(
         has_first_name = first_name.is_some(),
@@ -364,15 +424,13 @@ async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> an
         &fusionauth_user_id,
         &username,
         &email,
-        req.event.user.verified && !email_code_signup,
+        is_verified,
         &ctx.db,
         &ctx.stripe_client,
         is_agent,
     )
     .await?;
 
-    let span = tracing::Span::current();
-    span.record("user_id", user_id.as_str());
     if let Some(organization_id) = organization_id {
         span.record("organization_id", organization_id);
     }
@@ -381,13 +439,11 @@ async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> an
         "created user; dispatching signup follow-ups"
     );
 
-    // Mark the account as freshly created so the auth callback completing this
-    // flow can attribute the login as a signup (analytics). Best-effort.
-    let _ = ctx
-        .macro_cache_client
-        .mark_user_just_signed_up(&email)
-        .await
-        .inspect_err(|e| tracing::error!(error=?e, "unable to mark user as just signed up"));
+    // Best-effort post-commit cache writes run concurrently under a short
+    // timeout before returning so healthy Redis stays ordered ahead of the
+    // OAuth callback and next rate-limit check, while a Redis stall cannot
+    // trigger a FusionAuth read timeout.
+    await_post_signup_cache_updates(ctx, &email, &ip_address).await;
 
     // Authoritative signup analytics: fired here so every creation path
     // (SSO, passwordless, iOS) counts exactly once, even if the user never
@@ -537,14 +593,73 @@ async fn create_user_webhook(ctx: &ApiContext, req: FusionAuthUserWebhook) -> an
         spawn_human_signup_content(ctx, &user_id, &email);
     }
 
-    // Allow to fail silently
-    let _ = ctx
-        .macro_cache_client
-        .increment_create_user_hourly_rate_limit(&ip_address)
-        .await
-        .inspect_err(|e| tracing::error!(error=?e, "unable to increment create user rate limit"));
-
     Ok(())
+}
+
+/// Upper bound on best-effort post-commit Redis writes (`mark_user_just_signed_up`
+/// and hourly rate-limit increment) so normal Redis (~2–5 ms) completes before
+/// the webhook returns while a Redis stall cannot trip FusionAuth's read timeout.
+const POST_SIGNUP_CACHE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Best-effort post-commit cache writes: mark the account as freshly created
+/// for browser signup attribution and increment the per-IP creation counter,
+/// awaited concurrently under [`POST_SIGNUP_CACHE_TIMEOUT`].
+async fn await_post_signup_cache_updates(ctx: &ApiContext, email: &str, ip_address: &str) {
+    let mark_signup = async {
+        let _ = ctx
+            .macro_cache_client
+            .mark_user_just_signed_up(email)
+            .await
+            .inspect_err(|e| tracing::error!(error=?e, "unable to mark user as just signed up"));
+    };
+    let increment_rate_limit = async {
+        let _ = ctx
+            .macro_cache_client
+            .increment_create_user_hourly_rate_limit(ip_address)
+            .await
+            .inspect_err(
+                |e| tracing::error!(error=?e, "unable to increment create user rate limit"),
+            );
+    };
+
+    if tokio::time::timeout(POST_SIGNUP_CACHE_TIMEOUT, async {
+        tokio::join!(mark_signup, increment_rate_limit)
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            timeout_ms = POST_SIGNUP_CACHE_TIMEOUT.as_millis() as u64,
+            "timed out waiting for post-signup cache updates; continuing webhook response"
+        );
+    }
+}
+
+/// Seeds the user's name from identity-provider claims in the background.
+fn spawn_update_idp_name(
+    db: &sqlx::PgPool,
+    fusionauth_user_id: &str,
+    first_name: Option<String>,
+    last_name: Option<String>,
+) {
+    tokio::spawn({
+        let db = db.clone();
+        let fusionauth_user_id = fusionauth_user_id.to_owned();
+        async move {
+            let _ = macro_db_client::user::update_user_name::update_user_name(
+                &db,
+                &fusionauth_user_id,
+                first_name,
+                last_name,
+            )
+            .await
+            .inspect(|_| tracing::info!("set user name from identity provider"))
+            .inspect_err(
+                |e| tracing::error!(error=?e, "unable to set user name from identity provider"),
+            );
+        }
+        .in_current_span()
+    });
 }
 
 /// Joins the new user to the team whose auto-join domain is their email
@@ -627,7 +742,7 @@ fn spawn_human_signup_content(ctx: &ApiContext, user_id: &str, email: &str) {
     // failed seeding (retried, then skipped) nor a failed channel creation
     // may block user creation.
     tokio::spawn({
-        let document_storage_service_client = ctx.document_storage_service_client.clone();
+        let document_storage_rpc_client = ctx.document_storage_rpc_client.clone();
         let channel_service = ctx.channel_service.clone();
         let channel_messages = ctx.channel_messages.clone();
         let entity_access_service = ctx.entity_access_service.clone();
@@ -635,16 +750,15 @@ fn spawn_human_signup_content(ctx: &ApiContext, user_id: &str, email: &str) {
         let user_id = user_id.clone();
         let support_channel_name = support_channel_name.clone();
         async move {
-            initialize_starter_docs_with_retries(&document_storage_service_client, &user_id)
-                .await;
-
             let owner_id = match MacroUserIdStr::try_from(user_id) {
                 Ok(owner_id) => owner_id,
                 Err(e) => {
-                    tracing::error!(error=?e, "unable to parse user id for support channel");
+                    tracing::error!(error=?e, "unable to parse user id for starter docs and support channel");
                     return;
                 }
             };
+
+            initialize_starter_docs_with_retries(&document_storage_rpc_client, &owner_id).await;
 
             let participants = match MACRO_SUPPORT_EMAILS
                 .into_iter()
@@ -711,11 +825,11 @@ pub(in crate::api) async fn revert_unconfirmed_agent(ctx: &ApiContext, user_id: 
         .await
     {
         Ok(true) => {
-            tracing::warn!(user_id, "reverted unconfirmed agent account to a person");
+            tracing::warn!("reverted unconfirmed agent account to a person");
             spawn_human_signup_content(ctx, user_id, email);
         }
         Ok(false) => {}
-        Err(e) => tracing::error!(error=?e, user_id, "unable to revert unconfirmed agent account"),
+        Err(e) => tracing::error!(error=?e, "unable to revert unconfirmed agent account"),
     }
 }
 
@@ -723,22 +837,29 @@ pub(in crate::api) async fn revert_unconfirmed_agent(ctx: &ApiContext, user_id: 
 /// page. FusionAuth creates the account before the sign-in returns, and its
 /// webhook cannot see the sign-in's state, so the flag is set here. A failure
 /// here must not block signing in.
-pub(in crate::api) async fn mark_sso_signup_as_agent(ctx: &ApiContext, user_id: &str, email: &str) {
+pub(in crate::api) async fn mark_sso_signup_as_agent(ctx: &ApiContext, email: &str) {
     match macro_db_client::user::mark_agent::mark_agent(&ctx.db, email).await {
-        Ok(()) => tracing::info!(user_id, "marked new SSO account as an agent"),
-        Err(e) => tracing::error!(error=?e, user_id, "unable to mark new SSO account as an agent"),
+        Ok(()) => tracing::info!("marked new SSO account as an agent"),
+        Err(e) => tracing::error!(error=?e, "unable to mark new SSO account as an agent"),
     }
 }
 
 /// Seed the starter documents with retries.
+///
+/// Their ids derive from one random seed every attempt shares: a retry finds
+/// what an earlier attempt made, and nobody can work an id out from the user.
 async fn initialize_starter_docs_with_retries(
-    client: &document_storage_service_client::DocumentStorageServiceClient,
-    user_id: &str,
+    client: &document_storage_rpc::client::DocumentStorageRpcClient,
+    user_id: &MacroUserIdStr<'_>,
 ) {
+    use document_storage_rpc::Cleanup as _;
     const MAX_ATTEMPTS: u32 = 3;
     const RETRY_DELAY_SECS: u64 = 2;
+    // A secret, not an id: version 4 is all random, where version 7 would
+    // carry the signup time.
+    let id_seed = uuid::Uuid::new_v4();
     for attempt in 1..=MAX_ATTEMPTS {
-        match client.initialize_starter_docs(user_id).await {
+        match client.initialize_starter_docs(user_id, id_seed).await {
             Ok(_) => {
                 tracing::info!(attempt, "initialized starter docs");
                 return;

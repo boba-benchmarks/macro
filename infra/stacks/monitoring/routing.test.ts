@@ -169,6 +169,7 @@ test('every prod monitor is graphed on its dashboard with its thresholds', () =>
   expect(prod.map((monitor) => monitor.name).sort()).toEqual([
     'agent-harness-runtime-starvation',
     'agent-harness-task-memory',
+    'agent-prompt-cache-breaks',
     'agent-runtime-reattach-dials',
     'agent-runtime-reattach-sessions',
     'agent-tool-failures',
@@ -215,6 +216,7 @@ test('every prod monitor is graphed on its dashboard with its thresholds', () =>
     'imap-mailbox-decode-deferred',
     'imap-sent-copy-unresolved',
     'imap-unknown-sends-aged',
+    'internal-rpc-certificate-expiry',
     'kafka-consumer-lag-high',
     'kafka-consumer-not-caught-up',
     'macrodb-blocked-connections',
@@ -535,13 +537,15 @@ test('failed bulk items alert only when they last, on complete buckets', () => {
   expect(failed?.inputs.evaluationDelay).toBe(420);
 });
 
-test('OpenBao watches leader churn, snapshot age and signing, paging only prod signing', () => {
+test('OpenBao watches leader churn, quorum loss, snapshot age and signing, paging only prod quorum and signing', () => {
   const openbao = monitors().filter((r) => r.name.startsWith('openbao-'));
   expect(openbao.map((r) => r.name).sort()).toEqual([
     'openbao-jwt-sign-errors-dev',
     'openbao-jwt-sign-errors-prod',
     'openbao-leader-churn-dev',
     'openbao-leader-churn-prod',
+    'openbao-quorum-lost-dev',
+    'openbao-quorum-lost-prod',
     'openbao-snapshot-missing-dev',
     'openbao-snapshot-missing-prod',
   ]);
@@ -553,11 +557,44 @@ test('OpenBao watches leader churn, snapshot age and signing, paging only prod s
   expect(query('openbao-leader-churn-prod')).toBe(
     'logs("service:openbao-prod \\"acquired lock, enabling active operation\\"").index("*").rollup("count").last("1h") > 2'
   );
-  const signing = openbao.find(
-    (r) => r.name === 'openbao-jwt-sign-errors-prod'
+  expect(query('openbao-quorum-lost-prod')).toBe(
+    'logs("service:openbao-prod (\\"failed to contact quorum of nodes, stepping down\\" OR \\"pre-vote campaign failed\\")").index("*").rollup("count").last("5m") > 0'
   );
-  expect(signing?.inputs.message).toContain('@webhook-goalert{{/is_alert}}');
+  for (const name of [
+    'openbao-jwt-sign-errors-prod',
+    'openbao-quorum-lost-prod',
+  ]) {
+    const monitor = openbao.find((r) => r.name === name);
+    expect(monitor?.inputs.message).toContain('@webhook-goalert{{/is_alert}}');
+  }
   for (const dev of openbao.filter((r) => r.name.endsWith('-dev'))) {
     expect(handles(dev.inputs.message)).toEqual([]);
   }
+});
+
+test('prompt cache break monitor stays muted via downtime until prefix fixes deploy', () => {
+  const downtime = resources.find(
+    (r) =>
+      r.type === 'datadog:index/downtimeSchedule:DowntimeSchedule' &&
+      r.name === 'agent-prompt-cache-breaks-downtime'
+  );
+  expect(downtime?.inputs.scope).toBe('*');
+  expect(downtime?.inputs.oneTimeSchedule).toEqual({});
+});
+
+test('ALB non-200 responses excludes the scaled-to-zero legacy GraphQL ALB and resolves on missing data', () => {
+  const alb = monitors().find((r) => r.name === 'alb-non-200-responses');
+  expect(alb?.inputs.query).toBe(
+    'sum(last_1h):(sum:aws.applicationelb.httpcode_elb_5xx{(level:prod OR environment:prod*) AND NOT loadbalancer:app/macro-gql-service-lb-prod/56da482c282f5e77} by {loadbalancer}.as_count() / sum:aws.applicationelb.request_count{(level:prod OR environment:prod*) AND NOT loadbalancer:app/macro-gql-service-lb-prod/56da482c282f5e77} by {loadbalancer}.as_count()) * 100 > 90'
+  );
+  expect(alb?.inputs.onMissingData).toBe('resolve');
+});
+
+test('RDS IOPS alerts at the provisioned 12,000 IOPS, not on normal load', () => {
+  const iops = monitors().find((r) => r.name === 'rds-high-iops');
+  expect(iops?.inputs.query).toEndWith('.as_rate() > 12000');
+  expect(iops?.inputs.monitorThresholds).toEqual({
+    critical: '12000',
+    warning: '11000',
+  });
 });

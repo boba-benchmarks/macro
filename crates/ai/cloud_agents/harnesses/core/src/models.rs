@@ -41,8 +41,8 @@ pub enum HarnessAccess {
 }
 
 /// An agent that lives on a machine, as opposed to a coding agent directed
-/// there turn by turn. Anyone who can reach it can talk to it; it stays up only
-/// while its own owner can use the machine.
+/// there turn by turn. It answers only people who may run on the machine, and
+/// stays up only while its own owner can use the machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 pub struct HarnessResident {
@@ -140,9 +140,9 @@ pub enum HarnessPermission {
     Manage,
 }
 
-/// A pre-approved pairing for a Macro computer, minted by the control plane.
+/// A Macro computer's team harness, created by the control plane.
 #[derive(Debug, Clone)]
-pub struct CreateHostedPairing {
+pub struct CreateHostedHarness {
     /// Team the computer belongs to: its owner and admins own the harness
     /// and its members use it.
     pub team_id: Uuid,
@@ -225,6 +225,18 @@ pub struct ApprovePairingRequest {
     pub name: Option<String>,
     /// Team to open the harness to. Omit to keep it to the approving user.
     pub team_id: Option<Uuid>,
+}
+
+/// Whether a person is behind a request in the Macro app, for the changes
+/// only a person there may make, such as turning on a machine's permission
+/// bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerPresence {
+    /// A person signed in to the Macro app, acting for themselves.
+    InApp,
+    /// Anything else: an agent's or routine's program, an API key or the SDK
+    /// outside a session, or an internal service.
+    Program,
 }
 
 /// Request to change a registered harness. Omitted fields stay as they are.

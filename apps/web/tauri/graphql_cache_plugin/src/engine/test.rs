@@ -64,6 +64,39 @@ fn spawn_handle() -> EngineHandle {
     EngineHandle::new(storage, None)
 }
 
+/// Leaves the closed marker an earlier binary wrote before its selective
+/// cleanup, as an update finds it when that cleanup was interrupted.
+async fn leave_closed_marker(handle: &EngineHandle, policy: &str) {
+    let mut state = handle.inner.lock().await;
+    let engine = state.engine_mut().unwrap();
+    let current = engine.current_authority("profile").await.unwrap();
+    let marker = serde_json::json!({
+        "identity": current.identity, "account": current.account,
+        "generation": uuid::Uuid::now_v7(), "policy": policy, "ready": false,
+    });
+    engine
+        .put_records_with_projections(
+            None,
+            vec![(
+                cache_core::value::EntityKey(
+                    cache_core::engine::authority::AUTHORITY_META_KEY.into(),
+                ),
+                cache_core::value::Record {
+                    fields: [(
+                        "state".into(),
+                        cache_core::value::CacheValue::opaque(&marker),
+                    )]
+                    .into(),
+                },
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    // The engine reads the marker again, as it does after a restart.
+    engine.external_reset().unwrap();
+}
+
 #[test]
 fn scoped_native_hydration_rejects_late_pages_after_clear() {
     let handle = spawn_handle();
@@ -291,6 +324,60 @@ fn write_then_read_round_trips() {
     assert_eq!(data, soup_data(false));
 }
 
+fn hot_records(handle: &EngineHandle) -> usize {
+    block_on(handle.inner.lock())
+        .engine()
+        .unwrap()
+        .hot_tier_usage()
+        .records
+}
+
+#[test]
+fn releasing_memory_drops_the_hot_tier_and_reads_go_on_from_storage() {
+    let handle = spawn_handle();
+    write(&handle, None, soup_data(false), None);
+    assert!(hot_records(&handle) > 0);
+
+    let MemoryReleaseOutcome::Released(released) = handle.release_memory() else {
+        panic!("the engine was free");
+    };
+    assert!(released.records > 0);
+    assert_eq!(hot_records(&handle), 0);
+
+    let ReadResultWire::Hit { data } = read(&handle, None) else {
+        panic!("expected hit from storage");
+    };
+    assert_eq!(data, soup_data(false));
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn a_memory_release_waits_for_the_command_holding_the_engine() {
+    let handle = spawn_handle();
+    write(&handle, None, soup_data(false), None);
+    let held = block_on(handle.inner.lock());
+
+    assert_eq!(handle.release_memory(), MemoryReleaseOutcome::Deferred);
+    assert!(held.engine().unwrap().hot_tier_usage().records > 0);
+    drop(held);
+
+    assert_eq!(hot_records(&handle), 0);
+    // Nothing kept a handle: the cache still shuts down.
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn a_waiting_memory_release_is_cancelled_when_the_app_comes_back() {
+    let handle = spawn_handle();
+    write(&handle, None, soup_data(false), None);
+    let held = block_on(handle.inner.lock());
+    assert_eq!(handle.release_memory(), MemoryReleaseOutcome::Deferred);
+    handle.cancel_memory_release();
+    drop(held);
+
+    assert!(hot_records(&handle) > 0);
+}
+
 #[test]
 fn identical_hydration_does_not_advance_the_native_revision() {
     let handle = spawn_handle();
@@ -513,6 +600,7 @@ fn search_uses_native_materialized_projection() {
         cursor: None,
         limit: 20,
         now_ms: 1_735_787_046_000,
+        token_match: Default::default(),
     }))
     .unwrap();
     assert_eq!(page.documents.len(), 1);
@@ -632,6 +720,7 @@ fn optimistic_layer_commits_durably() {
         1_000,
         Some(serde_json::json!({"draftRevision": 10})),
         vec![],
+        None,
     ))
     .unwrap();
     assert_eq!(optimistic.result.affected_ops, vec!["client:1".to_string()]);
@@ -716,6 +805,7 @@ fn rollback_drops_optimistic_contribution() {
         1_000,
         None,
         vec![],
+        None,
     ))
     .unwrap();
     let InitialMutationClaimWire::Claimed { mutation: claimed } = optimistic.initial_claim else {
@@ -783,7 +873,12 @@ fn quiet_engine_checkpoints_the_wal_off_the_command_path() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let state = block_on(handle.inner.lock());
-        let checkpoint = state.engine.storage().checkpoint_if_due().unwrap();
+        let checkpoint = state
+            .engine()
+            .unwrap()
+            .storage()
+            .checkpoint_if_due()
+            .unwrap();
         if checkpoint.wal_frames >= 500 {
             due = Some(checkpoint);
             break;
@@ -1153,6 +1248,7 @@ fn a_confirmed_response_that_does_not_normalize_retires_the_write() {
         1_000,
         None,
         vec![],
+        None,
     ))
     .unwrap();
     let InitialMutationClaimWire::Claimed { mutation: claimed } = optimistic.initial_claim else {

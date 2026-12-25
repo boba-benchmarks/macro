@@ -5,6 +5,36 @@ export type ClientOptions = {
 };
 
 /**
+ * Tells the managed person what an account manager grant on their account
+ * just did. Sent once per grant and stage, in-app and by email; the sender is
+ * the agent.
+ */
+export type AccountManagerNoticeMetadata = {
+    /**
+     * The grant.
+     */
+    grantId: string;
+    /**
+     * The agent's display name when the notice was sent, if it has one.
+     */
+    managerName?: string | null;
+    /**
+     * Where the person reviews and revokes access (Settings, Account
+     * Managers), linked from the email.
+     */
+    settingsUrl?: string | null;
+    /**
+     * What happened.
+     */
+    stage: AccountManagerNoticeStage;
+};
+
+/**
+ * What happened to the grant.
+ */
+export type AccountManagerNoticeStage = 'approved' | 'claimed' | 'first_used';
+
+/**
  * Whose account an agent signs in to: the Postgres `agent_provider` enum of
  * `provider_accounts.provider` and `harness_account_logins.provider`. New
  * providers add a value there.
@@ -1603,6 +1633,19 @@ export type NotifEvent = {
      */
     content: RuntimeAccessRemovedMetadata;
     tag: 'runtime_access_removed';
+} | {
+    /**
+     * A new member joined a team the recipient administers.
+     */
+    content: TeamMemberJoinedMetadata;
+    tag: 'team_member_joined';
+} | {
+    /**
+     * An agent was approved to manage the user's account, claimed that
+     * access, or used it for the first time.
+     */
+    content: AccountManagerNoticeMetadata;
+    tag: 'account_manager_notice';
 };
 
 /**
@@ -2065,6 +2108,37 @@ export type TaskAssignedMetadata = {
      * The name of the task (optional)
      */
     taskName?: string | null;
+};
+
+/**
+ * How a new member joined a team.
+ */
+export type TeamMemberJoinMethod = 'inviteAccepted' | 'domainAutoJoin' | 'inviteLink' | 'teamAgent';
+
+/**
+ * A new member joined a team the recipient administers.
+ */
+export type TeamMemberJoinedMetadata = {
+    /**
+     * How the member joined.
+     */
+    joinMethod: TeamMemberJoinMethod;
+    /**
+     * The new member's Macro user identifier.
+     */
+    memberId: string;
+    /**
+     * The new member's display name, when available.
+     */
+    memberName: string | null;
+    /**
+     * The team the member joined.
+     */
+    teamId: string;
+    /**
+     * The team's display name.
+     */
+    teamName: string;
 };
 
 export type UnsubscribeItemPathParams = {

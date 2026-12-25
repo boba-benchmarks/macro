@@ -6,7 +6,7 @@ use channels_core::models::{MessageParent, ReferenceSource, ReferenceTarget, Ref
 use crm_core::{
     association::{CrmAssociation, CrmRecordAssociation},
     auth::{CrmCompanyReceipt, CrmContactReceipt, CrmTeamReceipt},
-    companies_repo::{CrmCompanyListSort, CrmCompanySoupCursor},
+    companies_repo::{CrmCompanyHiddenFilter, CrmCompanyListSort, CrmCompanySoupCursor},
     email_privacy::{
         EmailContributionConsent, EmailContributionMailbox, EmailPrivacyChange,
         EmailPrivacyService, EmailPrivacySettings,
@@ -24,9 +24,9 @@ use item_filters::ast::{crm_association::CrmAssociation as Record, document::Doc
 use properties_types::EntityType as PropertyEntityType;
 
 const USER: &str = "macro|test@example.com";
-const COMPANY: Uuid = Uuid::from_u128(0xc0);
-const CONTACT: Uuid = Uuid::from_u128(0xc1);
-const SIBLING_CONTACT: Uuid = Uuid::from_u128(0xc2);
+pub(super) const COMPANY: Uuid = Uuid::from_u128(0xc0);
+pub(super) const CONTACT: Uuid = Uuid::from_u128(0xc1);
+pub(super) const SIBLING_CONTACT: Uuid = Uuid::from_u128(0xc2);
 const CHANNEL: Uuid = Uuid::from_u128(0xc4a);
 
 /// Resolves the company to its two contacts; any other record is not visible.
@@ -34,12 +34,13 @@ const CHANNEL: Uuid = Uuid::from_u128(0xc4a);
 /// per item kind ([`ACTIVITY_EDGES`]); its calls are recorded, and the access
 /// each edges read was given.
 #[derive(Clone, Default)]
-struct FakeCrm {
+pub(super) struct FakeCrm {
     activity_calls: Arc<Mutex<Vec<ActivityCall>>>,
     edge_access: Arc<Mutex<Vec<Option<EdgeAccess>>>>,
-    /// Every company listing returns these, and records its order and cursor.
+    /// Every company listing returns these, and records its order, cursor, and hidden filter.
     companies: Vec<CrmCompanyForSoup>,
     company_listings: Arc<Mutex<Vec<(CrmCompanyListSort, Option<CrmCompanySoupCursor>)>>>,
+    company_hidden_filters: Arc<Mutex<Vec<CrmCompanyHiddenFilter>>>,
 }
 
 /// The team a receipt grants, and the scope of the bot holding it.
@@ -66,6 +67,7 @@ impl EmailPrivacyService for FakeCrm {
     async fn email_consent(
         &self,
         _: &CrmTeamReceipt<MemberTeamRole>,
+        _: Option<Uuid>,
     ) -> Result<EmailContributionConsent, CrmError> {
         panic!("unexpected email_consent call")
     }
@@ -105,7 +107,36 @@ impl EmailPrivacyService for FakeCrm {
 }
 
 impl CrmService for FakeCrm {
-    async fn current_member_access(&self, _: &str) -> Result<Option<(uuid::Uuid, bool)>, CrmError> {
+    async fn phone_numbers_enabled(&self) -> Result<bool, CrmError> {
+        Ok(false)
+    }
+
+    async fn set_contact_phones(
+        &self,
+        _: &crm_core::auth::CrmContactReceipt<entity_access_core::models::ViewAccessLevel>,
+        _: &[String],
+    ) -> Result<crm_core::model::CrmContact, crm_core::model::CrmError> {
+        Err(crm_core::model::CrmError::CrmDisabledForTeam)
+    }
+    async fn append_contact_phones(
+        &self,
+        _: &crm_core::auth::CrmContactReceipt<entity_access_core::models::ViewAccessLevel>,
+        _: &[String],
+    ) -> Result<crm_core::model::CrmContact, crm_core::model::CrmError> {
+        Err(crm_core::model::CrmError::CrmDisabledForTeam)
+    }
+    async fn import_contact_phones(
+        &self,
+        _: &crm_core::auth::CrmTeamReceipt<entity_access_core::models::MemberTeamRole>,
+        _: &[(uuid::Uuid, crm_core::contact_phones::PhoneNumber)],
+    ) -> Result<u64, crm_core::model::CrmError> {
+        Err(crm_core::model::CrmError::CrmDisabledForTeam)
+    }
+
+    async fn current_member_authority(
+        &self,
+        _: &str,
+    ) -> Result<Option<crm_core::companies_repo::CrmMemberAuthority>, CrmError> {
         Ok(None)
     }
 
@@ -245,6 +276,15 @@ impl CrmService for FakeCrm {
         unimplemented!("FakeCrm.create_contact")
     }
 
+    async fn create_contact_with_domain_company(
+        &self,
+        _access: &CrmTeamReceipt<MemberTeamRole>,
+        _name: &str,
+        _email: &str,
+    ) -> Result<CrmContact, CrmError> {
+        unimplemented!("FakeCrm.create_contact_with_domain_company")
+    }
+
     async fn set_email_sync(
         &self,
         _access: &CrmCompanyReceipt<EditAccessLevel>,
@@ -259,6 +299,14 @@ impl CrmService for FakeCrm {
         _hidden: bool,
     ) -> Result<(), CrmError> {
         unimplemented!("FakeCrm.set_company_hidden")
+    }
+
+    async fn set_company_logo(
+        &self,
+        _: &CrmCompanyReceipt<ViewAccessLevel>,
+        _: crm_core::company_logo::CompanyLogoUpdate,
+    ) -> Result<(), CrmError> {
+        panic!("unexpected set_company_logo call")
     }
 
     async fn set_company_name(
@@ -348,6 +396,14 @@ impl CrmService for FakeCrm {
         unimplemented!("FakeCrm.set_contact_linkedin")
     }
 
+    async fn set_contact_role(
+        &self,
+        _access: &CrmContactReceipt<ViewAccessLevel>,
+        _role: Option<&str>,
+    ) -> Result<CrmContact, CrmError> {
+        unimplemented!("FakeCrm.set_contact_role")
+    }
+
     async fn crm_scope_precheck(
         &self,
         _access: &CrmTeamReceipt<MemberTeamRole>,
@@ -362,13 +418,14 @@ impl CrmService for FakeCrm {
         _access: &CrmTeamReceipt<MemberTeamRole>,
         _user_id: &str,
         _company_ids: &[uuid::Uuid],
-        _hidden: Option<bool>,
+        hidden: CrmCompanyHiddenFilter,
         _search: Option<&str>,
         sort: CrmCompanyListSort,
         cursor: Option<CrmCompanySoupCursor>,
         _limit: i64,
     ) -> Result<Vec<CrmCompanyForSoup>, CrmError> {
         self.company_listings.lock().unwrap().push((sort, cursor));
+        self.company_hidden_filters.lock().unwrap().push(hidden);
         Ok(self.companies.clone())
     }
 
@@ -417,6 +474,14 @@ impl CrmService for FakeCrm {
         _domain: &str,
     ) -> Result<Option<CrmCompanyWithContacts>, CrmError> {
         unimplemented!("FakeCrm.get_company_by_domain")
+    }
+
+    async fn resolve_visible_company_domains(
+        &self,
+        _access: &CrmTeamReceipt<MemberTeamRole>,
+        _domains: &[String],
+    ) -> Result<std::collections::HashMap<String, uuid::Uuid>, CrmError> {
+        unimplemented!("FakeCrm.resolve_visible_company_domains")
     }
 
     async fn get_company_for_team(
@@ -482,8 +547,8 @@ impl CrmService for FakeCrm {
 /// contact, a channel reply mentioning the contact, and a document
 /// mentioning the company.
 #[derive(Clone, Default)]
-struct ReferencingComms {
-    targets: Arc<Mutex<Vec<Vec<ReferenceTarget>>>>,
+pub(super) struct ReferencingComms {
+    pub(super) targets: Arc<Mutex<Vec<Vec<ReferenceTarget>>>>,
     thread_filters: Arc<Mutex<Vec<String>>>,
 }
 
@@ -601,9 +666,11 @@ async fn company_scope_matches_properties_and_references_of_its_contacts() {
     let comms = ReferencingComms::default();
     let mut repo = MockSoupRepo::new();
     repo.expect_crm_property_edges().times(1).returning(
-        |companies, contacts, custom_task_properties| {
+        |companies, contacts, entity_types, custom_task_properties| {
             assert_eq!(companies, [COMPANY]);
             assert_eq!(contacts, [CONTACT, SIBLING_CONTACT]);
+            assert!(entity_types.contains(&PropertyEntityType::Document));
+            assert!(entity_types.contains(&PropertyEntityType::Task));
             assert!(custom_task_properties);
             // A contact-only task: Contacts property without Companies.
             Box::pin(async {
@@ -677,9 +744,10 @@ async fn contact_scope_excludes_company_only_and_sibling_items() {
     let comms = ReferencingComms::default();
     let mut repo = MockSoupRepo::new();
     repo.expect_crm_property_edges().times(1).returning(
-        |companies, contacts, custom_task_properties| {
+        |companies, contacts, entity_types, custom_task_properties| {
             assert!(companies.is_empty());
             assert_eq!(contacts, [CONTACT]);
+            assert!(entity_types.contains(&PropertyEntityType::Task));
             assert!(custom_task_properties);
             Box::pin(async { Ok(Vec::new()) })
         },
@@ -897,8 +965,16 @@ async fn activity_with_database_rows_takes_the_record_path() {
     let crm = FakeCrm::default();
     let mut repo = MockSoupRepo::new();
     repo.expect_crm_property_edges().times(1).returning(
-        |companies, contacts, custom_task_properties| {
+        |companies, contacts, entity_types, custom_task_properties| {
             assert!(companies.is_empty() && contacts.is_empty());
+            assert_eq!(
+                entity_types,
+                [
+                    PropertyEntityType::Document,
+                    PropertyEntityType::Task,
+                    PropertyEntityType::DatabaseRow,
+                ]
+            );
             // The activity scope matches the built-in properties only.
             assert!(!custom_task_properties);
             Box::pin(async { Ok(Vec::new()) })
@@ -1054,7 +1130,10 @@ fn company(id: Uuid, name: Option<&str>, domain: &str) -> CrmCompanyForSoup {
         },
         name: name.map(str::to_owned),
         description: None,
+        icon_url: None,
+        custom_logo_file_id: None,
         viewed_at: None,
+        private: false,
     }
 }
 
@@ -1180,4 +1259,185 @@ async fn a_name_sort_over_other_sources_leaves_crm_records_out() {
 
     assert!(page.into_items().is_empty());
     assert!(crm.company_listings.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn favorites_and_crm_association_clamp_company_id_lookups_to_visible_only() {
+    struct StaticFavorites(Vec<entity_kind::Entity<'static>>);
+    impl crate::service::favorites::FavoriteReader for StaticFavorites {
+        fn read<'a>(
+            &'a self,
+            _: &'a MacroUserIdStr<'_>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<entity_kind::Entity<'static>>, SoupErr>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let items = self.0.clone();
+            Box::pin(async move { Ok(items) })
+        }
+    }
+
+    let crm = FakeCrm {
+        companies: vec![company(COMPANY, Some("Acme"), "acme.example")],
+        ..FakeCrm::default()
+    };
+    let mut repo = MockSoupRepo::new();
+    repo.expect_expanded_generic_cursor_soup()
+        .returning(|_| Box::pin(async { Ok(Vec::new()) }));
+    let mut soup = service_with(repo, ReferencingComms::default(), crm.clone());
+    soup.favorites = Some(Arc::new(StaticFavorites(vec![
+        EntityType::CrmCompany.with_entity_string(COMPANY.to_string()),
+    ])));
+
+    // A plain single-company exact-ID lookup passes IncludeHidden.
+    let single = EntityFilterAst {
+        crm_company_filter: Some(Arc::new(Expr::val(
+            item_filters::ast::crm_company::CrmCompanyLiteral::Id(COMPANY),
+        ))),
+        ..companies_tab()
+    };
+    soup.get_user_soup(request(single.clone()), Some(crm_team()))
+        .await
+        .unwrap();
+
+    // Favorites with an explicit company ID still narrows to VisibleOnly even
+    // though `favorites::apply` clears `favorites_only` before request building.
+    let fav_single = EntityFilterAst {
+        favorites_only: Some(true),
+        ..single
+    };
+    soup.get_user_soup(request(fav_single), Some(crm_team()))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *crm.company_hidden_filters.lock().unwrap(),
+        vec![
+            CrmCompanyHiddenFilter::IncludeHidden,
+            CrmCompanyHiddenFilter::VisibleOnly,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn exact_company_id_lists_keep_include_hidden_across_cursor_pages_and_name_sort() {
+    fn balanced_id_or(ids: &[Uuid]) -> Expr<item_filters::ast::crm_company::CrmCompanyLiteral> {
+        match ids {
+            [only] => Expr::val(item_filters::ast::crm_company::CrmCompanyLiteral::Id(*only)),
+            many => {
+                let (left, right) = many.split_at(many.len() / 2);
+                Expr::or(balanced_id_or(left), balanced_id_or(right))
+            }
+        }
+    }
+
+    let ids: Vec<Uuid> = (1..=25).map(|n| Uuid::from_u128(0x7000 + n)).collect();
+    let companies: Vec<CrmCompanyForSoup> = ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| {
+            let mut row = company(
+                id,
+                Some(&format!("Company {:02}", idx + 1)),
+                &format!("company-{:02}.example", idx + 1),
+            );
+            row.company.updated_at =
+                DateTime::from_timestamp(1_700_000_000 - (idx as i64) * 60, 0).unwrap();
+            row.company.hidden = idx == 24;
+            row
+        })
+        .collect();
+
+    let crm = FakeCrm {
+        companies,
+        ..FakeCrm::default()
+    };
+    let mut repo = MockSoupRepo::new();
+    repo.expect_expanded_generic_cursor_soup()
+        .returning(|_| Box::pin(async { Ok(Vec::new()) }));
+    let soup = service_with(repo, ReferencingComms::default(), crm.clone());
+
+    let filters = EntityFilterAst {
+        crm_company_filter: Some(Arc::new(balanced_id_or(&ids))),
+        ..companies_tab()
+    };
+
+    // Page 1 (timestamp sort, limit 20) -> IncludeHidden + next_cursor.
+    let page1 = soup
+        .get_user_soup(
+            SoupRequest {
+                limit: 20,
+                ..request(filters.clone())
+            },
+            Some(crm_team()),
+        )
+        .await
+        .unwrap();
+    let SoupOutput::Simple(page1) = page1 else {
+        panic!("expected simple timestamp page");
+    };
+    assert_eq!(page1.items.len(), 20);
+    let next: CursorWithValAndFilter<String, SimpleSortMethod, EntityFilterAst> =
+        page1.next_cursor.unwrap().decode_json().unwrap();
+
+    // Page 2 (timestamp cursor continuation) -> stays IncludeHidden.
+    let page2_req = SoupRequest {
+        limit: 20,
+        cursor: SoupQuery::Simple(SimpleQueryInner(Query::Cursor(CursorWithValAndFilter {
+            id: Uuid::parse_str(&next.id).unwrap(),
+            limit: next.limit,
+            val: next.val,
+            filter: next.filter,
+        }))),
+        ..request(EntityFilterAst::default())
+    };
+    soup.get_user_soup(page2_req, Some(crm_team()))
+        .await
+        .unwrap();
+
+    // Name sort page 1 (limit 20) -> IncludeHidden + next_cursor.
+    let name_page1 = soup
+        .get_user_soup(
+            SoupRequest {
+                limit: 20,
+                ..name_sorted(filters.clone(), SoupSortDirection::Asc)
+            },
+            Some(crm_team()),
+        )
+        .await
+        .unwrap();
+    let SoupOutput::Property(name_page1) = name_page1 else {
+        panic!("expected property name-sorted page");
+    };
+    assert_eq!(name_page1.items.len(), 20);
+    let name_next: CursorWithValAndFilter<String, DynamicSort, EntityFilterAst> =
+        name_page1.next_cursor.unwrap().decode_json().unwrap();
+
+    // Name sort page 2 (cursor continuation) -> stays IncludeHidden.
+    let name_page2_req = SoupRequest {
+        limit: 20,
+        cursor: SoupQuery::Property(Query::Cursor(CursorWithValAndFilter {
+            id: Uuid::parse_str(&name_next.id).unwrap(),
+            limit: name_next.limit,
+            val: name_next.val,
+            filter: name_next.filter,
+        })),
+        ..name_sorted(EntityFilterAst::default(), SoupSortDirection::Asc)
+    };
+    soup.get_user_soup(name_page2_req, Some(crm_team()))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *crm.company_hidden_filters.lock().unwrap(),
+        vec![
+            CrmCompanyHiddenFilter::IncludeHidden,
+            CrmCompanyHiddenFilter::IncludeHidden,
+            CrmCompanyHiddenFilter::IncludeHidden,
+            CrmCompanyHiddenFilter::IncludeHidden,
+        ]
+    );
 }

@@ -9,11 +9,13 @@ fn contact(
     company_domain_emails: &[&str],
 ) -> CrmContact {
     CrmContact {
+        phones: vec![],
         id: Uuid::nil(),
         company_id,
         email: emails.first().map(|email| (*email).to_owned()),
         name: None,
         linkedin_url: None,
+        role: None,
         hidden: false,
         first_interaction: DateTime::UNIX_EPOCH,
         last_interaction: DateTime::UNIX_EPOCH,

@@ -5,10 +5,8 @@ use pagination_types::{Query, SimpleSortMethod};
 use soup_types::item::SoupItem;
 use sqlx::PgPool;
 use std::str::FromStr;
+use system_properties_core::model::SystemPropertyKey;
 use uuid::Uuid;
-use {
-    system_properties_core::model::StatusOption, system_properties_core::model::SystemPropertyKey,
-};
 
 /// Returns objects that a user has EXPLICIT access to, including project items.
 ///
@@ -30,7 +28,6 @@ pub async fn unexpanded_generic_cursor_soup(
     let cursor_id = cursor_id.map(|u| u.to_string());
 
     let status_property_id = SystemPropertyKey::STATUS_UUID;
-    let completed_option_id = StatusOption::COMPLETED_UUID.to_string();
 
     let items: Vec<SoupItem<()>> = sqlx::query!(
         r#"
@@ -76,22 +73,19 @@ pub async fn unexpanded_generic_cursor_soup(
                     WHEN 'created_at'  THEN d."createdAt"
                     ELSE d."updatedAt"
                 END::timestamptz as "sort_ts!",
-                CASE
-                    WHEN dt.sub_type = 'task'
-                        AND ep_status.values->'value' ? $6
-                    THEN true
-                    WHEN dt.sub_type = 'task'
-                    THEN false
-                    ELSE NULL
-                END as "is_completed",
-                d."deletedAt"::timestamptz as "deleted_at"
+                -- A task's stored Status group, '' without one.
+                CASE WHEN dt.sub_type = 'task'
+                    THEN COALESCE(ep_status.status_option_group, '')
+                END as "status_group",
+                d."deletedAt"::timestamptz as "deleted_at",
+                NULL::uuid as "initiative_id"
             FROM "Document" d
             LEFT JOIN document_sub_type dt ON dt.document_id = d.id
             LEFT JOIN entity_properties ep_status
                 ON dt.sub_type = 'task'
                 AND ep_status.entity_id = d.id
                 AND ep_status.entity_type = 'TASK'
-                AND ep_status.property_definition_id = $7
+                AND ep_status.property_definition_id = $6
             INNER JOIN UserAccessibleItems uai
                 ON uai.item_id = d.id
                 AND uai.item_type = 'document'
@@ -142,8 +136,9 @@ pub async fn unexpanded_generic_cursor_soup(
                     WHEN 'created_at'  THEN c."createdAt"
                     ELSE c."updatedAt"
                 END::timestamptz as "sort_ts!",
-                NULL as "is_completed",
-                c."deletedAt"::timestamptz as "deleted_at"
+                NULL::text as "status_group",
+                c."deletedAt"::timestamptz as "deleted_at",
+                NULL::uuid as "initiative_id"
             FROM "Chat" c
             INNER JOIN UserAccessibleItems uai
                 ON uai.item_id = c.id
@@ -166,7 +161,7 @@ pub async fn unexpanded_generic_cursor_soup(
                 NULL as "branched_from_version_id",
                 NULL as "document_family_id",
                 NULL as "file_type",
-                NULL::jsonb as "appearance",
+                i.appearance as "appearance",
                 p."createdAt"::timestamptz as "created_at!",
                 p."updatedAt"::timestamptz as "updated_at!",
                 p."parentId" as "project_id",
@@ -181,9 +176,11 @@ pub async fn unexpanded_generic_cursor_soup(
                     WHEN 'created_at'  THEN p."createdAt"
                     ELSE p."updatedAt"
                 END::timestamptz as "sort_ts!",
-                NULL as "is_completed",
-                p."deletedAt"::timestamptz as "deleted_at"
+                NULL::text as "status_group",
+                p."deletedAt"::timestamptz as "deleted_at",
+                p.initiative_id as "initiative_id"
             FROM "Project" p
+            LEFT JOIN initiative i ON i.id = p.initiative_id
             INNER JOIN UserAccessibleItems uai
                 ON uai.item_id = p.id
                 AND uai.item_type = 'project'
@@ -193,20 +190,27 @@ pub async fn unexpanded_generic_cursor_soup(
                 AND uh."userId" = $1
             WHERE p."deletedAt" IS NULL
         )
-        SELECT * 
-        FROM Combined
-        WHERE ($4::timestamptz IS NULL)
-            OR ("sort_ts!", "id!") < ($4, $5)
-        ORDER BY "sort_ts!" DESC, "id!" DESC
-        LIMIT $3
+        SELECT
+            page.*,
+            CASE WHEN page.status_group IS NOT NULL
+                THEN page.status_group = 'completed'
+            END as "is_completed"
+        FROM (
+            SELECT *
+            FROM Combined
+            WHERE ($4::timestamptz IS NULL)
+                OR ("sort_ts!", "id!") < ($4, $5)
+            ORDER BY "sort_ts!" DESC, "id!" DESC
+            LIMIT $3
+        ) page
+        ORDER BY page."sort_ts!" DESC, page."id!" DESC
         "#,
-        user_id.as_ref(),    // $1
-        sort_method_str,     // $2
-        query_limit,         // $3
-        cursor_timestamp,    // $4
-        cursor_id,           // $5
-        completed_option_id, // $6
-        status_property_id,  // $7
+        user_id.as_ref(),   // $1
+        sort_method_str,    // $2
+        query_limit,        // $3
+        cursor_timestamp,   // $4
+        cursor_id,          // $5
+        status_property_id, // $6
     )
     .try_map(map_soup_type!())
     .fetch_all(db)

@@ -1,14 +1,17 @@
 import type { EntityDetailTarget } from '@app/components/entity-detail/entity-detail-target';
 import { useListNavigationHotkeys } from '@app/components/entity-detail/use-list-navigation-hotkeys';
 import { useListDetailNavigation } from '@app/components/list';
-import { useRouteParams } from '@app/lib/split-router';
+import { t } from '@app/lib/i18n';
+import { useRouteParams, useSplitRouter } from '@app/lib/split-router';
 import { taskDetailRoute } from '@app/routes/routes';
 import { MarkdownDetailBreadcrumbItem } from '@block-md/component/MarkdownDetailBreadcrumbItem';
 import { SidePanel } from '@components/app/side-panel';
 import { useSplitPanelOrThrow } from '@components/app/split-layout/layoutUtils';
 import { toast } from '@core/component/Toast/Toast';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
+import { fireAndForget } from '@core/util/fireAndForget';
 import { Show } from 'solid-js';
+import { leaveDeletedTasks } from '../leave-deleted-tasks';
 import { useTasksView } from '../tasks-view-context';
 import type { TaskDetailTarget } from '../types';
 import { MobileTaskDetailPane } from '../views/mobile/task-detail-pane';
@@ -17,14 +20,15 @@ import { TaskDetail } from './TaskDetail';
 
 export function TasksDetailView(props: {
   task: TaskDetailTarget;
-  onClose?: () => void;
   breadcrumbOrder?: number;
   /** False where no task list sits beside the task, so j/k step nothing. */
   listNavigation?: boolean;
 }) {
-  const { source, openTask, taskShownElsewhere, closeTask, selectedTask } =
-    useTasksView();
+  const { source, openTask, taskShownElsewhere, selectedTask } = useTasksView();
   const panel = useSplitPanelOrThrow();
+  const router = useSplitRouter();
+  const leaveDeleted = () =>
+    fireAndForget(leaveDeletedTasks(router, [props.task.id]), 'tasks-view');
   const listNavigation = useListDetailNavigation({
     currentId: () => props.task.id,
     source,
@@ -39,7 +43,7 @@ export function TasksDetailView(props: {
     open: (task) =>
       openTask({ id: task.id, fallbackName: task.name }, { keepActive: true }),
     isHeldElsewhere: (task) => taskShownElsewhere(task.id),
-    onError: () => toast.failure('Unable to open the next or previous task'),
+    onError: () => toast.failure(t('tasksView.openAdjacentFailed')),
   });
   useListNavigationHotkeys({
     scopeId: panel.splitHotkeyScope,
@@ -62,7 +66,7 @@ export function TasksDetailView(props: {
     <TaskDetail
       task={props.task}
       onDuplicate={(id, name) => openTask({ id, fallbackName: name })}
-      onDelete={props.onClose ?? closeTask}
+      onDelete={leaveDeleted}
     >
       {(context) => (
         <MarkdownDetailBreadcrumbItem
@@ -74,7 +78,7 @@ export function TasksDetailView(props: {
           fallbackName={props.task.fallbackName}
           ownerId={context.data.metadata.owner}
           projectId={context.data.metadata.projectId ?? undefined}
-          onClose={props.onClose ?? closeTask}
+          onClose={leaveDeleted}
           onDuplicate={(id, name) => openTask({ id, fallbackName: name })}
         />
       )}

@@ -86,16 +86,9 @@ fn tests_path_check() -> Job {
         .add_output(
             web_app_check_main::PATH_CHECK
                 .outputs
-                .calendar_details_changed
+                .local_runtime_changed
                 .name(),
-            flag(web_app_check_main::FILTER.outputs.calendar_details_changed),
-        )
-        .add_output(
-            web_app_check_main::PATH_CHECK
-                .outputs
-                .agent_screen_changed
-                .name(),
-            flag(web_app_check_main::FILTER.outputs.agent_screen_changed),
+            flag(web_app_check_main::FILTER.outputs.local_runtime_changed),
         )
         .add_output(
             web_app_check_main::PATH_CHECK.outputs.pptx_changed.name(),

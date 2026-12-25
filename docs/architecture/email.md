@@ -271,9 +271,7 @@ of suggestions. Closing, paging, sender changes and failed reads cannot erase th
 Scoped addresses and personal-directory users are deduplicated by canonical email
 after matching, preserving the selected representation when a custom address later
 matches a known user. Main new-email and reply/forward views forward the factory;
-AI inference's separate people pool is not reduced to a suggestion page. The real
-composer fixture covers late contacts and scoped/directory deduplication on desktop
-and phone via `recipient-directory.app.e2e.ts` in the app browser configuration.
+AI inference keeps its separate people pool.
 
 ## Async completion and naming
 
@@ -321,9 +319,9 @@ around the composer, so leaving cannot wait on either. A host that fails to
 leave is reported, and the deletion still runs.
 
 The working copy and the mutation queue are separate stores, so a discard is
-first recorded beside its copy (`deleteAttemptId`), which stays listed and
-editable. The copy becomes `deleting`, hidden and closed to edits, only when the
-queue admits the delete, and the queue admits it only for the revision it was
+first recorded beside its copy (`deleteAttemptId`). From then on the copy has
+no Drafts row (`isListedLocalDraft`) but stays editable; it becomes `deleting`,
+closed to edits, only when the queue admits the delete, and the queue admits it only for the revision it was
 requested on: only an edit, which makes a new revision, withdraws the request.
 A save and a discard of one draft share a queue key, so the one queued last
 replaces the other. A save that finds a discard on record for its revision is
@@ -348,7 +346,17 @@ so For you doesn't read the server for it. Scheduling and unscheduling publish
 a plain change, which only composers act on.
 The list's Discard draft queues the deletes of working copies on this device
 while it reads the thread for the server's other drafts. A discard on its way to the server is never
-shown as a failure. **Retry discard** follows a server rejection or a delete the
+shown as a failure. A save already on the wire still makes its draft, under an
+ID the working copy never learns; the delete names it by its handle, which the
+server resolves. A new email's draft made that way keeps its server thread's
+row, and opens in it, until the delete answers. From the discard request until the thread is read after the
+delete, `thread-source.ts` treats the copy as gone and hides a server draft
+answering the same message that no working copy knows, so Reply and Forward
+don't reopen the discarded draft; a hidden draft that read no longer lists
+stays hidden, so a lagging replica can't bring it back. Any copy not yet
+synced that never learned its server ID hides such drafts too, its own lost
+save or another device's draft until the copy learns its ID, so its reply opens
+the copy, with **Retry** or **Retry discard** when it waits on one. **Retry discard** follows a server rejection or a delete the
 queue lost (`delete-failed`); every copy that starts needing a retry logs
 `email_draft.sync_failed` with its status, cause and error code.
 
@@ -459,11 +467,13 @@ sanitization/color helpers delegate to the package through `@core/email`.
    the next target. Flushing an old editor must never retarget its body.
    A draft save pushes nothing to open threads, so a reply editor nobody has
    edited reads its thread again when the person comes back to it (tab shown
-   or split activated, at most once per return) and when an agent session
-   started from the draft's Rewrite finishes a turn
-   (`primitives/draft-refresh.ts`); a newer version remounts it. A working
+   or split activated, at most once per return; `primitives/draft-refresh.ts`);
+   a newer version remounts it. Inline Rewrite instead sends the mounted
+   editor's current words and instruction through Draft reply, locks edits and
+   delivery during generation, and replaces only its written text. The same
+   composer saves it, preserving draft identity, recipients, attachments, and
+   quoted history. A late response after disposal is ignored. A working
    copy with unsent edits stays the thread's draft through those reads.
-   `thread-draft-refresh.app.e2e.ts` checks both with the real editor.
 6. Undo recovery survives navigation but is keyed by draft and reply identity.
    One composer cannot overwrite another's snapshot or restoration callback, and
    an older owner's cleanup cannot unregister a newer owner. Recovery history is
@@ -848,3 +858,28 @@ document thread, on the user's quoted approval:
   (`PUT /email/drafts/scheduled/{id}`), which admits a program only with a
   non-blank `user_confirmation`. `send` schedules a few seconds ahead, so the
   scheduled sender delivers the saved draft within about a minute.
+  A draft written as Markdown (`createDraft({ bodyMarkdown })`, the routes'
+  `body_markdown`) is rendered when it is saved, through the same lexical
+  service call as `SendConfirmedEmail`, so it goes out as the confirmed send
+  of that Markdown would; `bodyText` is stored and sent verbatim.
+  `prepare_message` renders it before the HTML is sanitized, through the
+  `MarkdownBodyRenderer` port, which only `email_service` wires; other hosts
+  refuse a Markdown body. The adapter gives the request and response body a
+  shared 30-second deadline; a failed or timed-out render answers 502.
+
+### Checklist export
+
+The composer and lexical service apply `packages/lexical-core/email-checklists.ts`
+to email HTML after Lexical export. Each check item carries a visible ☑ or ☐
+inside a `span[data-email-checkbox]`; check lists suppress their ordinary bullets.
+The authored sanitizer preserves this marker and the lowercased checklist-type attribute, and `setEditorStateFromHtml`
+restores `aria-checked` from it and removes the span before node import.
+Editable quoted replies apply the same restoration before importing their body. This
+keeps draft reopen and review-card reload idempotent without changing clipboard
+or editor rendering.
+
+Both paths include the same glyphs in their plain-text output. The web composer
+includes every top-level body block: checklists after introductory or empty
+paragraphs, and paragraph runs after headings, are no longer omitted. The lexical
+service adds glyphs to its disposable editor only after HTML export, then reads
+its text content.

@@ -54,15 +54,19 @@ Outcome is Won/Lost for Closed won/lost, otherwise Open; currency is USD.
 
 Archived values are **not** put into a team-shared pipeline while archived:
 pipeline access hides the Company reference from members, not the other cells.
-Uncopied values stay readable on the company under its existing archive access
-rules. Restore takes the copy lock before the company row lock and, in the same
-transaction as visibility, contact restore and email eligibility, copies the
-legacy deal. A failed copy rolls restore back. The existing team domain exclusions
-and consent-aware email history behavior remain in effect. Restores without
-legacy values also take the global copy lock. A long-running copy can make one
-time out (15 seconds when the caller has no statement timeout); the transaction
-rolls back and can be retried. Skipping this lock needs a second source check and
-transaction restart to handle late writers without reversing lock order.
+Stored values remain in place on the company without surfacing in company
+property reads. Restore takes the copy lock before the company row lock and, in
+the same transaction as visibility, contact restore and email eligibility,
+copies any mappable legacy deal (an archived company whose only legacy value is
+an unmapped system Stage, leaving resolved stage, owner and revenue all null,
+restores without creating a pipeline entry; that Stage value stays hidden on
+company property reads). A failed copy rolls restore back. The existing team
+domain exclusions and consent-aware email history behavior remain in effect.
+Restores without legacy values also take the global copy lock. A long-running
+copy can make one time out (15 seconds when the caller has no statement
+timeout); the transaction rolls back and can be retried. Skipping this lock
+needs a second source check and transaction restart to handle late writers
+without reversing lock order.
 
 The second-pass procedure `crm_retry_company_deal_copies()` runs only as a
 top-level CALL, outside a transaction. It pages by company id, calls the same
@@ -70,19 +74,25 @@ copy with at most 100 explicit ids, and commits each batch. The nontransactional
 SQLx migration consists of that single CALL. A restart is safe. Each batch skips
 locked company rows and rechecks visibility under a share lock, preventing archive
 from committing partway through its copy. Busy append pipelines are deferred after
-five seconds; their source values remain readable for a later pass. Contention on
+five seconds; their stored source values stay in place (hidden from company
+property reads) for a later pass. Contention on
 the global copy lock instead aborts the procedure before advancing its page;
 rerun the CALL after the competing copy finishes. Earlier pages stay committed.
 Restore uses
 the strict form, so contention or validation failure cannot commit half a restore.
 
-Property reads hide a company value only when the ledger proves its current value
-was copied; stage labels must still match the copy, including legacy mappings.
-Other entity types are never hidden by company retirement. Company definition
-listings use the ids recorded in `crm_retired_company_deal_definitions`, not a
-property's display name. A same-name custom field absent from that record stays
-visible, and contact/task catalogs keep their definitions even when companies
-also used them. Value writes to the legacy fields remain frozen.
+Company property reads and company definition listings unconditionally omit
+every legacy company deal field covered by the write freeze
+(`is_company_deal_definition`: system Stage, Owner, Revenue and any team
+single-select `Deal Stage`), regardless of whether the ledger or
+`crm_retired_company_deal_definitions` records it. Stored values are not
+deleted, so restoring an archived company still copies any mappable deal whose
+snapshot the ledger has not already recorded, and cleanup's stricter deletion
+proof below stays unchanged. Other entity types are never
+hidden by company deal rules: contact/task/document/database-row reads,
+catalogs and writes keep same-name fields, and companies keep user-owned or
+non-single-select `Deal Stage` fields. Value writes to the legacy fields remain
+frozen.
 
 ### Cleanup
 
@@ -92,5 +102,33 @@ on a lock must remain until copied. **Leave uncopied archived values alone.**
 Keep their definitions/options, the ledger, retirement identities, pipeline
 pointers and restore-copy operation while those values can still be restored.
 Deleting a team definition cascades to all its values, including contact/task
-values, so it cannot be removed while any such value remains. No cleanup of
-source values is included in the preservation migrations.
+values, so it cannot be removed while any such value remains.
+
+The cleanup release replaces the scoped copy function to resolve column
+identities and fixed Outcome/USD options once per team, then runs the bounded
+retry before a separate `crm_cleanup_company_deal_values()` CALL. The cleanup
+pages through the ledger in batches of 100, commits each page, and takes its own
+advisory lock followed by the restore/copy lock before locking company rows.
+Locked company rows are skipped; a busy source, mapping or option defers the
+whole company. A restart repeats the exact checks safely.
+
+Cleanup deletes a company's source snapshot together or keeps it all. Every
+current deal field must equal the complete ledger snapshot, including its keys.
+Stage also needs an exact current label match (including the team's legacy
+mapping). A changed, missing, extra, locked or unresolved field retains the
+whole snapshot, even when other fields were copied. This preserves the full
+deal for a deferred retry and prevents partial deletion from looking like a
+new snapshot on restore after a user removed the original pipeline entry.
+A system Stage whose team has no settings row is also retained: there is no
+row to lock against insertion of a new legacy mapping. Changes after the retry
+remain stored. Cleanup runs after the deployed legacy-write freeze; row locks
+protect existing rows, not arbitrary inserts of previously absent fields.
+Existing pipeline entries are untouched,
+including user edits or deletions after their original copy.
+
+This release retains **all** definitions/options, the ledger, retirement identities,
+pipeline pointers, and both copy operations. Even an empty team Stage definition
+can still be needed to resolve an archived system Stage. Non-company values are
+never deleted. Definition pruning and removal of the copy infrastructure are
+left to a later release after remaining source values and deployed readers and
+restore callers no longer need them.

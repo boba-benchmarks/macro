@@ -15,6 +15,11 @@ import type {
   CalendarEventTimeFieldsFragment,
   CalendarOccurrenceItemFieldsFragment,
   CalendarRangeInput,
+  GraphqlCalendarEventStatus,
+  GraphqlCalendarEventTransparency,
+  GraphqlCalendarEventType,
+  GraphqlCalendarEventVisibility,
+  GraphqlCalendarSyncStatus,
 } from '@service-storage/graphql/generated/graphql';
 import { QueryClient, QueryClientProvider } from '@tanstack/solid-query';
 import { ok, type Result } from 'neverthrow';
@@ -91,14 +96,20 @@ function graphqlNode(
         },
         creatorEmail: null,
         creatorName: null,
+        colorId: copy.colorId ?? null,
       })),
       title: event.title ?? null,
       description: event.description ?? null,
       location: event.location ?? null,
-      status: graphqlEnum(event.status),
-      visibility: graphqlEnum(event.visibility),
-      transparency: graphqlEnum(event.transparency),
-      eventType: graphqlEnum(event.eventType ?? 'default'),
+      colorId: event.colorId ?? null,
+      status: graphqlEnum<GraphqlCalendarEventStatus>(event.status),
+      visibility: graphqlEnum<GraphqlCalendarEventVisibility>(event.visibility),
+      transparency: graphqlEnum<GraphqlCalendarEventTransparency>(
+        event.transparency
+      ),
+      eventType: graphqlEnum<GraphqlCalendarEventType>(
+        event.eventType ?? 'default'
+      ),
       time: graphqlTime(event.time),
       recurrenceLines: event.recurrenceLines,
       organizerEmail: null,
@@ -136,7 +147,9 @@ vi.mock('@queries/calendar/graphql/network', async (importOriginal) => ({
         id: 'user-1',
         calendarOccurrences: graphqlOccurrencePage(
           page.items.map(graphqlNode),
-          { syncStatus: graphqlEnum(page.syncStatus) }
+          {
+            syncStatus: graphqlEnum<GraphqlCalendarSyncStatus>(page.syncStatus),
+          }
         ),
       },
     };
@@ -358,13 +371,17 @@ describe('upcoming calendar events source', () => {
   });
 
   it('stops after the first window when five events are available', async () => {
-    respond([5, 3, 2, 4, 1].map((day) => occurrence(day)));
+    respond([
+      ...[5, 3, 4, 1].map((day) => occurrence(day)),
+      occurrence(2, { colorId: '6' }),
+    ]);
     const { result } = setup();
     await vi.waitFor(() => expect(result.events()).toHaveLength(5));
     expect(result.events().map((call) => call.title)).toEqual(
       [1, 2, 3, 4, 5].map((day) => `event-${day}`)
     );
     expect(result.events()[0].color).toBe(source.color);
+    expect(result.events()[1].color).toBe('#f4511e');
     expect(result.events()[0].url).toBe(
       'https://meet.google.com/room?authuser=calendar%40macro.com'
     );
@@ -693,5 +710,61 @@ describe('upcoming calendar events from the calendar cache', () => {
     cache.release();
     await poke;
     cache.controller.dispose();
+  });
+
+  it('bounds cache reads to the active window at N and 2N and ignores hydration writes', async () => {
+    for (const total of [200, 400]) {
+      for (const dispose of disposers.splice(0)) dispose();
+      client.clear();
+      const occurrences = Array.from({ length: total }, (_, index) => {
+        const day = index < 20 ? (index % 10) + 1 : 20 + index;
+        const item = cachedOccurrence(day, `Call-${index}`);
+        return {
+          ...item,
+          id: `occ-${index}:${item.occurrenceKey}`,
+          eventId: `cached-${index}`,
+          overrideColorId: index === 0 ? '6' : null,
+          event: { ...item.event, id: `cached-${index}` },
+        };
+      });
+      const cache = fakeCalendarCache(occurrences);
+      const hydrationListeners = new Set<
+        Parameters<CacheHost['onCacheChanged']>[0]
+      >();
+      const subscribe = cache.host.onCacheChanged;
+      cache.host.onCacheChanged = (listener, options) => {
+        if (options?.includeHydration ?? true) {
+          hydrationListeners.add(listener);
+        }
+        const unsubscribe = subscribe(listener, options);
+        return () => {
+          hydrationListeners.delete(listener);
+          unsubscribe();
+        };
+      };
+      cacheHost = cache.host;
+      setActiveCalendarSyncController(cache.controller);
+      await cache.controller.runDelta();
+
+      const { result } = setup();
+      await vi.waitFor(() => expect(result.events()).toHaveLength(20));
+      expect(result.events()[0]?.color).toBe('#f4511e');
+
+      const readSpy = vi.mocked(cache.host.readRecordsByKeys);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(readSpy.mock.calls[0]?.[0].keys).toHaveLength(20);
+      const { revision } = await readSpy.mock.results[0]!.value;
+
+      readSpy.mockClear();
+      for (const listener of hydrationListeners) listener(revision);
+      await Promise.resolve();
+      expect(readSpy).not.toHaveBeenCalled();
+
+      cache.deleteOnServer('cached-0');
+      await invalidateCalendarOccurrences();
+      await vi.waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+      expect(readSpy.mock.calls[0]?.[0].keys).toHaveLength(19);
+      cache.controller.dispose();
+    }
   });
 });

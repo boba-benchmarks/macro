@@ -1,7 +1,18 @@
 //! Deterministic, timezone-aware slot generation and configuration validation.
 use super::models::*;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Offset, TimeZone, Utc};
+use chrono_tz::{GapInfo, Tz};
 use std::collections::HashSet;
+
+/// When `date` begins in `zone`: its earliest midnight, or the first instant
+/// after a transition that skips midnight.
+pub fn day_start(date: NaiveDate, zone: Tz) -> Option<DateTime<Utc>> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    zone.from_local_datetime(&midnight)
+        .earliest()
+        .or_else(|| GapInfo::new(&midnight, &zone).and_then(|gap| gap.end))
+        .map(|instant| instant.with_timezone(&Utc))
+}
 
 /// Validate all persisted scheduling rules before accepting configuration.
 pub fn validate_profile(profile: &Profile, team: bool) -> Result<(), Error> {
@@ -257,6 +268,42 @@ pub fn slots_for_date(
     }
     slots.sort_by_key(|s| s.starts_at);
     Ok(slots)
+}
+
+/// Keep the team slots each host's own hours allow, assigned to the hosts
+/// they allow. A host without personal hours follows the link's schedule.
+pub fn within_host_hours(
+    event: &EventType,
+    host_schedules: &[(String, Schedule)],
+    slots: Vec<Slot>,
+) -> Result<Vec<Slot>, Error> {
+    if host_schedules.is_empty() {
+        return Ok(slots);
+    }
+    let mut available = vec![];
+    for mut slot in slots {
+        let mut hosts = vec![];
+        for host in &slot.hosts {
+            let personal = host_schedules.iter().find(|(id, _)| id == host);
+            if let Some((_, schedule)) = personal
+                && !schedule_contains(schedule, slot.starts_at, slot.ends_at)?
+            {
+                continue;
+            }
+            hosts.push(host.clone());
+        }
+        let bookable = match event.mode {
+            SchedulingMode::Individual | SchedulingMode::Collective => {
+                hosts.len() == event.hosts.len()
+            }
+            SchedulingMode::RoundRobin => !hosts.is_empty(),
+        };
+        if bookable {
+            slot.hosts = hosts;
+            available.push(slot);
+        }
+    }
+    Ok(available)
 }
 
 #[cfg(test)]

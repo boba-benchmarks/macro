@@ -35,6 +35,7 @@ use email_types::email::service;
 use email_types::email::service::address::ContactInfoWithInteraction;
 use email_types::email::service::backfill::BackfillJob;
 use email_types::email::service::link::Link;
+use email_types::email::service::settings::AliasSignature;
 use email_types::email::service::thread::{PreviewView, PreviewViewStandardLabel};
 use email_types::service::label::Label;
 use email_types::service::message::ParsedMessage;
@@ -144,6 +145,8 @@ use {
         email::links::resync::resync_link_handler,
         email::labels::create::handler,
         email::labels::delete::handler,
+        email::labels::refresh::handler,
+        email::labels::rename::handler,
         inbound::axum::list_labels_router::list_labels_handler,
         inbound::axum::email_filter_router::upsert_email_filter_handler,
         inbound::axum::email_filter_router::delete_email_filter_handler,
@@ -238,6 +241,7 @@ use {
             BackfillStatus,
             ResyncResponse,
             Settings,
+            AliasSignature,
             // Contact types
             ListContactsResponse,
             ContactInfoWithInteraction,

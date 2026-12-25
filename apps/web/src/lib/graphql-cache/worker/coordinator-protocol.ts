@@ -1,3 +1,4 @@
+import { TaskDependencyRecipeSchema } from '../authority.generated';
 import {
   isPeopleContextUpdate,
   isPeopleReferenceRequest,
@@ -24,6 +25,7 @@ import {
   isValidCacheSearchNowMs,
   isValidCacheSearchProfile,
   isValidCacheSearchQuery,
+  isValidCacheSearchTokenMatch,
   isValidCalendarCommitArgs,
   isValidCalendarRangeArgs,
   isValidNormalizedRecordKey,
@@ -530,6 +532,7 @@ const isSearchRequest = (value: unknown): boolean => {
       'profile',
       'buckets',
       'query',
+      'tokenMatch',
       'cursor',
       'limit',
       'nowMs',
@@ -540,6 +543,8 @@ const isSearchRequest = (value: unknown): boolean => {
     isValidCacheSearchQuery(value.query) &&
     isValidCacheSearchLimit(value.limit) &&
     isValidCacheSearchNowMs(value.nowMs) &&
+    (value.tokenMatch === undefined ||
+      isValidCacheSearchTokenMatch(value.tokenMatch)) &&
     (value.cursor === undefined || isValidCacheSearchCursor(value.cursor))
   );
 };
@@ -574,13 +579,19 @@ export function isCacheRequest(value: unknown): value is CacheRequest {
           'identity',
           'expected',
           'policy',
+          'visibilityRevision',
           'traceparent',
         ]) &&
         isPeopleTraceparent(value.traceparent) &&
         isNonEmptyString(value.identity) &&
         isNonEmptyString(value.policy) &&
         typeof value.expected === 'string' &&
-        /^[0-9a-f-]{36}$/.test(value.expected)
+        /^[0-9a-f-]{36}$/.test(value.expected) &&
+        (value.visibilityRevision === undefined ||
+          value.visibilityRevision === null ||
+          (typeof value.visibilityRevision === 'number' &&
+            Number.isSafeInteger(value.visibilityRevision) &&
+            value.visibilityRevision >= 0))
       );
     case 'init':
       return (
@@ -684,11 +695,15 @@ export function isCacheRequest(value: unknown): value is CacheRequest {
           'identityBindings',
           'uncertainCalendarEventKeys',
           'clientMetadata',
+          'taskDependencyRecipe',
           'createdAtMs',
           'owner',
           'nowMs',
           'leaseExpiresAtMs',
         ]) &&
+        (value.taskDependencyRecipe === undefined ||
+          TaskDependencyRecipeSchema.safeParse(value.taskDependencyRecipe)
+            .success) &&
         (value.uncertainCalendarEventKeys === undefined ||
           (Array.isArray(value.uncertainCalendarEventKeys) &&
             value.uncertainCalendarEventKeys.length <= 256 &&

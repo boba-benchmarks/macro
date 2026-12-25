@@ -10,7 +10,6 @@ fn stream_errors_map_to_their_statuses() {
             StatusCode::BAD_REQUEST,
         ),
         (StreamError::Forbidden, StatusCode::FORBIDDEN),
-        (StreamError::NotEnabled, StatusCode::NOT_FOUND),
         (StreamError::TooManyStreams, StatusCode::TOO_MANY_REQUESTS),
     ] {
         assert_eq!(StreamHandlerError(error).into_response().status(), status);
@@ -204,6 +203,7 @@ mod principals {
             agent_id: None,
             agent_via: None,
             routine_id: None,
+            artifact_id: None,
             macro_user_id: macro_user_id::user_id::MacroUserIdStr::parse_from_str(USER)
                 .unwrap()
                 .into_owned(),
@@ -248,6 +248,8 @@ mod principals {
                     )
                     .unwrap()
                     .into_owned(),
+                    via: macro_authorization_core::models::AccountManagerVia::LegacyKey,
+                    scopes: macro_authorization_core::models::ScopeSet::ALL,
                 }),
                 _ => return Err(Report::new(MacroAuthorizationError::InvalidCredentials)),
             };
@@ -322,10 +324,6 @@ mod principals {
         ) -> Result<BoxStream<'static, StreamItem>, StreamError> {
             Ok(Box::pin(futures::stream::pending()))
         }
-
-        async fn preview_enabled(&self, _principal: &StreamPrincipal) -> bool {
-            false
-        }
     }
 
     /// A quiet stream's first bytes are the `: open` comment, written at
@@ -386,10 +384,6 @@ mod principals {
                 event: Arc::new(event),
                 traceparent: None,
             }])))
-        }
-
-        async fn preview_enabled(&self, _principal: &StreamPrincipal) -> bool {
-            false
         }
     }
 
@@ -467,15 +461,10 @@ mod principals {
         assert!(api_key.credential_id.starts_with("api_key:"));
         assert!(!api_key.credential_id.contains("mak_own"));
 
-        let managed = open(&[(USER_API_KEY_HEADER, "mak_managed")])
-            .await
-            .2
-            .unwrap();
-        assert!(matches!(managed.kind, PrincipalKind::AccountManager { .. }));
-        assert_eq!(
-            managed.credential_id,
-            format!("account_manager_grant:{GRANT}")
-        );
+        // No account manager scope reaches the event stream.
+        let (managed_status, _, managed) = open(&[(USER_API_KEY_HEADER, "mak_managed")]).await;
+        assert_eq!(managed_status, StatusCode::FORBIDDEN);
+        assert!(managed.is_none());
 
         let owned_bot = OWNED_BOT.to_string();
         let owned = open(&[
@@ -524,5 +513,89 @@ mod principals {
 
         let (anonymous, _, _) = open(&[]).await;
         assert_eq!(anonymous, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The manager key `mak_managed` until its grant is revoked, after which
+    /// it no longer authenticates, as `find_key_owner` reads only active
+    /// grants.
+    #[derive(Clone, Default)]
+    struct RevocableAuth {
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MacroAuthorizationService for RevocableAuth {
+        async fn authorize(
+            &self,
+            _jwt: &str,
+        ) -> Result<UserContext, Report<MacroAuthorizationError>> {
+            Err(Report::new(MacroAuthorizationError::InvalidCredentials))
+        }
+
+        async fn authorize_identity(
+            &self,
+            jwt: &str,
+        ) -> Result<ValidatedCredential, Report<MacroAuthorizationError>> {
+            self.authorize(jwt).await.map(ValidatedCredential::session)
+        }
+
+        async fn authorize_user_api_key(
+            &self,
+            api_key: &str,
+        ) -> Result<AuthorizedUserApiKey, Report<MacroAuthorizationError>> {
+            if api_key != "mak_managed" || self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Report::new(MacroAuthorizationError::InvalidCredentials));
+            }
+            Auth.authorize_user_api_key(api_key).await
+        }
+
+        async fn authorize_internal(
+            &self,
+            _provided_key: &str,
+            _claims: InternalIdentityClaims,
+        ) -> Result<Option<UserContext>, Report<MacroAuthorizationError>> {
+            Err(Report::new(MacroAuthorizationError::InvalidCredentials))
+        }
+    }
+
+    /// Keeps each opened stream's credential check.
+    #[derive(Clone, Default)]
+    struct CheckedStreams {
+        credentials: Arc<Mutex<Vec<Arc<dyn CredentialCheck>>>>,
+    }
+
+    impl EventStreamService for CheckedStreams {
+        async fn open_stream(
+            &self,
+            request: OpenStream,
+        ) -> Result<BoxStream<'static, StreamItem>, StreamError> {
+            self.credentials.lock().unwrap().push(request.credential);
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    /// `/events/stream` is outside every scope a manager's grant can hold,
+    /// so a manager's key can't open a stream at all, and nothing outlives
+    /// its revocation.
+    #[tokio::test]
+    async fn a_manager_cannot_open_a_stream() {
+        let auth = RevocableAuth::default();
+        let streams = CheckedStreams::default();
+        let router: Router = event_stream_router(EventStreamRouterState::new(
+            streams.clone(),
+            Owners,
+            MacroAuthorizationState::new(Arc::new(auth.clone())),
+        ));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/events/stream?scope=user&filters=%5B%7B%22events%22%3A%5B%22agent_trigger.new%22%5D%7D%5D")
+                    .header(USER_API_KEY_HEADER, "mak_managed")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(streams.credentials.lock().unwrap().is_empty());
     }
 }

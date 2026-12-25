@@ -51,8 +51,8 @@ pub fn is_team_deal_stage(
 
 /// Whether a definition is one companies held their own deal on: the system
 /// Stage, Owner or Revenue, or the team "Deal Stage" ([`is_team_deal_stage`]).
-/// Used to freeze legacy writes. Read retirement is separate: it requires
-/// a matching copy ledger value on a company, not this name/type predicate.
+/// Shared by the company write freeze, company property reads, and company
+/// definition listings.
 pub fn is_company_deal_definition(
     id: Uuid,
     owner: &PropertyOwner,
@@ -88,9 +88,11 @@ pub fn reject_company_deal_field(definition: &PropertyDefinition) -> Result<(), 
 
 /// Check if a property can be attached to the given entity type.
 pub fn is_property_applicable_to(property_id: Uuid, entity_type: EntityType) -> bool {
-    // Task-only properties: Parent Task, Subtasks, Project and Time logged
+    // Task-only properties: hierarchy, dependencies, Project and Time logged
     if property_id == SystemPropertyKey::PARENT_TASK_UUID
         || property_id == SystemPropertyKey::SUBTASKS_UUID
+        || property_id == SystemPropertyKey::DEPENDS_ON_UUID
+        || property_id == SystemPropertyKey::BLOCKING_UUID
         || property_id == SystemPropertyKey::PROJECT_UUID
         || property_id == SystemPropertyKey::TIME_LOGGED_UUID
     {

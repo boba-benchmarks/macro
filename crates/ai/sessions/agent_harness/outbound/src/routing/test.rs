@@ -1,6 +1,7 @@
 use super::*;
 use agent_harness_core::sandbox::SandboxResizeEffect;
 use agent_harness_core::testing::helpers::egress::test_egress;
+use agent_session_core::agent_defaults::AgentDefaults;
 use agent_session_core::coding_preferences::CodingPreferences;
 use agent_session_core::error::Result as SessionResult;
 use bot_id::BotId;
@@ -187,6 +188,7 @@ impl AgentSessionRepo for FixedBotSessions {
             external: None,
             status: SessionStatus::NoMessages,
             runtime_credential_stale: false,
+            parent_session_id: None,
             created_at: chrono::Utc::now(),
             modified_at: chrono::Utc::now(),
             source: agent_session_core::model::SessionSource::User,
@@ -356,6 +358,21 @@ impl AgentSessionRepo for FixedBotSessions {
         unimplemented!("coding preferences are read when a session opens")
     }
 
+    async fn user_agent_defaults(
+        &self,
+        _owner: &MacroUserIdStr<'static>,
+    ) -> SessionResult<AgentDefaults> {
+        unimplemented!("conversation defaults are read by the composer")
+    }
+
+    async fn set_user_agent_defaults(
+        &self,
+        _owner: &MacroUserIdStr<'static>,
+        _defaults: AgentDefaults,
+    ) -> SessionResult<()> {
+        unimplemented!("conversation defaults are read by the composer")
+    }
+
     async fn list_queued_actions(
         &self,
         _id: AgentSessionId,
@@ -374,6 +391,7 @@ impl AgentSessionRepo for FixedBotSessions {
 
 fn spawn_for(kind: AgentKind) -> SpawnContainer {
     SpawnContainer {
+        reasoning_effort: None,
         session_id: AgentSessionId::new(),
         kind,
         size: SandboxSize::Default,

@@ -5,6 +5,7 @@ import type {
 } from '@service-agent-fold/generated/types';
 import { describe, expect, it } from 'vitest';
 import { isCodeModeSupportCall } from './code-mode-support';
+import { createCompanyLogoCompletions } from './company-logo-completions';
 import { liveToolSegment, rendersOwnView, segmentParts } from './tool-groups';
 
 const text = (): MessagePart => ({ kind: 'text', text: 'hi' });
@@ -501,6 +502,46 @@ it('folds code executions into the run around them, so one turn segment is one g
   ]);
 });
 
+it('keeps agent-permissions cards out of the run: a blocked program and the permission tools', () => {
+  const internal = (name: string, result: unknown) =>
+    tool({
+      name: { kind: 'mcp', server: 'macro_internal', tool: name },
+      detail: {
+        kind: 'other',
+        input: null,
+        output: null,
+        result,
+        error: null,
+        acpKind: 'other',
+      },
+    });
+  const blocked = internal('ExecuteCode', {
+    executionId: '0b8f3c0e-8a0b-4c6e-9d2f-1a2b3c4d5e6f',
+    status: 'failed',
+    permission: { status: 'blocked', methods: [] },
+  });
+  const declined = internal('ExecuteCode', {
+    executionId: '0b8f3c0e-8a0b-4c6e-9d2f-1a2b3c4d5e6f',
+    status: 'failed',
+    permission: { status: 'declined', reason: 'denied', methods: [] },
+  });
+  const show = internal('ShowPermissions', null);
+  expect(segmentParts([tool(), blocked, tool()])).toEqual([
+    { kind: 'tools', start: 0, end: 1 },
+    { kind: 'part', start: 1, end: 2 },
+    { kind: 'tools', start: 2, end: 3 },
+  ]);
+  expect(segmentParts([tool(), show, tool()])).toEqual([
+    { kind: 'tools', start: 0, end: 1 },
+    { kind: 'part', start: 1, end: 2 },
+    { kind: 'tools', start: 2, end: 3 },
+  ]);
+  // A declined program is one quiet row, so it folds like any other.
+  expect(segmentParts([tool(), declined, tool()])).toEqual([
+    { kind: 'tools', start: 0, end: 3 },
+  ]);
+});
+
 it('hides how the agent looks up its tools', () => {
   for (const name of [
     'SearchTools',
@@ -570,4 +611,73 @@ describe('presented views', () => {
       { kind: 'tools', start: 2, end: 3 },
     ]);
   });
+});
+
+it('refreshes successful live logo changes once across replay, while ignoring history and failures', () => {
+  const companies: string[] = [];
+  const observer = createCompanyLogoCompletions(({ companyId }) =>
+    companies.push(companyId)
+  );
+  const observe = observer.message;
+  const completed = tool({
+    id: 'logo-call',
+    name: { kind: 'native', name: 'SetCompanyLogo' },
+    detail: {
+      kind: 'macro' as const,
+      input: {},
+      output: { companyId: 'company-1' },
+      error: null,
+    },
+  });
+  const message = {
+    agentSessionId: 'session-1',
+    key: '0:agent',
+    parts: [completed],
+  };
+  observe(message, true);
+  observe(message);
+  expect(companies).toEqual([]);
+  const live = { ...message, agentSessionId: 'session-2' };
+  observe({ ...live, parts: [{ ...completed, status: 'running' }] }, true);
+  observe(live, true);
+  observe(live);
+  expect(companies).toEqual(['company-1']);
+  observe({
+    ...message,
+    agentSessionId: 'session-3',
+    parts: [{ ...completed, status: 'failed' }],
+  });
+  observe({
+    ...message,
+    agentSessionId: 'session-4',
+    parts: [
+      {
+        ...completed,
+        detail: { kind: 'macro' as const, input: {}, output: {}, error: null },
+      },
+    ],
+  });
+  observe({
+    ...message,
+    agentSessionId: 'session-5',
+    parts: [
+      {
+        ...completed,
+        name: {
+          kind: 'mcp' as const,
+          server: 'external',
+          tool: 'SetCompanyLogo',
+        },
+      },
+    ],
+  });
+  expect(companies).toEqual(['company-1']);
+  observer.snapshot('session-6', []);
+  observer.snapshot('session-6', [{ ...message, agentSessionId: 'session-6' }]);
+  observer.snapshot('session-6', [{ ...message, agentSessionId: 'session-6' }]);
+  expect(companies).toEqual(['company-1', 'company-1']);
+  observer.beginLive('session-7');
+  observer.snapshot('session-7', [{ ...message, agentSessionId: 'session-7' }]);
+  observer.message({ ...message, agentSessionId: 'session-7' });
+  expect(companies).toEqual(['company-1', 'company-1', 'company-1']);
 });

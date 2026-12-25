@@ -7,6 +7,7 @@
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use integrations_core::models::integration_slug;
 use macro_user_id::user_id::MacroUserIdStr;
 use routine_program::{RoutineProgram, Step};
 use schemars::JsonSchema;
@@ -91,9 +92,9 @@ pub enum RoutineTrigger {
         /// IANA time zone, e.g. America/New_York.
         timezone: String,
     },
-    /// Run when matching activity happens in Macro. Only people's actions
-    /// trigger routines, changes made by routines and agents never do, and
-    /// so does a task's date arriving, whoever set it.
+    /// Run when matching activity happens in Macro: people's, agents', bots'
+    /// and other routines' changes, except a routine's own and an agent's
+    /// working for the owner, and a task's date arriving, whoever set it.
     Event {
         /// Any of these events starts a run.
         events: Vec<RoutineEvent>,
@@ -122,8 +123,8 @@ pub enum RoutineEvent {
     #[serde(rename = "email.message_received")]
     EmailMessageReceived,
     /// A thread in the owner's inbox gains a Gmail label or Outlook category
-    /// someone made, as mail arrives with it or later. Labels a routine or an
-    /// agent adds never trigger it.
+    /// someone made, as mail arrives with it or later. Other agents' and
+    /// routines' labels trigger it; its own and the owner's agent's don't.
     #[serde(rename = "email.labeled")]
     EmailLabeled,
     /// A task the owner can access is created.
@@ -203,11 +204,12 @@ pub struct RoutineConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dangerously_operate_as_user: Option<bool>,
 }
-/// A Pipedream app a routine requires.
+/// An app a routine requires.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutineApp {
-    /// Pipedream app slug, e.g. `linear`.
+    /// Integration id, e.g. `linear`. A legacy product id (`google_drive`)
+    /// is stored as its integration (`google`).
     pub app_slug: String,
     /// Display name, e.g. `Linear`.
     pub name: String,
@@ -317,7 +319,7 @@ impl RoutineConfiguration {
             .required_apps
             .iter()
             .flatten()
-            .map(|app| serde_json::json!({ "app_slug": app.app_slug, "server_name": app.name }))
+            .map(|app| serde_json::json!({ "app_slug": integration_slug(&app.app_slug), "server_name": app.name }))
             .collect();
         let mut program = serde_json::json!({ "steps": self.steps, "mcp_servers": apps });
         if self.dangerously_operate_as_user == Some(true) {
@@ -340,7 +342,7 @@ impl RoutineConfiguration {
         let mcp_servers: Vec<Value> = match &self.required_apps {
             Some(apps) => apps
                 .iter()
-                .map(|app| serde_json::json!({ "app_slug": app.app_slug, "server_name": app.name }))
+                .map(|app| serde_json::json!({ "app_slug": integration_slug(&app.app_slug), "server_name": app.name }))
                 .collect(),
             None => saved
                 .and_then(|task| task.get("mcp_servers"))

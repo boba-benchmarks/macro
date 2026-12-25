@@ -80,7 +80,9 @@ export function ProjectSummary(props: ParentProps<ProjectWorkspaceProps>) {
       await props.commands.rename(props.project.id, name);
     } catch (error) {
       setError(
-        error instanceof Error ? error.message : 'Could not save project.'
+        error instanceof Error
+          ? error.message
+          : t('tasksView.saveProjectFailed')
       );
     }
   };
@@ -99,15 +101,15 @@ export function ProjectSummary(props: ParentProps<ProjectWorkspaceProps>) {
       >
         <InlineTitleEditor
           value={props.project.name}
-          placeholder="Project name"
-          ariaLabel="Project name"
+          placeholder={t('tasksView.projectName')}
+          ariaLabel={t('tasksView.projectName')}
           class="w-full text-2xl"
           onRename={(name) => fireAndForget(rename(name), 'projects')}
         />
       </Show>
       <div
         class="mb-6 mt-3 flex flex-row flex-wrap items-center gap-2 text-sm empty:hidden"
-        aria-label="Project properties"
+        aria-label={t('tasksView.projectProperties')}
       >
         <Key each={pills()} by="propertyDefinitionId">
           {(property) => (
@@ -118,6 +120,7 @@ export function ProjectSummary(props: ParentProps<ProjectWorkspaceProps>) {
               prefix={datePrefix(property())}
               editor={editorFor(property())}
               canEdit={canEditProject(props.project)}
+              agentHost="INITIATIVE"
               onSave={(property, value) =>
                 props.commands.saveProperty(props.project.id, property, value)
               }

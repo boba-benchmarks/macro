@@ -1,3 +1,4 @@
+import { t } from '@app/lib/i18n';
 import { buildStartDateDefaultProperty } from '@entity/extractors-property/property-helpers';
 import { SYSTEM_PROPERTY_IDS } from '@property/identifiers';
 import type { Property, PropertyApiValues } from '@property/types';
@@ -42,7 +43,7 @@ export function failedProjectDraft(
     error:
       error instanceof Error && error.message
         ? error.message
-        : 'Could not create project.',
+        : t('tasksView.createProjectFailed'),
   };
 }
 
@@ -72,6 +73,7 @@ export function createProjectComposer(
     name: initial?.name ?? '',
     description: initial?.description ?? '',
     shareWithTeam: initial?.shareWithTeam ?? true,
+    parentFolderId: initial?.parentFolderId ?? null,
     properties: initial?.properties ?? [],
     templateApplication: initial?.templateApplication,
     pending: false,
@@ -118,6 +120,9 @@ export function createProjectComposer(
     name: state.name,
     description: state.description,
     shareWithTeam: state.shareWithTeam,
+    ...(state.parentFolderId !== undefined && state.parentFolderId !== null
+      ? { parentFolderId: state.parentFolderId }
+      : {}),
     properties: structuredClone(unwrap(state.properties)),
     error: state.error,
     ...(state.templateApplication
@@ -156,6 +161,10 @@ export function createProjectComposer(
     shareWithTeam: () => state.shareWithTeam,
     setShareWithTeam: (share: boolean) => {
       if (!recovering()) setState('shareWithTeam', share);
+    },
+    parentFolderId: () => state.parentFolderId ?? null,
+    setParentFolderId: (parentFolderId: string | null) => {
+      if (!recovering()) setState('parentFolderId', parentFolderId);
     },
     drafts: () =>
       new Map(
@@ -247,6 +256,7 @@ export function createProjectComposer(
         name: '',
         description: '',
         shareWithTeam: true,
+        parentFolderId: initial?.parentFolderId ?? null,
         properties: preset,
         templateApplication: undefined,
         error: undefined,

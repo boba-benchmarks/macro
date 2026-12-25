@@ -55,6 +55,25 @@ pub struct MacroApiToken {
     /// `agent_correlation_id` so services with no database can enforce it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_scope: Option<String>,
+    /// The artifact (its document id) whose page this token's calls come
+    /// from, signed with an artifact scope in `agent_scope` by the
+    /// authentication service's internal issuing route; never supplied by an
+    /// API caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<Uuid>,
+    /// Set by the harness on a code-mode run whose program passed the agent
+    /// permissions gate, so services can hold such runs to rules the gate
+    /// relies on (the SDK handle a request names must be the entity's real
+    /// type). Never supplied by an API caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_gated: Option<bool>,
+}
+
+/// Claims a token signs beyond [`EncodeMacroApiTokenArgs`], all off by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExtraMacroApiTokenClaims {
+    /// Sign `permission_gated`: the run's program passed the permissions gate.
+    pub permission_gated: bool,
 }
 
 impl MacroApiToken {
@@ -113,10 +132,22 @@ pub struct EncodeMacroApiTokenArgs {
     /// The correlated session's scope by its stored name; never supplied by
     /// an API caller.
     pub agent_scope: Option<String>,
+    /// The artifact whose page the token is for; never supplied by an API
+    /// caller.
+    pub artifact_id: Option<Uuid>,
 }
 
 #[tracing::instrument(skip(args))]
 pub fn encode_macro_api_token(args: EncodeMacroApiTokenArgs) -> anyhow::Result<String> {
+    encode_macro_api_token_with(args, ExtraMacroApiTokenClaims::default())
+}
+
+/// [`encode_macro_api_token`], also signing `extra`.
+#[tracing::instrument(skip(args))]
+pub fn encode_macro_api_token_with(
+    args: EncodeMacroApiTokenArgs,
+    extra: ExtraMacroApiTokenClaims,
+) -> anyhow::Result<String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -136,6 +167,8 @@ pub fn encode_macro_api_token(args: EncodeMacroApiTokenArgs) -> anyhow::Result<S
         routine_root_id: run.map(|run| run.root_id),
         routine_step: run.and_then(|run| run.step),
         agent_scope: args.agent_scope,
+        artifact_id: args.artifact_id,
+        permission_gated: extra.permission_gated.then_some(true),
         iss: args.issuer.clone(),
         fusion_user_id: args.fusionauth_id.clone(),
         macro_user_id: args.macro_user_id.clone(),

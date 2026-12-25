@@ -21,7 +21,7 @@ use {
 /// The contacts ingress whose list-aware messages wait for `contacts-list-writes`.
 pub(crate) type GatedContactsIngress = ListWritesGate<
     SqsContactsIngress<SqsContactsQueue>,
-    feature_flags_outbound::posthog::PostHogFeatureFlags,
+    feature_flags_outbound::FeatureFlagsClient,
 >;
 use entity_access_core::service::EntityAccessServiceImpl;
 use entity_access_outbound::PgAccessRepository;
@@ -87,6 +87,10 @@ use crate::service::signup_policy::SignupPolicy;
 use cursor_api_key::cipher::CursorApiKeyCipher;
 
 pub(crate) type NotificationIngressType = SqsNotificationIngress<SqsQueue>;
+pub(crate) type ArtifactCredentialIssuerType =
+    crate::domain::artifact_credentials::ArtifactCredentialIssuer<
+        crate::outbound::token_subjects::PgTokenSubjects,
+    >;
 pub(crate) type AuthenticationEventBroker = MacroEventBrokerService<
     KafkaEventPublisher,
     macro_event_broker_outbound::spawner::TrackedSpawner,
@@ -140,7 +144,7 @@ pub(crate) type DomainNoticeServiceType = teams_core::domain_notice::DomainNotic
                 Option<contacts_outbound::gateway::ConnectionGatewayNotifier>,
             >,
             contacts_outbound::repository::DbContactsRepository,
-            feature_flags_outbound::posthog::PostHogFeatureFlags,
+            feature_flags_outbound::FeatureFlagsClient,
         >,
     >,
     teams_core::join_announcement::JoinAnnouncementServiceImpl<
@@ -244,7 +248,7 @@ pub(crate) type TeamAgentsServiceType = team_agents_core::service::TeamAgentServ
         hosted_runtimes_outbound::pg::PgComputerRepo,
     >,
     agent_credentials::rollout::PgAgentCreators,
-    feature_flags_outbound::posthog::PostHogFeatureFlags,
+    feature_flags_outbound::FeatureFlagsClient,
     team_agents_outbound::setup_notices::IngressSetupNotices<
         NotificationIngressType,
         team_agents_outbound::pg_team_agents_repo::PgTeamAgentsRepo,
@@ -256,7 +260,7 @@ pub(crate) type TeamAgentsServiceType = team_agents_core::service::TeamAgentServ
 /// What team admins see of an agent teammate: its mail and costs.
 pub(crate) type TeamAgentOversightType = team_agents_core::oversight::AgentOversight<
     team_agents_outbound::pg_team_agents_repo::PgTeamAgentsRepo,
-    feature_flags_outbound::posthog::PostHogFeatureFlags,
+    feature_flags_outbound::FeatureFlagsClient,
     team_agents_outbound::email_service_mail::EmailServiceMailReader,
     team_agents_outbound::billing_model_costs::BillingAgentModelCosts<
         ai_billing_outbound::PgUsageReader,
@@ -267,7 +271,7 @@ pub(crate) type TeamAgentOversightType = team_agents_core::oversight::AgentOvers
 pub(crate) type TeamAgentOwnCostsType = team_agents_core::own_costs::AgentOwnCosts<
     team_agents_outbound::pg_team_agents_repo::PgTeamAgentsRepo,
     agent_credentials::rollout::PgAgentCreators,
-    feature_flags_outbound::posthog::PostHogFeatureFlags,
+    feature_flags_outbound::FeatureFlagsClient,
     team_agents_outbound::billing_model_costs::BillingAgentModelCosts<
         ai_billing_outbound::PgUsageReader,
     >,
@@ -278,7 +282,7 @@ pub(crate) type TeamAgentOwnerTimeZoneType = team_agents_core::owner_time_zone::
     team_agents_outbound::pg_team_agents_repo::PgTeamAgentsRepo,
     team_agents_outbound::team_membership::TeamsMembership<TeamsServiceType>,
     agent_credentials::rollout::PgAgentCreators,
-    feature_flags_outbound::posthog::PostHogFeatureFlags,
+    feature_flags_outbound::FeatureFlagsClient,
     team_agents_outbound::calendar_time_zones::CalendarTimeZones<
         calendar_events_core::service::CalendarService<
             calendar_events_outbound::pg::PgCalendarRepository,
@@ -338,8 +342,7 @@ pub(crate) struct ApiContext {
             crate::outbound::subscription_checkout::StripeCheckoutGateway<GtmInviteServiceType>,
         >,
     >,
-    pub document_storage_service_client:
-        Arc<document_storage_service_client::DocumentStorageServiceClient>,
+    pub document_storage_rpc_client: Arc<document_storage_rpc::client::DocumentStorageRpcClient>,
     pub static_file_service_client: Arc<static_file_service_client::StaticFileServiceClient>,
     /// Browser-facing base URL of static files, which profile pictures use.
     pub static_file_public_url: String,
@@ -350,6 +353,10 @@ pub(crate) struct ApiContext {
             GatedContactsIngress,
         >,
     >,
+    /// Holds each mobile lead's address while its "continue on desktop"
+    /// email is sent, so the address is mailed once.
+    pub mobile_welcome_email_claims:
+        onboarding_outbound::pg_mobile_welcome_email_claims::PgMobileWelcomeEmailClaims,
     pub email_service_client: Arc<email_outbound::EmailServiceHttpClient>,
     pub ses_client: Arc<ses_client::Ses>,
     pub notification_ingress_service: Arc<NotificationIngressType>,
@@ -359,6 +366,8 @@ pub(crate) struct ApiContext {
     pub jwt_args: JwtValidationArgs,
     pub authorization_state: MacroAuthorizationState<AuthorizationService>,
     pub token_context: MacroApiTokenContext,
+    /// Signs artifact pages' credentials for the artifact domain.
+    pub artifact_credentials: Arc<ArtifactCredentialIssuerType>,
     pub internal_api_key: InternalApiKey,
     pub stripe_webhook_secret: LocalOrRemoteSecret<StripeWebhookSecretKey>,
     pub user_roles_and_permissions_service: Arc<UserRolesAndPermissionsServiceImpl<MacroDB>>, // Note: since FromRef doesn't support generics we have to specify the concrete types here
@@ -401,9 +410,8 @@ pub(crate) struct ApiContext {
     >,
     /// AI allowances, credits, and overage
     pub ai_billing_service: Arc<AiBillingServiceType>,
-    pub ai_payment_gateway: Arc<ai_billing_outbound::StripePaymentGateway>,
     /// User-specific availability for the IMAP provider in the inbox chooser.
-    pub email_connection_flags: Option<feature_flags_outbound::posthog::PostHogFeatureFlags>,
+    pub email_connection_flags: Option<feature_flags_outbound::FeatureFlagsClient>,
     /// Whether Gmail link consent requests the Google Calendar scope.
     pub calendar_scope_enabled: bool,
     /// Google's OAuth authorization endpoint, where a Gmail link sends the browser.

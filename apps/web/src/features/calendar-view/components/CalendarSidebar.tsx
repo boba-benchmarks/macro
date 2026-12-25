@@ -30,6 +30,7 @@ import {
   TEAM_OOO_SOURCE_ID,
 } from '@app/features/calendar/types';
 import { calendarMonthLabel } from '@app/features/calendar/utils/calendar-label';
+import { isKeyboardActivation } from '@app/features/calendar/utils/composer-focus';
 import { closeMenuWithoutCreatingEvent } from '@app/features/calendar/utils/open-event-outside-press';
 import { eventRecurrenceDescription } from '@app/features/calendar/utils/recurrence';
 import { SidebarRoutineSuggestions } from '@app/features/routine-suggestions/routine-suggestions';
@@ -72,6 +73,7 @@ import {
 import { createStore } from 'solid-js/store';
 import { CalendarCallSidebar } from '../calendar-call-sidebar';
 import { useCalendarFocus } from '../calendar-focus-target';
+import { createSidebarSectionOpen } from '../primitives/create-sidebar-section-open';
 import { CALENDAR_TOUR } from '../tour';
 import { CalendarBookingLinksSection } from '../views/booking-links-section';
 import { MobileCalendarSidebar } from '../views/mobile/calendar-sidebar';
@@ -154,14 +156,17 @@ const CALENDAR_TUTORIAL_WORDING: TutorialEntryWording = {
 };
 
 function UpcomingEventsSection() {
-  const [open, setOpen] = createSignal(true);
+  const section = createSidebarSectionOpen({
+    key: 'calendar-upcoming-sidebar',
+    sectionId: 'upcoming',
+  });
 
   return (
     <CollapsibleSection.Root
       sectionId="upcoming"
       sectionLabel={t('calendar.upcomingEvents')}
-      open={open()}
-      onOpenChange={setOpen}
+      open={section.open()}
+      onOpenChange={section.setOpen}
     >
       <CollapsibleSection.Header ref={tourTarget(CALENDAR_TOUR.upcoming)}>
         <CollapsibleSection.Trigger class="min-w-0 flex-1">
@@ -303,9 +308,18 @@ export function TeamOooUpcomingList(
   };
   const repeatLabel = (row: TeamOooRow<TeamOooWindow>) =>
     row.repeats ? eventRecurrenceDescription(row.next.event) : undefined;
-  const openWindow = (window: TeamOooWindow, row: HTMLElement) => {
+  const openWindow = (
+    window: TeamOooWindow,
+    row: HTMLElement,
+    keyboard: boolean
+  ) => {
     const openOnRow = () =>
-      calendarView.selectEvent(window.event, row, 'agenda');
+      calendarView.selectEvent(
+        window.event,
+        row,
+        'agenda',
+        keyboard ? { focus: true } : undefined
+      );
     navigation.gotoDate(window.start);
     // With the overlay on, the absence also renders on the grid: open it on
     // its chip once the page shows it, as a navigation request does, so the
@@ -316,6 +330,7 @@ export function TeamOooUpcomingList(
           eventId: window.eventId,
           occurrenceKey: window.occurrenceKey,
           date: window.start,
+          ...(keyboard ? { focus: true } : {}),
         },
         openOnRow
       );
@@ -351,7 +366,12 @@ export function TeamOooUpcomingList(
     const element = row && rowElements.get(row.key);
     if (!element?.isConnected) return;
     calendarFocus.consume(target.requestId);
-    calendarView.selectEvent(window.event, element, 'agenda');
+    calendarView.selectEvent(
+      window.event,
+      element,
+      'agenda',
+      target.focus ? { focus: true } : undefined
+    );
   });
   // The choice outlives count changes: a list that shrinks to the cap and grows
   // again comes back the way the person left it.
@@ -410,7 +430,11 @@ export function TeamOooUpcomingList(
                   )}
                   aria-current={isActive(row()) ? 'true' : undefined}
                   onClick={(event) =>
-                    openWindow(row().next, event.currentTarget)
+                    openWindow(
+                      row().next,
+                      event.currentTarget,
+                      isKeyboardActivation(event)
+                    )
                   }
                 >
                   <UserIcon

@@ -8,15 +8,23 @@ import { EditorPopover } from '@property/editors/popover/EditorPopover';
 import { PropertyEmpty } from '@property/extractors/PropertyEmpty';
 import { propertyPillClasses } from '@property/extractors/property-pill-classes';
 import { badgeTriggerClasses, cn, Dialog, Dropdown, HoverCard } from '@ui';
-import { type Component, createSignal, For, type JSX, Show } from 'solid-js';
+import {
+  type Component,
+  createEffect,
+  createSignal,
+  For,
+  type JSX,
+  Show,
+} from 'solid-js';
 import { Dynamic } from 'solid-js/web';
-import type { ContactEmailChange } from '../core/contact';
+import { type ContactEmailChange, orderPrimaryFirst } from '../core/contact';
 import {
   type ChangeContactEmail,
   ContactEmailEditor,
 } from './contact-email-editor';
 import { ContactEmailRow } from './contact-email-row';
 import { contactPropertyTouchTarget } from './contact-property-styles';
+import { DialogEscape } from './dialog-escape';
 import { createValueChange, type ValueChange } from './value-change';
 
 type ContactEmailProps = {
@@ -40,10 +48,19 @@ export function ValueEditor(props: {
   title: string;
   /** The desktop popover's width, when its content needs a fixed one. */
   popoverClass?: string;
+  /** A portaled child surface (e.g. a nested picker) that belongs to this editor. */
+  additionalContentRef?: () => HTMLElement | undefined;
+  /** Return `true` when a nested popup handled Escape and the editor should stay open. */
+  onEscape?: () => boolean;
+  /** Optional `tabIndex` override for the desktop menu wrapper element. */
+  contentTabIndex?: number;
   anchor(): DOMRect | undefined;
   trigger: JSX.Element;
   children: JSX.Element;
 }) {
+  const closeOnEscape = () => {
+    if (!props.onEscape?.()) props.onOpenChange(false);
+  };
   return (
     <Show
       when={isTouchDevice()}
@@ -59,6 +76,9 @@ export function ValueEditor(props: {
           <Show when={props.open}>
             <EditorPopover
               class={props.popoverClass}
+              additionalContentRef={props.additionalContentRef}
+              onEscape={props.onEscape}
+              contentTabIndex={props.contentTabIndex}
               onClose={() => props.onOpenChange(false)}
             >
               {props.children}
@@ -69,33 +89,45 @@ export function ValueEditor(props: {
     >
       {props.trigger}
       <Show when={props.open}>
-        <Dialog
-          open
-          onOpenChange={props.onOpenChange}
-          onEscapeKeyDown={(event) => {
-            event.preventDefault();
-            props.onOpenChange(false);
-          }}
-        >
-          <Dialog.Title class="px-3 pt-3 text-base font-semibold">
-            {props.title}
-          </Dialog.Title>
-          {props.children}
-        </Dialog>
+        <DialogEscape open={props.open} onEscape={closeOnEscape}>
+          {(dialog) => (
+            <Dialog
+              open
+              contentRef={dialog.contentRef}
+              onOpenChange={props.onOpenChange}
+              additionalContentRef={props.additionalContentRef}
+              // The sheet holds focus, not its first field: focusing the field
+              // would raise the keyboard over the values before anyone taps it.
+              onOpenAutoFocus={(event) => {
+                event.preventDefault();
+                if (event.target instanceof HTMLElement) event.target.focus();
+              }}
+              onCloseAutoFocus={dialog.returnFocus}
+              onEscapeKeyDown={(event) => {
+                if (event.defaultPrevented) return;
+                event.preventDefault();
+                closeOnEscape();
+              }}
+            >
+              <Dialog.Title class="px-3 pt-3 text-base font-semibold">
+                {props.title}
+              </Dialog.Title>
+              {props.children}
+            </Dialog>
+          )}
+        </DialogEscape>
       </Show>
     </Show>
   );
 }
 
 /**
- * Every value, the primary marked, for the header pill's hover card: a
+ * Every value, primary first, for the header pill's hover card: a
  * contact's addresses or a company's domains.
  */
 function RecordValueHoverList(props: {
   title: string;
   values: string[];
-  primary: string;
-  primaryLabel: string;
   private?: boolean;
 }) {
   return (
@@ -103,17 +135,10 @@ function RecordValueHoverList(props: {
       <span class="text-xs text-ink-muted">{props.title}</span>
       <For each={props.values}>
         {(value) => (
-          <span class="flex min-w-0 items-center gap-2">
-            <span
-              class={cn('min-w-0 truncate', props.private && 'ph-no-capture')}
-            >
-              {value}
-            </span>
-            <Show when={value === props.primary}>
-              <span class="shrink-0 text-xs text-ink-muted">
-                {props.primaryLabel}
-              </span>
-            </Show>
+          <span
+            class={cn('min-w-0 truncate', props.private && 'ph-no-capture')}
+          >
+            {value}
           </span>
         )}
       </For>
@@ -139,7 +164,6 @@ export function RecordValuePill<Kind extends string>(props: {
   /** The property's name on the empty pill, and over the hover list. */
   emptyLabel: string;
   listTitle: string;
-  primaryLabel: string;
   /** The pill's accessible name, given the primary and how many others. */
   label(primary: string, others: number): string;
   editorTitle: string;
@@ -150,9 +174,10 @@ export function RecordValuePill<Kind extends string>(props: {
   const [open, setOpen] = createSignal(false);
   const editing = createValueChange(props.change, props.errorMessage);
   let trigger: HTMLButtonElement | undefined;
-  const primary = () => props.primary ?? props.values[0] ?? '';
-  const others = () => Math.max(props.values.length - 1, 0);
-  const blank = () => props.values.length === 0;
+  const ordered = () => orderPrimaryFirst(props.values, props.primary);
+  const primary = () => props.primary ?? ordered()[0] ?? '';
+  const others = () => Math.max(ordered().length - 1, 0);
+  const blank = () => ordered().length === 0;
   const editable = () => props.editable || blank();
   const capture = () => (props.private ? 'ph-no-capture' : undefined);
   // A change still saving keeps the editor open, so its outcome shows.
@@ -176,9 +201,7 @@ export function RecordValuePill<Kind extends string>(props: {
   const hoverList = () => (
     <RecordValueHoverList
       title={props.listTitle}
-      values={props.values}
-      primary={primary()}
-      primaryLabel={props.primaryLabel}
+      values={ordered()}
       private={props.private}
     />
   );
@@ -312,8 +335,27 @@ export function RecordValueList<Kind extends string>(props: {
     if (next || isTouchDevice()) return;
     target()?.focus();
   };
+  // A removed value's row leaves as soon as the record updates, a moment before
+  // its save ends (longer when a conflicting edit makes it read the record
+  // again). Focus moves to the add pill then, not when the save settles, and
+  // stays wherever the person has put it since.
+  const [removing, setRemoving] = createSignal<string>();
+  let rowLeft = false;
+  createEffect(() => {
+    const value = removing();
+    if (value === undefined || props.values.includes(value)) return;
+    setRemoving(undefined);
+    rowLeft = true;
+    const focused = document.activeElement;
+    if (!focused || focused === document.body) addControl?.focus();
+  });
   const run = async (value: string, kind: Kind) => {
-    if (!(await request.run(value, kind)) || isTouchDevice()) return;
+    if (request.saving()) return;
+    rowLeft = false;
+    if (kind === 'remove' && !isTouchDevice()) setRemoving(value);
+    const saved = await request.run(value, kind);
+    setRemoving(undefined);
+    if (!saved || isTouchDevice() || rowLeft) return;
     queueMicrotask(() =>
       (kind === 'remove' ? addControl : elements.get(value))?.focus()
     );
@@ -360,6 +402,10 @@ export function RecordValueList<Kind extends string>(props: {
                 aria-label={props.addLabel}
                 aria-haspopup="dialog"
                 aria-expanded={expandedFrom(addControl)}
+                // Focus lands here once a removed value leaves, while its save
+                // still runs; it opens nothing until the save ends.
+                aria-disabled={request.saving() || undefined}
+                data-disabled={request.saving() ? '' : undefined}
                 onClick={(event) => openEditor(event.currentTarget)}
               >
                 <PlusIcon class="size-3 shrink-0" />
@@ -411,7 +457,6 @@ export function ContactEmailPill(props: ContactEmailProps) {
       private
       emptyLabel={t('crm.email')}
       listTitle={t('crm.email')}
-      primaryLabel={t('crm.primaryEmail')}
       label={(primary, others) => {
         if (props.emails.length === 0) return t('crm.addEmail');
         if (others === 0) return t('crm.contactEmailLabel', { email: primary });
@@ -431,10 +476,11 @@ export function ContactEmailPill(props: ContactEmailProps) {
  * focus on the address; Remove moves it to Add email.
  */
 export function ContactEmailList(props: ContactEmailProps) {
+  const emails = () => orderPrimaryFirst(props.emails, props.primary);
   return (
     <RecordValueList
-      values={props.emails}
-      canAdd={props.manageable || props.emails.length === 0}
+      values={emails()}
+      canAdd={props.manageable || emails().length === 0}
       label={t('crm.email')}
       addLabel={t('crm.addEmail')}
       editorTitle={t('crm.email')}

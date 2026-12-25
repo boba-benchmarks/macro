@@ -8,8 +8,10 @@ use futures::future::{BoxFuture, Either, select};
 use rootcause::Report;
 use uuid::Uuid;
 
-use crate::events::{CalendarEventMetadata, CalendarMacroEvent, CalendarTopicEvent};
-use macro_event_broker_core::MacroEventBroker;
+use crate::events::{
+    CalendarEventMetadata, CalendarLinkDisconnectedMetadata, CalendarMacroEvent, CalendarTopicEvent,
+};
+use macro_event_broker_core::{MacroEventBroker, NoopMacroEventBroker};
 
 use super::{
     ics::{
@@ -32,7 +34,7 @@ use super::{
         CalendarTimeZoneService, GoogleCalendarProvider, GoogleCalendarSyncRepository,
         GoogleEventSyncContext, RetiredCalendarEvent,
     },
-    time_zone::{ResolvedTimeZone, TimeZoneSettings, TimeZoneSettingsChange, TimeZoneSource},
+    time_zone::{ResolvedTimeZone, TimeZoneSettings, TimeZoneSettingsChange},
 };
 
 /// Domain validation failures.
@@ -61,12 +63,13 @@ pub enum CalendarValidationError {
 pub const MENTION_PREVIEWS_MAX: usize = 100;
 
 /// Calendar use cases with provider and persistence details behind ports.
-pub struct CalendarService<R> {
+pub struct CalendarService<R, B = NoopMacroEventBroker> {
     repository: R,
+    macro_event_broker: B,
     team_sharing_enabled: bool,
 }
 
-impl<R> CalendarService<R>
+impl<R> CalendarService<R, NoopMacroEventBroker>
 where
     R: CalendarRepository,
 {
@@ -74,7 +77,27 @@ where
     pub fn new(repository: R) -> Self {
         Self {
             repository,
+            macro_event_broker: NoopMacroEventBroker,
             team_sharing_enabled: false,
+        }
+    }
+}
+
+impl<R, B> CalendarService<R, B>
+where
+    R: CalendarRepository,
+    B: MacroEventBroker,
+{
+    /// Attach an event broker so grant transitions that disable a calendar
+    /// announce the bulk removal to downstream indexers.
+    pub fn with_event_broker<B2: MacroEventBroker>(
+        self,
+        macro_event_broker: B2,
+    ) -> CalendarService<R, B2> {
+        CalendarService {
+            repository: self.repository,
+            macro_event_broker,
+            team_sharing_enabled: self.team_sharing_enabled,
         }
     }
 
@@ -97,9 +120,14 @@ where
         scopes: GoogleScopeSet,
         intent: CalendarGrantIntent,
     ) -> Result<AppliedGoogleGrant, Report> {
-        self.repository
+        let applied = self
+            .repository
             .apply_google_grant(email_link_id, scopes, intent)
-            .await
+            .await?;
+        if applied.calendar_disabled {
+            publish_calendar_link_disconnected(&self.macro_event_broker, email_link_id);
+        }
+        Ok(applied)
     }
 
     /// Query a bounded occurrence viewport.
@@ -160,7 +188,8 @@ where
         let calendars = CalendarLabels::from_calendars(
             self.repository.list_visible_calendars(requester_id).await?,
         );
-        let viewer = ActorInboxes::from_owned(self.repository.owned_inboxes(requester_id).await?);
+        let viewer = ActorInboxes::from_owned(self.repository.owned_inboxes(requester_id).await?)
+            .and_then(|actor| actor.owned());
         Ok(copies
             .into_iter()
             .map(|copy| {
@@ -300,7 +329,7 @@ where
     }
 
     /// Every copy of `event_id`'s meeting the requester holds through one of
-    /// their own inboxes.
+    /// their own or linked inboxes.
     #[tracing::instrument(skip(self, requester_id), fields(copies), err)]
     pub async fn meeting_copies(
         &self,
@@ -329,14 +358,14 @@ where
         }))
     }
 
-    /// What a forward of the requester's own copy of an event to `invitees`
-    /// sends, and that copy's inbox, which sends it. The copy decides the
-    /// kind ([`ForwardedCopy::outside_organizer`]): an invitation naming
-    /// `invitees` when its organizer is outside Google, else the
+    /// What a forward of the requester's own or linked copy of an event to
+    /// `invitees` sends, and that copy's inbox, which sends it. The copy
+    /// decides the kind ([`ForwardedCopy::outside_organizer`]): an invitation
+    /// naming `invitees` when its organizer is outside Google, else the
     /// shared-event file. Both carry the copy's join link. `None` unless
-    /// `event_id` is a live copy held through one of the requester's own
-    /// inboxes: a channel share or a delegated inbox's copy has no inbox of
-    /// theirs to send from.
+    /// `event_id` is a live copy held through an inbox the requester owns or
+    /// linked (`macro_user_links`): a channel share or an unlinked delegate's
+    /// copy has no inbox of theirs to send from.
     ///
     /// [`ForwardedCopy::outside_organizer`]: super::ics::ForwardedCopy::outside_organizer
     #[tracing::instrument(
@@ -415,9 +444,10 @@ where
     }
 }
 
-impl<R> CalendarEventForwardSource for CalendarService<R>
+impl<R, B> CalendarEventForwardSource for CalendarService<R, B>
 where
     R: CalendarRepository,
+    B: MacroEventBroker,
 {
     fn event_forward(
         &self,
@@ -429,9 +459,10 @@ where
     }
 }
 
-impl<R> CalendarEventLabelReader for CalendarService<R>
+impl<R, B> CalendarEventLabelReader for CalendarService<R, B>
 where
     R: CalendarRepository,
+    B: MacroEventBroker,
 {
     fn event_labels<'a>(
         &'a self,
@@ -449,9 +480,10 @@ where
     }
 }
 
-impl<R> CalendarOccurrenceService for CalendarService<R>
+impl<R, B> CalendarOccurrenceService for CalendarService<R, B>
 where
     R: CalendarRepository,
+    B: MacroEventBroker,
 {
     fn list_occurrences(
         &self,
@@ -521,9 +553,10 @@ where
     }
 }
 
-impl<R> CalendarTimeZoneService for CalendarService<R>
+impl<R, B> CalendarTimeZoneService for CalendarService<R, B>
 where
     R: CalendarRepository,
+    B: MacroEventBroker,
 {
     fn time_zone_settings(
         &self,
@@ -542,17 +575,14 @@ where
 }
 
 fn record_time_zone_source(resolved: Option<ResolvedTimeZone>) {
-    let source = match resolved.map(|resolved| resolved.source) {
-        Some(TimeZoneSource::Setting) => "setting",
-        Some(TimeZoneSource::PrimaryCalendar) => "primary_calendar",
-        None => "none",
-    };
+    let source = resolved.map_or("none", |resolved| resolved.source.as_str());
     tracing::Span::current().record("source", source);
 }
 
-impl<R> CalendarSyncHealthReader for CalendarService<R>
+impl<R, B> CalendarSyncHealthReader for CalendarService<R, B>
 where
     R: CalendarSyncHealthReader,
+    B: Send + Sync + 'static,
 {
     #[tracing::instrument(skip(self, requester_id), err)]
     async fn calendar_sync_health(&self, requester_id: &str) -> Result<CalendarSyncHealth, Report> {
@@ -569,8 +599,9 @@ pub struct GoogleCalendarBackfillService<R, G, B> {
 }
 
 /// Periodically makes completed provider jobs eligible for another incremental poll.
-pub struct GoogleCalendarSyncScheduler<R> {
+pub struct GoogleCalendarSyncScheduler<R, B = NoopMacroEventBroker> {
     repository: R,
+    macro_event_broker: B,
 }
 
 /// How long a backfill job may sit off the queue — pending after a delivery
@@ -579,13 +610,34 @@ pub struct GoogleCalendarSyncScheduler<R> {
 /// retrying delivery is never duplicated.
 const WEDGED_SYNC_STALL_THRESHOLD: chrono::Duration = chrono::Duration::minutes(15);
 
-impl<R> GoogleCalendarSyncScheduler<R>
+impl<R> GoogleCalendarSyncScheduler<R, NoopMacroEventBroker>
 where
     R: GoogleCalendarSyncRepository,
 {
     /// Construct the scheduler from its persistence port.
     pub fn new(repository: R) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            macro_event_broker: NoopMacroEventBroker,
+        }
+    }
+}
+
+impl<R, B> GoogleCalendarSyncScheduler<R, B>
+where
+    R: GoogleCalendarSyncRepository,
+    B: MacroEventBroker,
+{
+    /// Attach an event broker so capability sweeps that disable a calendar
+    /// announce the bulk removal to downstream indexers.
+    pub fn with_event_broker<B2: MacroEventBroker>(
+        self,
+        macro_event_broker: B2,
+    ) -> GoogleCalendarSyncScheduler<R, B2> {
+        GoogleCalendarSyncScheduler {
+            repository: self.repository,
+            macro_event_broker,
+        }
     }
 
     /// Schedule current-grant accounts that have not been polled recently.
@@ -609,10 +661,31 @@ where
     /// capability, so their stale copy stops reading as current.
     #[tracing::instrument(skip(self), err)]
     pub async fn disable_without_capability_once(&self) -> Result<usize, Report> {
-        self.repository
+        let disabled = self
+            .repository
             .disable_google_accounts_without_calendar_capability()
-            .await
+            .await?;
+        for &email_link_id in &disabled {
+            publish_calendar_link_disconnected(&self.macro_event_broker, email_link_id);
+        }
+        Ok(disabled.len())
     }
+}
+
+fn publish_calendar_link_disconnected<B: MacroEventBroker>(broker: &B, email_link_id: Uuid) {
+    let _ = broker
+        .send_event(&CalendarMacroEvent::for_change(
+            CalendarTopicEvent::LinkDisconnected(CalendarLinkDisconnectedMetadata {
+                email_link_id,
+            }),
+        ))
+        .inspect_err(|error| {
+            tracing::error!(
+                error = ?error,
+                email_link_id = %email_link_id,
+                "failed to enqueue calendar link disconnected event"
+            );
+        });
 }
 
 /// Applies terminal Google Calendar failures that happen before lease claim.

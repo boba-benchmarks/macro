@@ -4,6 +4,15 @@ import { searchSettings } from './settings-search';
 
 const search = (query: string) => searchSettings(SETTINGS_TAB_GROUPS, query);
 describe('individual settings search', () => {
+  it('finds and targets CRM default currency without knowing its page', () => {
+    for (const query of ['currency', 'default currency', 'deal money', 'cad']) {
+      expect(search(query)[0]).toMatchObject({
+        tab: 'CRM',
+        title: 'Default currency',
+        target: 'default-currency',
+      });
+    }
+  });
   it('finds agent tools on the unified Integrations page', () => {
     expect(
       search('agent apps').find(
@@ -22,6 +31,60 @@ describe('individual settings search', () => {
     });
     expect(search('working hours')).toEqual([]);
     expect(search('reschedule')).toEqual([]);
+  });
+  it('finds and targets every Calendar setting by its English words', () => {
+    const calendarHit = (query: string, title: string) =>
+      search(query).find(
+        (result) => result.tab === 'Calendar' && result.title === title
+      )?.target;
+
+    expect(calendarHit('time zone', 'Your time zone')).toBe('your-time-zone');
+    expect(
+      calendarHit('time zone', 'Ask when this device is in another time zone')
+    ).toBe('ask-when-this-device-is-in-another-time-zone');
+    expect(calendarHit('share', 'Team sharing')).toBe('team-sharing');
+    expect(calendarHit('sharing', 'Team sharing')).toBe('team-sharing');
+    expect(calendarHit('share with teammates', 'Team sharing')).toBe(
+      'team-sharing'
+    );
+    expect(calendarHit('busy', 'Busy calendars')).toBe('connected-calendars');
+    expect(calendarHit('turn off calendar', 'Calendar accounts')).toBe(
+      'calendar-accounts'
+    );
+    expect(calendarHit('countdown', 'Next meeting countdown')).toBe(
+      'next-meeting-countdown'
+    );
+  });
+  it('lists the calendar time zone and team sharing only while their flags are on', () => {
+    const calendarTitles = (
+      query: string,
+      options: { calendarTimeZone?: boolean; calendarTeamSharing?: boolean }
+    ) =>
+      searchSettings(SETTINGS_TAB_GROUPS, query, options)
+        .filter((result) => result.tab === 'Calendar')
+        .map((result) => result.title);
+
+    expect(calendarTitles('time zone', { calendarTimeZone: true })).toContain(
+      'Your time zone'
+    );
+    expect(calendarTitles('time zone', { calendarTimeZone: false })).toEqual(
+      []
+    );
+    expect(
+      calendarTitles('teammates', { calendarTeamSharing: true })
+    ).toContain('Team sharing');
+    expect(calendarTitles('teammates', { calendarTeamSharing: false })).toEqual(
+      []
+    );
+  });
+  it('finds Agents › Defaults only while conversation defaults are on', () => {
+    const defaults = (conversationDefaults: boolean) =>
+      searchSettings(SETTINGS_TAB_GROUPS, 'default model', {
+        conversationDefaults,
+      }).find((result) => result.title === 'Defaults');
+
+    expect(defaults(true)).toMatchObject({ tab: 'Agents', target: 'defaults' });
+    expect(defaults(false)).toBeUndefined();
   });
   it('finds and targets a signature without knowing its page', () => {
     expect(search('signatre')[0]).toMatchObject({
@@ -77,6 +140,14 @@ describe('individual settings search', () => {
     expect(rowStyle()).toBe(true);
     expect(rowStyle({ emailRowStyle: false })).toBe(false);
   });
+  it('finds the email thread order on phones too', () => {
+    const threadOrder = (options?: { emailRowStyle: boolean }) =>
+      searchSettings(SETTINGS_TAB_GROUPS, 'newest first', options).some(
+        (result) => result.title === 'Email thread order'
+      );
+    expect(threadOrder()).toBe(true);
+    expect(threadOrder({ emailRowStyle: false })).toBe(true);
+  });
   it('finds the desktop download only where Downloads offers it', () => {
     const desktopDownload = (options?: { desktopDownload: boolean }) =>
       searchSettings(SETTINGS_TAB_GROUPS, 'download mac', options).some(
@@ -123,9 +194,22 @@ describe('individual settings search', () => {
       target: 'pending-invites',
     });
   });
+  it('finds the team join preference when searching for join notifications', () => {
+    expect(search('member joins')[0]).toMatchObject({
+      tab: 'Notifications',
+      target: 'team',
+    });
+  });
   it('finds team connections on Integrations', () => {
     expect(search('slack import')[0].tab).toBe('Connected');
     expect(search('team github')[0].tab).toBe('Connected');
+  });
+  it('finds the GitHub pull request click preference under Integrations', () => {
+    expect(
+      search('github pull request').find(
+        (result) => result.title === 'When clicking a GitHub pull request'
+      )
+    ).toMatchObject({ tab: 'Connected', target: 'github' });
   });
   it('finds and targets each integration row by name', () => {
     expect(search('granola')[0]).toMatchObject({

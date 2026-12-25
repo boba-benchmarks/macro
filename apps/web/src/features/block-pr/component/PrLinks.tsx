@@ -1,5 +1,6 @@
 import { URL_PARAMS as CHANNEL_URL_PARAMS } from '@block-channel/constants';
 import type { SplitContent } from '@components/app/split-layout/layoutManager';
+import { CrmRecordIcon } from '@core/component/CrmRecordIcon';
 import { PopupPreview } from '@core/component/DocumentPreview';
 import { HoverCard } from '@core/component/HoverCard';
 import { useChannelName } from '@core/context/channels';
@@ -129,7 +130,19 @@ function LinkPill(props: {
   const first = () => props.items[0];
   const body = () => (
     <>
-      <props.icon class="size-3 shrink-0" />
+      <Show
+        when={first()?.content.type === 'company' && first()?.key}
+        fallback={<props.icon class="size-3 shrink-0" />}
+      >
+        {(id) => (
+          <CrmRecordIcon
+            targetType="crm_company"
+            recordId={id()}
+            size="fill"
+            class="size-3 shrink-0"
+          />
+        )}
+      </Show>
       <span data-pill-text class="min-w-0 truncate">
         {first()?.label()}
       </span>
@@ -179,7 +192,7 @@ function LinkPill(props: {
             </Popover.Trigger>
             <Popover.Portal>
               <Popover.Content
-                class="z-tool-tip w-64 max-w-[calc(100vw-32px)]"
+                class="z-tool-tip w-64 max-w-[calc(100vw-(--spacing(8)))]"
                 {...isolate}
                 onClick={(event: MouseEvent) => event.stopPropagation()}
               >
@@ -200,7 +213,21 @@ function LinkPill(props: {
                           props.onOpen(entry.content, event.shiftKey)
                         }
                       >
-                        <props.icon class="size-3.5 shrink-0 text-ink-muted" />
+                        <Show
+                          when={entry.content.type === 'company' && entry.key}
+                          fallback={
+                            <props.icon class="size-3.5 shrink-0 text-ink-muted" />
+                          }
+                        >
+                          {(id) => (
+                            <CrmRecordIcon
+                              targetType="crm_company"
+                              recordId={id()}
+                              size="fill"
+                              class="size-3.5 shrink-0 text-ink-muted"
+                            />
+                          )}
+                        </Show>
                         <span class="min-w-0 truncate">{entry.label()}</span>
                       </button>
                     )}

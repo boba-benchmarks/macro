@@ -21,7 +21,7 @@
 
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub mod commands;
 mod engine;
@@ -31,8 +31,8 @@ pub use engine::{
     AffectedOperationsResultWire, CalendarRangeResultWire, ClaimedMutationWire,
     CommitOptimisticWriteResultWire, DeferOptimisticWriteResultWire, EngineHandle,
     EnqueueOptimisticMutationResultWire, EntityFilterRequest, EntityFilterResult,
-    InitialMutationClaimWire, PredicateBaselineEntry, PredicateFilterResult, ReadResultWire,
-    RecordSelectionResultWire, RollbackOptimisticWriteResultWire, WriteResultWire,
+    InitialMutationClaimWire, MemoryReleaseOutcome, PredicateBaselineEntry, PredicateFilterResult,
+    ReadResultWire, RecordSelectionResultWire, RollbackOptimisticWriteResultWire, WriteResultWire,
 };
 
 /// Broadcast event carrying [`OpsAffectedEvent`]: operations whose
@@ -51,6 +51,10 @@ pub const CACHE_HYDRATED_EVENT: &str = "graphql-cache://cache-hydrated";
 
 /// Broadcast event carrying the final outcome of a queued mutation.
 pub const MUTATION_SETTLED_EVENT: &str = "graphql-cache://mutation-settled";
+
+/// Event emitted once per native engine epoch when latched storage requires
+/// physical replacement, so the webview records `graphql_cache.storage_reset_required`.
+pub const STORAGE_RESET_REQUIRED_EVENT: &str = "graphql-cache://storage-reset-required";
 
 /// Payload of [`OPS_AFFECTED_EVENT`] — mirrors the worker `CachePush`
 /// message in `apps/web/src/lib/graphql-cache/protocol.ts`.
@@ -85,6 +89,18 @@ pub struct CacheChangedEvent {
     pub reset: Option<bool>,
 }
 
+/// Payload of [`STORAGE_RESET_REQUIRED_EVENT`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageResetRequiredEvent {
+    /// Native engine epoch that required physical replacement.
+    pub epoch: u64,
+    /// Bounded reset reason matching `CACHE_RESET_REASONS`.
+    pub reset_reason: &'static str,
+    /// Bounded open outcome matching `CACHE_OPEN_OUTCOMES`.
+    pub open_outcome: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MutationSettledEvent {
@@ -106,6 +122,25 @@ mod test;
 struct InitializedCache {
     scope: String,
     handle: EngineHandle,
+}
+
+/// Why the app asks the cache to let go of what it keeps in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryRelease {
+    /// The system warned the app that memory is short.
+    MemoryWarning,
+    /// The app went into the background, where the system reclaims the
+    /// largest suspended apps first.
+    Background,
+}
+
+impl MemoryRelease {
+    fn as_str(self) -> &'static str {
+        match self {
+            MemoryRelease::MemoryWarning => "memory_warning",
+            MemoryRelease::Background => "background",
+        }
+    }
 }
 
 /// Managed state holding the lazily-initialized engine handle and the
@@ -131,6 +166,47 @@ impl CacheState {
     /// setup). Until then `graphql_cache_sync_start` answers `unsupported`.
     pub fn install_sync_opener(&self, opener: Arc<dyn sync::SyncStreamOpener>) {
         self.sync.install_opener(opener);
+    }
+
+    /// Has the cache let go of the decoded records it keeps in memory, for
+    /// an app the system is short of memory for or is about to suspend: now,
+    /// when the engine is free, or else as the command holding it finishes.
+    /// Never waits. Does nothing before the cache is open.
+    pub fn release_memory(&self, reason: MemoryRelease) {
+        let Ok(cache) = self.cache.lock() else {
+            return;
+        };
+        let Some(cache) = cache.as_ref() else {
+            return;
+        };
+        let span = tracing::info_span!(
+            "graphql_cache.native.release_memory",
+            graphql_cache.release_memory.reason = reason.as_str(),
+            graphql_cache.release_memory.deferred = tracing::field::Empty,
+            graphql_cache.release_memory.records = tracing::field::Empty,
+            graphql_cache.release_memory.bytes = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        match cache.handle.release_memory() {
+            MemoryReleaseOutcome::Released(released) => {
+                span.record("graphql_cache.release_memory.deferred", false);
+                span.record("graphql_cache.release_memory.records", released.records);
+                span.record("graphql_cache.release_memory.bytes", released.bytes);
+            }
+            MemoryReleaseOutcome::Deferred => {
+                span.record("graphql_cache.release_memory.deferred", true);
+            }
+        }
+    }
+
+    /// Cancels a memory release still waiting for the engine, as the app
+    /// comes back to the front.
+    pub fn cancel_memory_release(&self) {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(cache) = cache.as_ref()
+        {
+            cache.handle.cancel_memory_release();
+        }
     }
 
     /// Stops the streamed sync run, if any, without waiting. Pages already
@@ -299,6 +375,28 @@ fn emit_mutation_settled<R: Runtime>(
             replacement_transaction_id,
         },
     );
+}
+
+fn emit_storage_reset_required<R: Runtime>(app: &AppHandle<R>, payload: StorageResetRequiredEvent) {
+    // Prefer a single deterministic webview window so multi-window sessions
+    // record one OTel span per native epoch; fall back to broadcast when no
+    // webview windows are registered (such as mock-app tests).
+    let windows = app.webview_windows();
+    let target = if windows.contains_key("main") {
+        Some("main".to_string())
+    } else {
+        windows.keys().min().cloned()
+    };
+    let emit = || -> tauri::Result<()> {
+        let json = serde_json::to_string(&payload)?;
+        match target.as_deref() {
+            Some(label) => app.emit_str_to(label, STORAGE_RESET_REQUIRED_EVENT, json),
+            None => app.emit_str(STORAGE_RESET_REQUIRED_EVENT, json),
+        }
+    };
+    emit()
+        .inspect_err(|e| tracing::error!(error=?e, "failed to emit storage reset required event"))
+        .ok();
 }
 
 /// Serialize notifications once, recording their wire size without copying the

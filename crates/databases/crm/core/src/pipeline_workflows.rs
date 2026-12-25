@@ -48,8 +48,8 @@ pub use fields::{FieldInput, FieldKind, FieldValue, NewFieldKind, PipelineField}
 pub use models::{
     AddedEntries, EntryAddition, EntryQuery, EntryTarget, EntryUpdate, FieldChange, FieldTotal,
     FoundEntries, ImportedEntry, ImportedPipelineOverview, MAX_SCANNED_ROWS, NewField, NewPipeline,
-    OptionCounts, PipelineEdit, PipelineEntryView, PipelineOverview, RecordEntries, RecordTarget,
-    RemovedEntries, UpdatedEntries, UpdatedEntry, WorkflowError,
+    OptionCounts, PipelineEdit, PipelineEntryView, PipelineOverview, PipelineViewSort,
+    RecordEntries, RecordTarget, RemovedEntries, UpdatedEntries, UpdatedEntry, WorkflowError,
 };
 
 use entries::{
@@ -211,7 +211,7 @@ pub trait PipelineWorkflowService: Send + Sync + 'static {
         }
     }
 
-    /// Rename, share, or change the fields of a pipeline.
+    /// Rename, share, change fields, or sort a saved view of a pipeline.
     fn edit(
         &self,
         viewer: &Viewer,
@@ -445,7 +445,7 @@ where
     ) -> Result<bool, WorkflowError> {
         let id = RowId::from_uuid(row);
         // Trashed after the pipeline was read, its row read finds it gone.
-        let rows = match self.pipelines.read_import_rows(view, &[id]).await {
+        let rows = match self.pipelines.read_stored_rows(view, &[id]).await {
             Ok(rows) => rows,
             Err(PipelineError::NotFound) => return Ok(false),
             // Contended keeps its CRM classification for the import.
@@ -730,8 +730,9 @@ where
         let existing: HashSet<RowId> = if entries.is_empty() {
             HashSet::new()
         } else {
+            // Only row existence is checked here; avoid activity lookups before writes.
             self.pipelines
-                .read_rows(receipt.clone(), &entries)
+                .read_stored_rows(receipt.clone(), &entries)
                 .await?
                 .into_iter()
                 .map(|row| row.row_id)
@@ -1110,7 +1111,21 @@ where
             }
         }
 
-        let records = self.records(&receipt, &matched).await?;
+        let sort_by_record = sort.is_some_and(|(field, _)| field.is_record());
+        let (records, record_ranks) = if sort_by_record {
+            let ranked = self
+                .pipelines
+                .ranked_row_records(receipt.clone(), &matched)
+                .await?;
+            let by_id = ranked
+                .records
+                .into_iter()
+                .map(|record| (record.id, record))
+                .collect();
+            (by_id, ranked.ranks)
+        } else {
+            (self.records(&receipt, &matched).await?, HashMap::new())
+        };
         let mut entries: Vec<PipelineEntryView> = matched
             .into_iter()
             .map(|row| entry_view(&overview, row, &records))
@@ -1124,14 +1139,40 @@ where
         let counts = option_counts(&overview, &entries);
         let totals = totals(&overview, &entries);
         if let Some((field, descending)) = sort {
-            entries.sort_by(|left, right| {
-                fields::compare(
-                    field,
-                    value_of(left, &field.name),
-                    value_of(right, &field.name),
-                    descending,
-                )
-            });
+            if field.is_record() {
+                let single_named = record_ranks.is_empty();
+                entries.sort_by(|left, right| {
+                    let rank_of = |entry: &PipelineEntryView| {
+                        let record = entry.record.as_ref().filter(|r| r.name.is_some())?;
+                        if single_named {
+                            Some(1)
+                        } else {
+                            record_ranks.get(&record.id).copied()
+                        }
+                    };
+                    match (rank_of(left), rank_of(right)) {
+                        (Some(l), Some(r)) => {
+                            if descending {
+                                r.cmp(&l)
+                            } else {
+                                l.cmp(&r)
+                            }
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                });
+            } else {
+                entries.sort_by(|left, right| {
+                    fields::compare(
+                        field,
+                        value_of(left, &field.name),
+                        value_of(right, &field.name),
+                        descending,
+                    )
+                });
+            }
         }
         let matched = entries.len();
         entries.truncate(query.limit);
@@ -1473,7 +1514,9 @@ where
             });
         }
 
-        let before = self.pipelines.read_rows(view.clone(), &rows).await?;
+        // Only writable fields are compared; reading stored cells keeps activity
+        // lookup failures out of edits, and pre-write contention stays retryable.
+        let before = self.pipelines.read_stored_rows(view.clone(), &rows).await?;
         let table = overview.pipeline.pipeline.table_id;
         let batch = OpBatch {
             ops: vec![DatabaseOp::Rows {
@@ -1487,7 +1530,19 @@ where
                 .unwrap_or_default(),
         };
         let (_, version) = self.apply(receipt, viewer, batch).await?;
-        let after = self.pipelines.read_rows(view.clone(), &rows).await?;
+        // Only writable fields are reported here; a failed activity projection must
+        // not turn an already committed edit into a failed response. Contention on
+        // this post-commit readback must not tell callers to retry the committed edit.
+        let after = self
+            .pipelines
+            .read_stored_rows(view.clone(), &rows)
+            .await
+            .map_err(|error| match error {
+                PipelineError::Crm(CrmError::Contended) => PipelineError::Storage(
+                    rootcause::report!("pipeline readback contended after committed update"),
+                ),
+                other => other,
+            })?;
         let references: Vec<&StorageRow> = after.iter().collect();
         let records = self.records(&view, &references).await?;
         let updated = rows
@@ -1633,7 +1688,17 @@ where
         let view = receipt.clone().try_into_requirement::<ViewAccessLevel>()?;
         let overview = self.overview(&view).await?;
         let table = overview.pipeline.pipeline.table_id;
+        let removed_fields = edit
+            .remove_fields
+            .iter()
+            .map(|name| overview.field(name).map(|field| field.id))
+            .collect::<Result<HashSet<_>, _>>()?;
         let mut ops = Vec::new();
+        // Apply the copied query before schema edits clean deleted field and
+        // option references, so this update cannot restore those references.
+        if let Some(sort) = &edit.view_sort {
+            ops.push(ops::sort_view(&overview, sort, &removed_fields)?);
+        }
         for (from, to) in &edit.rename_fields {
             let field = overview.field(from)?;
             ops.push(DatabaseOp::Column {
@@ -1690,7 +1755,8 @@ where
         }
         if ops.is_empty() && edit.name.is_none() && edit.sharing.is_none() {
             return Err(WorkflowError::Invalid(
-                "Nothing to change: give a new name, sharing, or field changes.".into(),
+                "Nothing to change: give a new name, sharing, field changes, or a saved-view sort."
+                    .into(),
             ));
         }
         // Refuse a sharing change before writing anything else, so a refusal
@@ -1711,8 +1777,13 @@ where
             None => None,
         };
         if !ops.is_empty() {
-            self.apply(receipt.clone(), viewer, OpBatch::from(ops))
-                .await?;
+            let mut batch = OpBatch::from(ops);
+            // A sort replaces the query we read. Refuse a concurrent change
+            // rather than restoring an old filter over the other editor's work.
+            if edit.view_sort.is_some() {
+                batch.base_versions.insert(table, overview.version);
+            }
+            self.apply(receipt.clone(), viewer, batch).await?;
         }
         if let Some(name) = edit.name {
             self.pipelines.rename(receipt, name).await?;

@@ -61,10 +61,20 @@ impl<E: SoupEntityEdges> InitiativeMutationRoot<E> {
     ) -> async_graphql::Result<GraphqlSoupInitiative<E>> {
         let user = require_authenticated_user(ctx)?;
         let id = parse_id(initiative_id, "initiativeId")?;
+        let request: project_core::models::UpdateInitiativeRequest = input.try_into()?;
+        // A public link outlasts an account manager's access and reaches
+        // anybody.
+        if request
+            .share_permission
+            .as_ref()
+            .is_some_and(|share| share.opens_public_link())
+        {
+            refuse_account_manager(ctx)?;
+        }
         let detail = ctx
             .data::<InitiativeGraphqlContext>()?
             .0
-            .update(user.clone(), id, input.into())
+            .update(user.clone(), id, request)
             .await
             .map_err(graphql_error)?;
         load_from_soup(
@@ -93,13 +103,33 @@ impl<E: SoupEntityEdges> InitiativeMutationRoot<E> {
         Ok(ID(id.to_string()))
     }
 
-    /// Delete an initiative after its owner capability has been verified.
+    /// Idempotently ensure a backing Drive folder exists for an initiative the viewer
+    /// can see, returning its folder id.
+    async fn ensure_initiative_folder(
+        &self,
+        ctx: &Context<'_>,
+        initiative_id: ID,
+    ) -> async_graphql::Result<ID> {
+        let user = require_authenticated_user(ctx)?;
+        let id = parse_id(initiative_id, "initiativeId")?;
+        let folder_id = ctx
+            .data::<InitiativeGraphqlContext>()?
+            .0
+            .ensure_folder(user, id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(ID(folder_id.to_string()))
+    }
+
+    /// Delete an initiative after its owner capability has been verified. The
+    /// delete purges it, so an account manager may not.
     async fn delete_initiative(
         &self,
         ctx: &Context<'_>,
         initiative_id: ID,
     ) -> async_graphql::Result<bool> {
         let user = require_authenticated_user(ctx)?;
+        refuse_account_manager(ctx)?;
         let id = parse_id(initiative_id, "initiativeId")?;
         ctx.data::<InitiativeGraphqlContext>()?
             .0
@@ -108,4 +138,18 @@ impl<E: SoupEntityEdges> InitiativeMutationRoot<E> {
             .map_err(graphql_error)?;
         Ok(true)
     }
+}
+
+/// Refuses the request when an account manager's credential sent it, as the
+/// mounting adapter records on the entity mutation actor.
+fn refuse_account_manager(ctx: &Context<'_>) -> async_graphql::Result<()> {
+    if ctx
+        .data_opt::<entity_mutation_core::EntityMutationActor>()
+        .is_some_and(|actor| actor.account_manager)
+    {
+        return Err(async_graphql::Error::new(
+            "An account manager cannot do this for the account: it would outlast the manager's access or can't be undone. Ask the account holder to do it.",
+        ));
+    }
+    Ok(())
 }

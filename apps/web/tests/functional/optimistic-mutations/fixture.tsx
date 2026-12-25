@@ -1,9 +1,10 @@
+import '../../../src/index.css';
+import { RecordSearch } from '@app/features/crm/components/record-search';
 import { AnalyticsContextProvider } from '@app/lib/analytics/analytics-context';
 import { PosthogProvider } from '@app/lib/analytics/posthog';
 import { crmSnapshotAuthorization } from '@app/lib/urql-solid/authorization';
 import { createUrqlQuery } from '@app/lib/urql-solid/create-urql-query';
 import { useSyncLoginCookie } from '@app/routes/use-sync-login-cookie';
-import { disableBrowserTursoCache } from '@core/constant/featureFlags';
 import { UserContextProvider } from '@core/context/user';
 import { fireAndForget } from '@core/util/fireAndForget';
 import { normalizedCacheResultMetadata } from '@graphql-cache/exchange/normalized-cache-exchange';
@@ -16,8 +17,8 @@ import { useInFlightEntityPropertyOptions } from '@queries/properties/in-flight-
 import { buildGraphqlEntitySoupInput } from '@queries/soup/graphql/entity-input';
 import { createGraphqlGroupedSoupItemsQuery } from '@queries/soup/graphql/grouped-items';
 import { createGraphqlSoupItemsQuery } from '@queries/soup/graphql/items';
+import { installCacheSessionHost } from '@service-storage/cache-session-host';
 import { crmAccessAuthority } from '@service-storage/crm-access-authority';
-import { installCrmCacheHost } from '@service-storage/crm-access-cache';
 import {
   EntityPropertiesDocument,
   RenameEntitiesDocument,
@@ -69,8 +70,7 @@ const RenameTitleDocument = gql`
   }
 `;
 
-const mode = new URLSearchParams(location.search).get('cache') ?? 'cached';
-disableBrowserTursoCache.override = mode === 'disabled';
+// `?cache=disabled`: the spec serves `disable-browser-turso-cache` on.
 
 type Snapshot = {
   detail: string[];
@@ -91,6 +91,8 @@ let read: () => Snapshot;
 type ReadResult = Pick<OperationResult, 'extensions'>;
 let refetch: () => Promise<ReadResult>;
 let pendingRead: Promise<ReadResult> | undefined;
+
+const [showLogoPicker, setShowLogoPicker] = createSignal(false);
 
 function Readers() {
   // This isolated page must run the route root's real authenticated-session
@@ -316,6 +318,31 @@ const dispose = render(
           <UserContextProvider>
             <TagSetsProvider tagSets={() => tagSets}>
               <Readers />
+              <Show when={showLogoPicker()}>
+                <RecordSearch
+                  recordType="company"
+                  loading={false}
+                  options={[
+                    {
+                      id: '00000000-0000-4000-8000-000000000071',
+                      name: 'Logo company',
+                      detail: 'logo.example',
+                    },
+                    {
+                      id: '00000000-0000-4000-8000-000000000072',
+                      name: 'Outline company',
+                      detail: 'outline.example',
+                    },
+                    {
+                      id: '00000000-0000-4000-8000-000000000073',
+                      name: 'Failed company',
+                      detail: 'failed.example',
+                    },
+                  ]}
+                  onPick={() => {}}
+                  onCreate={() => {}}
+                />
+              </Show>
             </TagSetsProvider>
           </UserContextProvider>
         </QueryClientProvider>
@@ -326,6 +353,7 @@ const dispose = render(
 );
 
 const api = {
+  showLogoPicker: () => setShowLogoPicker(true),
   read: () => read(),
   trace: () => trace,
   clearTrace: () => {
@@ -405,7 +433,7 @@ const api = {
     const host = getGraphqlCacheHost();
     // Match production fallback ordering: detach authority before disposing the
     // host, then let the real controller verify fresh network-only access.
-    installCrmCacheHost(undefined);
+    installCacheSessionHost(undefined);
     host?.dispose();
   },
   hasCache: () => !!getGraphqlCacheHost(),

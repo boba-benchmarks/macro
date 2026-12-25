@@ -17,8 +17,8 @@ replace it later.
 ```mermaid
 flowchart LR
   A[agent: SDK, MCP code mode, starter-agent mailbox capability] -- agent's own credential --> R[/email/agent-mailbox/]
-  T[authentication_service: agent removed or account deleted] -- internal key --> I[/internal/agent-mailboxes/user/agent/]
-  O[authentication_service team_agents: team admin reads, after its admin check] -- internal key, GET only --> I
+  T[authentication_service: agent created, removed or account deleted] -- mTLS gRPC --> I[email_service_rpc AgentMailboxes]
+  O[team admin reads, after their admin check] -- mTLS gRPC, reads only --> I
   R --> S[AgentMailboxService]
   I --> S
   S --> P[(agent_mailboxes, agent_mailbox_sends, agent_mailbox_messages)]
@@ -29,26 +29,25 @@ flowchart LR
 | --- | --- |
 | Domain service, port, models | `crates/ai/teammates/agent_mailbox/core` |
 | Provider adapter, Postgres | `crates/ai/teammates/agent_mailbox/outbound` |
-| Routes and wire bodies | `crates/ai/teammates/agent_mailbox/inbound` (`src/wire.rs`) |
+| Routes and wire bodies | `crates/ai/teammates/agent_mailbox/inbound` (`src/wire.rs`; the internal gRPC API in `src/rpc.rs`, over `crates/clients/services/email_service_rpc`) |
 | Host | `services/email_service` (`composition/agent_mailboxes.rs`) |
 | Release callers | `services/authentication_service` (`outbound/agent_mailboxes.rs`): `team_agents` removal and account deletion |
-| Read-only callers | `team_agents_outbound::email_service_mail`, for the admins of the agent's team: authentication_service's `/team_agents/{agent}/mailbox` routes, and DSS's GraphQL `GraphqlUser.teamAgentMailbox` / `teamAgentMailMessage`, which list the index (`/index`) and read a message's HTML from the provider only when asked; never makes a mailbox |
+| Read-only callers | `team_agents_outbound::email_service_mail`, for the admins of the agent's team: authentication_service's `/team_agents/{agent}/mailbox` routes, DSS's GraphQL `GraphqlUser.teamAgentMailbox` / `teamAgentMailMessage` and the harness's operator commands, which list the index (`ListIndexed`) and read a message's HTML from the provider only when asked; never makes a mailbox |
 | Fake provider | `crates/testing/agent_mailbox_fake_vendor`, run by `xtask_local` on keyless stacks |
 | Channel card snapshots | `crates/ai/teammates/agent_mailbox/core/src/snapshots.rs`, table `agent_mail_snapshots`: the agent's `POST /email/agent-mailbox/me/snapshots` stores a capped snapshot (subject, from, to, date, a 280-character excerpt, attachment count) read from its own mailbox; channel participants read it at `GET /email/agent-mailbox/snapshots/{snapshotId}` |
 
 ## Decisions
 
 - **Made at creation.** Every agent teammate has its mailbox from its
-  invite: team_agents asks email_service for it (`PUT
-  /internal/agent-mailboxes/user/{user_id}`) beside the join and purchase,
+  invite: team_agents asks email_service for it (`AgentMailboxes.Provision`
+  over the internal gRPC API) beside the join and purchase,
   never failing the invite. email_service's reconciler (every 30 seconds)
   makes it for any seated agent still without one: a failed attempt, the
   provider account's mailbox cap, or an agent from before mailboxes were made
   at creation. A failure is recorded with its reason
   (`agent_mailbox_provisioning`: `mailbox_limit`, `provider_unavailable`,
   `rejected`, `key_refused`, `teammates_off`, `internal`) and retried from 30
-  seconds to an hour apart; its team admins read where it stands from `GET
-  /internal/agent-mailboxes/user/{user_id}` (`ready` with the address,
+  seconds to an hour apart; its team admins read where it stands from `AgentMailboxes.GetMailbox` (`ready` with the address,
   `pending`, or `failed` with the reason and the next try), and each attempt
   counts on `agent_mailbox.provisions` by outcome. The agent's own first call
   still makes it if nothing has. Only a seated agent teammate
@@ -317,10 +316,19 @@ and the fake vendor registers its own webhook to the stack.
 Registering is done once per environment, since only the answer that creates
 a webhook shows its signing secret:
 
-1. `tooling/scripts/register-deadsimple-webhook.sh <dev|prod>` creates the
-   webhook, delivering, and prints the secret once (run again, it reports the
-   webhook and turns it back on if it was off).
-2. Put the secret in Doppler `email-service` (`dev` or `prd`) as
+1. Run `tooling/scripts/register-deadsimple-webhook.sh <dev|prod> [--yes] [--json]`
+   with an authenticated Doppler CLI. The command loads the provider key from
+   `email-service` in the selected config (`dev` or `prd`) and uses that
+   deployment's email service URL. It requires the canonical Doppler API
+   with TLS verification and checks the project and config reported in the
+   credential response. Production requires terminal confirmation or
+   explicit `--yes`. Refusal exits with status 3.
+2. Read the webhook result on stdout. A newly created webhook includes its
+   one-time signing secret. A rerun reports the existing webhook and
+   reactivates deliveries if they were off. `--json` emits one object with
+   `webhook_id`, `url`, and `status` (`created`, `delivering`, or
+   `turned_back_on`). It includes `signing_secret` only on creation.
+3. Put the secret in Doppler `email-service` (`dev` or `prd`) as
    `DEADSIMPLE_WEBHOOK_SECRET`, never anywhere else. email_service fails to
    start without it.
 

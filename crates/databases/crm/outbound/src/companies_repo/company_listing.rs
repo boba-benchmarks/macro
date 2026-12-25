@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::CompaniesRepositoryImpl;
 use crm_core::{
-    companies_repo::CrmCompanySoupCursor,
+    companies_repo::{CrmCompanyHiddenFilter, CrmCompanySoupCursor},
     model::{CrmCompany, CrmCompanyForSoup, CrmDomain, CrmError},
 };
 
@@ -16,6 +16,7 @@ pub(super) struct CompanySoupRow {
     pub(super) company_team_id: Uuid,
     pub(super) company_email_sync: bool,
     pub(super) company_hidden: bool,
+    pub(super) company_private: bool,
     pub(super) company_created_at: DateTime<Utc>,
     pub(super) company_updated_at: DateTime<Utc>,
     pub(super) domain_id: Option<Uuid>,
@@ -23,12 +24,16 @@ pub(super) struct CompanySoupRow {
     pub(super) domain_created_at: Option<DateTime<Utc>>,
     pub(super) display_name: Option<String>,
     pub(super) dir_description: Option<String>,
+    pub(super) dir_icon_url: Option<String>,
+    pub(super) custom_logo_file_id: Option<Uuid>,
     pub(super) viewed_at: Option<DateTime<Utc>>,
 }
 
 /// The first row of each company carries the primary domain's directory
 /// metadata; the rest only add to its domains.
-pub(super) fn fold_company_soup_rows(rows: Vec<CompanySoupRow>) -> Vec<CrmCompanyForSoup> {
+pub(super) fn fold_company_soup_rows(
+    rows: Vec<CompanySoupRow>,
+) -> Result<Vec<CrmCompanyForSoup>, CrmError> {
     let mut result: Vec<CrmCompanyForSoup> = Vec::new();
     for row in rows {
         let company_id = row.company_id;
@@ -45,7 +50,10 @@ pub(super) fn fold_company_soup_rows(rows: Vec<CompanySoupRow>) -> Vec<CrmCompan
                 },
                 name: row.display_name,
                 description: row.dir_description,
+                icon_url: super::company_logo_url(row.custom_logo_file_id, row.dir_icon_url)?,
+                custom_logo_file_id: row.custom_logo_file_id,
                 viewed_at: row.viewed_at,
+                private: row.company_private,
             });
         }
         // LEFT JOIN gives an all-NULL domain row for companies with
@@ -64,7 +72,7 @@ pub(super) fn fold_company_soup_rows(rows: Vec<CompanySoupRow>) -> Vec<CrmCompan
             });
         }
     }
-    result
+    Ok(result)
 }
 
 impl CompaniesRepositoryImpl {
@@ -75,8 +83,9 @@ impl CompaniesRepositoryImpl {
         &self,
         team_id: &Uuid,
         user_id: &str,
+        actor: Option<&str>,
         company_ids: &[Uuid],
-        hidden: Option<bool>,
+        hidden: CrmCompanyHiddenFilter,
         search: Option<&str>,
         ascending: bool,
         cursor: Option<CrmCompanySoupCursor>,
@@ -85,6 +94,7 @@ impl CompaniesRepositoryImpl {
         let cursor_ts = cursor.as_ref().map(|c| c.last_sort_ts);
         let cursor_id = cursor.as_ref().map(|c| c.last_id.to_string());
         let cursor_name = cursor.and_then(|c| c.last_name);
+        let hidden_param = hidden.as_sql_param();
         // The name of every candidate is read before the page is cut, so the
         // read grows with the team.
         let mut tx = self
@@ -103,12 +113,13 @@ impl CompaniesRepositoryImpl {
             company_ids,
             limit,
             ascending,
-            hidden,
+            hidden_param,
             cursor_ts,
             cursor_id,
             cursor_name,
             user_id,
             search,
+            actor,
         )
         .fetch_all(&mut *tx)
         .await
@@ -117,6 +128,6 @@ impl CompaniesRepositoryImpl {
             .await
             .map_err(|e| CrmError::StorageLayerError(e.into()))?;
 
-        Ok(fold_company_soup_rows(rows))
+        fold_company_soup_rows(rows)
     }
 }

@@ -17,7 +17,7 @@ export const tasksTabSearch = {
       .uuid()
       .transform((id) => id.toLowerCase())
       .optional(),
-    layout: z.enum(['list', 'board', 'gantt']).optional(),
+    layout: z.enum(['list', 'board', 'gantt', 'tree']).optional(),
     sort: z
       .enum([
         'updated_at',
@@ -93,6 +93,15 @@ export const tasksTabSearch = {
 };
 
 export const tasksTabSearchCodec = createSearchParamsCodec(tasksTabSearch);
+
+/** The route search that opens Tasks on `tab`, clearing any saved project view. */
+export const tasksTabSearchUpdate = (tab: TasksTab) => ({
+  [tasksTabSearch.namespace]: tasksTabSearchCodec.serialize({
+    ...tasksTabSearch.defaults,
+    tab,
+  }),
+  projects: {},
+});
 
 export type TasksTabSearchParams = z.infer<typeof tasksTabSearch.schema>;
 

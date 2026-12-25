@@ -2,7 +2,7 @@
 
 import { client } from './client.gen.js';
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client/index.js';
-import type { AddEntityPropertyOptionData, AddEntityPropertyOptionErrors, AddEntityPropertyOptionResponses, AddPropertyOptionData, AddPropertyOptionErrors, AddPropertyOptionResponses, BulkUpdateEntitiesPropertyOptionsData, BulkUpdateEntitiesPropertyOptionsErrors, BulkUpdateEntitiesPropertyOptionsResponses, BulkUpdateEntityPropertyOptionsData, BulkUpdateEntityPropertyOptionsErrors, BulkUpdateEntityPropertyOptionsResponses, CreatePropertyDefinitionData, CreatePropertyDefinitionErrors, CreatePropertyDefinitionResponses, DeleteEntityPropertyData, DeleteEntityPropertyErrors, DeleteEntityPropertyResponses, DeletePropertyDefinitionData, DeletePropertyDefinitionErrors, DeletePropertyDefinitionResponses, DeletePropertyOptionData, DeletePropertyOptionErrors, DeletePropertyOptionResponses, EnsureTagSetData, EnsureTagSetErrors, EnsureTagSetResponses, GetBulkEntityPropertiesData, GetBulkEntityPropertiesErrors, GetBulkEntityPropertiesResponses, GetEntityPropertiesData, GetEntityPropertiesErrors, GetEntityPropertiesResponses, GetPropertyDefinitionData, GetPropertyDefinitionErrors, GetPropertyDefinitionResponses, GetPropertyOptionsData, GetPropertyOptionsErrors, GetPropertyOptionsResponses, ListPropertiesData, ListPropertiesErrors, ListPropertiesResponses, ListTagsData, ListTagsErrors, ListTagsResponses, MergeTagData, MergeTagErrors, MergeTagResponses, PromoteTagData, PromoteTagErrors, PromoteTagResponses, RemoveEntityPropertyOptionData, RemoveEntityPropertyOptionErrors, RemoveEntityPropertyOptionResponses, SetEntityPropertyData, SetEntityPropertyErrors, SetEntityPropertyResponses, UpdatePropertyOptionData, UpdatePropertyOptionErrors, UpdatePropertyOptionResponses } from './types.gen.js';
+import type { AddEntityPropertyOptionData, AddEntityPropertyOptionErrors, AddEntityPropertyOptionResponses, AddPropertyOptionData, AddPropertyOptionErrors, AddPropertyOptionResponses, ArchiveStatusOptionData, ArchiveStatusOptionErrors, ArchiveStatusOptionResponses, BulkUpdateEntitiesPropertyOptionsData, BulkUpdateEntitiesPropertyOptionsErrors, BulkUpdateEntitiesPropertyOptionsResponses, BulkUpdateEntityPropertyOptionsData, BulkUpdateEntityPropertyOptionsErrors, BulkUpdateEntityPropertyOptionsResponses, CreatePropertyDefinitionData, CreatePropertyDefinitionErrors, CreatePropertyDefinitionResponses, CreateStatusOptionData, CreateStatusOptionErrors, CreateStatusOptionResponses, DeleteEntityPropertyData, DeleteEntityPropertyErrors, DeleteEntityPropertyResponses, DeletePropertyDefinitionData, DeletePropertyDefinitionErrors, DeletePropertyDefinitionResponses, DeletePropertyOptionData, DeletePropertyOptionErrors, DeletePropertyOptionResponses, EnsureTagSetData, EnsureTagSetErrors, EnsureTagSetResponses, GetBulkEntityPropertiesData, GetBulkEntityPropertiesErrors, GetBulkEntityPropertiesResponses, GetEntityPropertiesData, GetEntityPropertiesErrors, GetEntityPropertiesResponses, GetPropertyDefinitionData, GetPropertyDefinitionErrors, GetPropertyDefinitionResponses, GetPropertyOptionsData, GetPropertyOptionsErrors, GetPropertyOptionsResponses, GetTaskSettingsData, GetTaskSettingsErrors, GetTaskSettingsResponses, ListPropertiesData, ListPropertiesErrors, ListPropertiesResponses, ListTagsData, ListTagsErrors, ListTagsResponses, MergeTagData, MergeTagErrors, MergeTagResponses, PatchTaskSettingsData, PatchTaskSettingsErrors, PatchTaskSettingsResponses, PromoteTagData, PromoteTagErrors, PromoteTagResponses, RemoveEntityPropertyOptionData, RemoveEntityPropertyOptionErrors, RemoveEntityPropertyOptionResponses, ReorderStatusOptionsData, ReorderStatusOptionsErrors, ReorderStatusOptionsResponses, SetEntityPropertyData, SetEntityPropertyErrors, SetEntityPropertyResponses, UpdatePropertyOptionData, UpdatePropertyOptionErrors, UpdatePropertyOptionResponses, UpdateStatusOptionData, UpdateStatusOptionErrors, UpdateStatusOptionResponses } from './types.gen.js';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -249,6 +249,61 @@ export class Sdk extends HeyApiClient {
     }
 
     /**
+     * Add a status to the caller's catalog or their team's.
+     */
+    public createStatusOption<ThrowOnError extends boolean = false>(options: Options<CreateStatusOptionData, ThrowOnError>): RequestResult<CreateStatusOptionResponses, CreateStatusOptionErrors, ThrowOnError> {
+        return (options.client ?? this.client).post<CreateStatusOptionResponses, CreateStatusOptionErrors, ThrowOnError>({
+            url: '/properties/status_options',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+
+    /**
+     * Set the order of a catalog's statuses.
+     */
+    public reorderStatusOptions<ThrowOnError extends boolean = false>(options: Options<ReorderStatusOptionsData, ThrowOnError>): RequestResult<ReorderStatusOptionsResponses, ReorderStatusOptionsErrors, ThrowOnError> {
+        return (options.client ?? this.client).put<ReorderStatusOptionsResponses, ReorderStatusOptionsErrors, ThrowOnError>({
+            url: '/properties/status_options/order',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+
+    /**
+     * Rename or recolor a status.
+     *
+     * Editing a built-in status edits the catalog's copy of it, copying every
+     * built-in into the catalog on its first such edit.
+     */
+    public updateStatusOption<ThrowOnError extends boolean = false>(options: Options<UpdateStatusOptionData, ThrowOnError>): RequestResult<UpdateStatusOptionResponses, UpdateStatusOptionErrors, ThrowOnError> {
+        return (options.client ?? this.client).patch<UpdateStatusOptionResponses, UpdateStatusOptionErrors, ThrowOnError>({
+            url: '/properties/status_options/{option_id}',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+
+    /**
+     * Archive a status: tasks keep it, pickers stop offering it.
+     *
+     * Archiving a built-in status archives the catalog's copy of it, as an
+     * edit does.
+     */
+    public archiveStatusOption<ThrowOnError extends boolean = false>(options: Options<ArchiveStatusOptionData, ThrowOnError>): RequestResult<ArchiveStatusOptionResponses, ArchiveStatusOptionErrors, ThrowOnError> {
+        return (options.client ?? this.client).post<ArchiveStatusOptionResponses, ArchiveStatusOptionErrors, ThrowOnError>({ url: '/properties/status_options/{option_id}/archive', ...options });
+    }
+
+    /**
      * List the caller's tag sets: their personal set, plus their team's set when on a team.
      * Pure read - a scope with no provisioned definition yet returns an empty set.
      */
@@ -302,6 +357,27 @@ export class Sdk extends HeyApiClient {
     public promoteTag<ThrowOnError extends boolean = false>(options: Options<PromoteTagData, ThrowOnError>): RequestResult<PromoteTagResponses, PromoteTagErrors, ThrowOnError> {
         return (options.client ?? this.client).post<PromoteTagResponses, PromoteTagErrors, ThrowOnError>({
             url: '/properties/tags/promote',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
+        });
+    }
+
+    /**
+     * Read the authenticated user's personal and current-team completion policies.
+     */
+    public getTaskSettings<ThrowOnError extends boolean = false>(options?: Options<GetTaskSettingsData, ThrowOnError>): RequestResult<GetTaskSettingsResponses, GetTaskSettingsErrors, ThrowOnError> {
+        return (options?.client ?? this.client).get<GetTaskSettingsResponses, GetTaskSettingsErrors, ThrowOnError>({ url: '/properties/task_settings', ...options });
+    }
+
+    /**
+     * Update the selected policy after domain authorization and scope checks.
+     */
+    public patchTaskSettings<ThrowOnError extends boolean = false>(options: Options<PatchTaskSettingsData, ThrowOnError>): RequestResult<PatchTaskSettingsResponses, PatchTaskSettingsErrors, ThrowOnError> {
+        return (options.client ?? this.client).patch<PatchTaskSettingsResponses, PatchTaskSettingsErrors, ThrowOnError>({
+            url: '/properties/task_settings',
             ...options,
             headers: {
                 'Content-Type': 'application/json',

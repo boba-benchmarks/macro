@@ -94,7 +94,7 @@ boundary needs Namespace's restriction of cache updates to `main`.
 A run by hand on a branch (`gh workflow run main_tests.yml --ref <branch>`)
 tests everything on that branch and posts nothing; use it before merging a
 change you expect to break the suites, as you would run them locally. It
-uses the pull requests' caches (`sccache-ci`, `web-ci`), not `main`'s.
+uses the pull requests' caches (`rust-ci`, `web-ci`), not `main`'s.
 
 ### When main tests fail
 
@@ -106,7 +106,11 @@ that failed with their step, and the test cases the JUnit reports name
 (artifacts `main-tests-report-*`: the Vitest shards and each nextest run,
 including the Deno and OpenSearch ones). The functional and browser suites
 write no JUnit report, and a job that failed before its tests ran has none:
-the message then names only the job and step.
+the message then names only the job and step. A failure stops nothing behind
+it: nextest runs every workspace test, the Deno and OpenSearch runs follow a
+failed workspace run, and the browser suites after the sign-up suite run
+when an earlier one fails. The run shows every failure; the message names
+each failed job's first failed step and the first eight failed tests.
 
 1. Open the run and the failed job's log.
 2. Run the failing test locally: `bun run test <file>` in `apps/web`,

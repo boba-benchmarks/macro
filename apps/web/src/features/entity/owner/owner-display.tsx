@@ -7,7 +7,7 @@ import { firstPartyBotName } from '@queries/bots/first-party-bot-name';
 import { useBotProfile } from '@queries/bots/profiles';
 import { queryReadyGate } from '@queries/gate';
 import { useUserTeamsQuery } from '@queries/team/teams';
-import { Avatar, cn } from '@ui';
+import { Avatar, type AvatarSize, cn, Tooltip } from '@ui';
 import { type JSX, Match, type ParentProps, Show, Switch } from 'solid-js';
 import { botOwnerName, type Owner, parseOwner } from './owner';
 
@@ -17,6 +17,7 @@ function IconAndName(
     title?: string;
     textOnly?: boolean;
     iconOnly?: boolean;
+    nameTooltip?: boolean;
   }>
 ): JSX.Element {
   return (
@@ -26,11 +27,35 @@ function IconAndName(
     >
       <Show when={!props.textOnly}>{props.children}</Show>
       <Show when={props.name !== undefined}>
-        <span class={props.iconOnly ? 'sr-only' : 'truncate'}>
-          {props.name}
-        </span>
+        <Show
+          when={props.nameTooltip && !props.iconOnly}
+          fallback={
+            <span class={props.iconOnly ? 'sr-only' : 'truncate'}>
+              {props.name}
+            </span>
+          }
+        >
+          <CutNameTooltip name={props.name ?? ''} />
+        </Show>
       </Show>
     </span>
+  );
+}
+
+/** A name that shows all of itself in a tooltip when it is cut short. */
+function CutNameTooltip(props: { name: string }): JSX.Element {
+  let name!: HTMLSpanElement;
+  return (
+    <Tooltip.Root measureTarget={() => name}>
+      <Tooltip.Trigger as="span" ref={name} class="truncate">
+        {props.name}
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content>
+          <span class="min-w-0 wrap-anywhere">{props.name}</span>
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }
 
@@ -38,6 +63,8 @@ function TeamBadge(props: {
   name: string;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   return (
@@ -46,8 +73,15 @@ function TeamBadge(props: {
       title={props.name}
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
     >
-      <UsersThreeIcon class={cn('size-4 shrink-0', props.iconClass)} />
+      <UsersThreeIcon
+        class={cn(
+          props.iconSize === 'md' ? 'size-6' : 'size-4',
+          'shrink-0',
+          props.iconClass
+        )}
+      />
     </IconAndName>
   );
 }
@@ -69,6 +103,8 @@ function UserOwner(props: {
   userAvatarOnly?: boolean;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   const userId = useUserId();
@@ -81,10 +117,11 @@ function UserOwner(props: {
       name={props.userAvatarOnly ? undefined : name()}
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
     >
       <UserIcon
         id={props.id}
-        size="sm"
+        size={props.iconSize ?? 'sm'}
         class={props.iconClass}
         suppressClick={props.suppressClick}
         showTooltip={props.showTooltip}
@@ -99,6 +136,8 @@ function BotFace(props: {
   avatarUrl?: string;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   return (
@@ -106,11 +145,12 @@ function BotFace(props: {
       name={props.name}
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
     >
       <UserIcon
         id={props.principal}
         photoUrl={props.avatarUrl}
-        size="sm"
+        size={props.iconSize ?? 'sm'}
         class={props.iconClass}
       />
     </IconAndName>
@@ -121,6 +161,8 @@ function ProfileBot(props: {
   botId: string;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   const profile = useBotProfile(() => props.botId);
@@ -137,6 +179,8 @@ function ProfileBot(props: {
       avatarUrl={settled()?.avatarUrl}
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
+      iconSize={props.iconSize}
       iconClass={props.iconClass}
     />
   );
@@ -146,6 +190,8 @@ function BotOwner(props: {
   botId: string;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   const firstParty = () => firstPartyBotName(props.botId);
@@ -157,6 +203,8 @@ function BotOwner(props: {
           botId={props.botId}
           textOnly={props.textOnly}
           iconOnly={props.iconOnly}
+          nameTooltip={props.nameTooltip}
+          iconSize={props.iconSize}
           iconClass={props.iconClass}
         />
       }
@@ -167,6 +215,8 @@ function BotOwner(props: {
           name={name()}
           textOnly={props.textOnly}
           iconOnly={props.iconOnly}
+          nameTooltip={props.nameTooltip}
+          iconSize={props.iconSize}
           iconClass={props.iconClass}
         />
       )}
@@ -178,6 +228,8 @@ function TeamOwner(props: {
   teamId: string;
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   const teams = useUserTeamsQuery();
@@ -194,6 +246,8 @@ function TeamOwner(props: {
       name={name()}
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
+      iconSize={props.iconSize}
       iconClass={props.iconClass}
     />
   );
@@ -202,6 +256,8 @@ function TeamOwner(props: {
 function UnknownOwner(props: {
   textOnly?: boolean;
   iconOnly?: boolean;
+  nameTooltip?: boolean;
+  iconSize?: AvatarSize;
   iconClass?: string;
 }): JSX.Element {
   return (
@@ -209,8 +265,9 @@ function UnknownOwner(props: {
       name="Unknown"
       textOnly={props.textOnly}
       iconOnly={props.iconOnly}
+      nameTooltip={props.nameTooltip}
     >
-      <Avatar size="sm" class={props.iconClass}>
+      <Avatar size={props.iconSize ?? 'sm'} class={props.iconClass}>
         <Avatar.Fallback>?</Avatar.Fallback>
       </Avatar>
     </IconAndName>
@@ -233,6 +290,10 @@ export function OwnerLabel(props: {
   textOnly?: boolean;
   /** Show only the owner icon, retaining the name for assistive technology. */
   iconOnly?: boolean;
+  /** Show the whole name in a tooltip when the name is cut short. */
+  nameTooltip?: boolean;
+  /** Avatar size token; defaults to `sm` so fallback initials scale with the avatar. */
+  iconSize?: AvatarSize;
   /** Size or style the rendered icon without changing the label layout. */
   iconClass?: string;
 }): JSX.Element {
@@ -249,6 +310,8 @@ export function OwnerLabel(props: {
             userAvatarOnly={props.userAvatarOnly}
             textOnly={props.textOnly}
             iconOnly={props.iconOnly}
+            nameTooltip={props.nameTooltip}
+            iconSize={props.iconSize}
             iconClass={props.iconClass}
           />
         )}
@@ -259,6 +322,8 @@ export function OwnerLabel(props: {
             botId={bot().botId}
             textOnly={props.textOnly}
             iconOnly={props.iconOnly}
+            nameTooltip={props.nameTooltip}
+            iconSize={props.iconSize}
             iconClass={props.iconClass}
           />
         )}
@@ -269,6 +334,8 @@ export function OwnerLabel(props: {
             teamId={team().teamId}
             textOnly={props.textOnly}
             iconOnly={props.iconOnly}
+            nameTooltip={props.nameTooltip}
+            iconSize={props.iconSize}
             iconClass={props.iconClass}
           />
         )}
@@ -277,6 +344,8 @@ export function OwnerLabel(props: {
         <UnknownOwner
           textOnly={props.textOnly}
           iconOnly={props.iconOnly}
+          nameTooltip={props.nameTooltip}
+          iconSize={props.iconSize}
           iconClass={props.iconClass}
         />
       </Match>

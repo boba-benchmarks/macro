@@ -7,6 +7,7 @@ import { AgentSessionNamespace } from './entities/agent-sessions/namespace';
 import { AgentNamespace } from './entities/agents/namespace';
 import { AiNamespace } from './entities/ai/namespace';
 import { ApiKeyNamespace } from './entities/api-keys/namespace';
+import { ArtifactNamespace } from './entities/artifacts/namespace';
 import { AudioNamespace } from './entities/audio/namespace';
 import { BotsNamespace } from './entities/bots/namespace';
 import { CalendarNamespace } from './entities/calendar/namespace';
@@ -58,6 +59,7 @@ import { MacroEvents } from './events/receiver';
 import { MacroClient } from './utils/client';
 
 export type {
+  AccountManagerScope,
   AppearanceColor,
   AppearanceIcon,
   EntityAppearance,
@@ -65,16 +67,27 @@ export type {
   TemplateDates,
 } from '../generated/storage/types.gen';
 export type { MacroOpts } from './config';
-export type { AccountManagerGrant } from './entities/account-managers/grant';
+export {
+  ACCOUNT_MANAGER_SCOPES,
+  type AccountManagerGrant,
+} from './entities/account-managers/grant';
 export type {
   ActivityAction,
   ActivityEvent,
   ActivityRange,
 } from './entities/activity/namespace';
-export type { AgentSession } from './entities/agent-sessions/agent-session';
+export type {
+  AgentSession,
+  CreateManagedSessionOptions,
+  SessionPullRequest,
+} from './entities/agent-sessions/agent-session';
 export { CodeExecution } from './entities/agent-sessions/code-execution';
 export type { QueuedAction } from './entities/agent-sessions/queued-action';
 export type {
+  AiFeature,
+  AiUsageLedgerEntry,
+  AiUsageLedgerOptions,
+  AiUsagePrice,
   DecisionRequest,
   DecisionResponse,
   StructuredCompletionRequest,
@@ -82,8 +95,23 @@ export type {
 } from './entities/ai/namespace';
 export type { Booking } from './entities/calendar/booking';
 export type { BookingLink } from './entities/calendar/booking-link';
+export type {
+  BookingInsightsQuery,
+  BookingLinkListing,
+  BookingScope,
+} from './entities/calendar/booking-namespace';
 export type { Calendar } from './entities/calendar/calendar';
-export type { CalendarEvent } from './entities/calendar/event';
+export type {
+  CalendarEvent,
+  DeleteEventOptions,
+  InviteGuestsOptions,
+  RsvpEventOptions,
+  UpdateEventOptions,
+} from './entities/calendar/event';
+export type {
+  ConfirmedEventOptions,
+  CreateEventOptions,
+} from './entities/calendar/namespace';
 export type { CalendarReplacement } from './entities/calendar/replacement';
 export { CallRecord } from './entities/calls/call-record';
 export { CallConnection, type JoinOptions } from './entities/calls/connection';
@@ -108,14 +136,20 @@ export { ConnectedAppNamespace } from './entities/connected-apps/namespace';
 export type { Company } from './entities/crm/company';
 export type { Contact } from './entities/crm/contact';
 export type {
+  CrmEmailCorrespondent,
+  CrmEmailCorrespondentDomain,
+  CrmEmailCorrespondentGroup,
+  CrmEmailCorrespondents,
   CrmEmailPolicy,
   CrmEmailPolicyHistoryEvent,
   CrmEmailPolicyResult,
   CrmEmailPolicyToken,
   CrmEmailPolicyWriteOptions,
+  CrmEmailPrivacyMailbox,
   CrmEmailPrivacySettings,
   CrmEmailRuleValidation,
   CrmExcludedEmailThread,
+  CrmSharedInboxPrivacy,
 } from './entities/crm-email-privacy/email-privacy';
 export {
   type CrmEmailPreviewState,
@@ -130,6 +164,9 @@ export type {
   CrmEmailRuleSet,
 } from './entities/crm-email-privacy/email-rules';
 export {
+  type CrmDeletion,
+  type CrmDeletionOutcome,
+  type CrmDeletionPreview,
   type CrmMailboxRemoval,
   type CrmMailboxRemovalOutcome,
   type CrmMailboxRemovalPreview,
@@ -140,6 +177,7 @@ export {
   type CrmTrashEntry,
   CrmTrashNamespace,
   CrmTrashRemoval,
+  type CrmTrashRestoreConflict,
   type CrmTrashRestoreOutcome,
 } from './entities/crm-mailbox-removal/mailbox-removal';
 export {
@@ -150,6 +188,7 @@ export {
   CrmMergeNamespace,
   type CrmMergeOutcome,
   type CrmMergePreview,
+  type CrmPeopleMerge,
 } from './entities/crm-merges/merges';
 export type { DatabaseColumn } from './entities/databases/column';
 export {
@@ -168,13 +207,24 @@ export type { DatabaseTable } from './entities/databases/table';
 export type { DatabaseView } from './entities/databases/view';
 export type { DatabaseWebhook } from './entities/databases/webhook';
 export type { Comment } from './entities/documents/comment';
-export type { Document } from './entities/documents/document';
+export type { CommentThread, Document } from './entities/documents/document';
+export type { PresentationCopy } from './entities/documents/office-files';
 export type { SystemSkill } from './entities/documents/system-skill';
 export type { EmailAttachment } from './entities/email/attachment';
 export type { Label } from './entities/email/label';
 export type { Link } from './entities/email/link';
-export type { EmailMessage } from './entities/email/message';
-export type { EmailThread } from './entities/email/thread';
+export type {
+  ConfirmedEmailOptions,
+  EmailMessage,
+  ForwardEmailOptions,
+  SentEmail,
+} from './entities/email/message';
+export type {
+  EmailReadReceipt,
+  EmailThread,
+  ReplyEmailOptions,
+} from './entities/email/thread';
+export type { Propertied, PropertyOptionDelta } from './entities/entity';
 export type { ForeignEntity } from './entities/foreign/foreign-entity';
 export {
   Form,
@@ -198,8 +248,21 @@ export {
 export { FormOption, FormQuestion } from './entities/forms/question';
 export { FormResponse } from './entities/forms/response';
 export { FormSection } from './entities/forms/section';
-export type { ImportEntry } from './entities/imports/entry';
-export type { DiscussionComment } from './entities/messages/discussion';
+export type { ImportEntry, ImportedItem } from './entities/imports/entry';
+export type {
+  NotionPageImport,
+  TrackedImport,
+} from './entities/imports/namespace';
+export type {
+  DiscussionComment,
+  DiscussionThread,
+} from './entities/messages/discussion';
+export type {
+  NotificationLink,
+  SendNotificationOptions,
+  SendNotificationResult,
+  SkippedNotificationRecipient,
+} from './entities/notifications/namespace';
 export type { Notification } from './entities/notifications/notification';
 export type { CapturedProjectTemplate } from './entities/project-templates/namespace';
 export {
@@ -219,9 +282,14 @@ export type {
   CreatedEntity,
   SpawnOptions,
 } from './entities/routines/namespace';
-export type { RoutineRun, RoutineTemplate } from './entities/routines/routine';
-export type { Task } from './entities/tasks/task';
-export type { Team } from './entities/teams/team';
+export type {
+  RoutineKnobOptions,
+  RoutineRun,
+  RoutineStepOptions,
+  RoutineTemplate,
+} from './entities/routines/routine';
+export type { SimilarTask, Task } from './entities/tasks/task';
+export type { Team, TeamMembership } from './entities/teams/team';
 export {
   AppLink,
   UiNamespace,
@@ -308,6 +376,9 @@ export class Macro<T extends MacroOpts = MacroOpts> {
   readonly entityMentions: EntityMentionNamespace;
 
   readonly agentSessions: AgentSessionNamespace;
+
+  /** HTML pages published as Macro items, with their version history. */
+  readonly artifacts: ArtifactNamespace;
 
   readonly ai: AiNamespace;
 
@@ -439,6 +510,7 @@ export class Macro<T extends MacroOpts = MacroOpts> {
     this.githubPullRequests = new GithubPullRequestNamespace(client);
     this.entityMentions = new EntityMentionNamespace(client);
     this.agentSessions = new AgentSessionNamespace(client);
+    this.artifacts = new ArtifactNamespace(client);
     this.ai = new AiNamespace(client);
     this.bots = new BotsNamespace(client);
     this.calendar = new CalendarNamespace(client);
@@ -503,6 +575,7 @@ export class Macro<T extends MacroOpts = MacroOpts> {
    *
    * @readonly
    * @mcp-exclude Returns a new SDK client, which an MCP result cannot carry.
+   * @agent-exclude Acting for another user is bot plumbing, not something an agent's program does.
    */
   requestedAs(user: User): Macro<T> {
     return new Macro({ ...this.opts, requestedAs: user.id });
@@ -582,8 +655,23 @@ export {
   type AgentOptions,
   type AgentPatch,
 } from './entities/agents/agent';
+export type {
+  ConversationDefault,
+  ConversationDefaults,
+} from './entities/agents/conversation-defaults';
 export type { CodingAgent } from './entities/agents/namespace';
 export { UserApiKey } from './entities/api-keys/api-key';
+export type { CreateUserApiKeyOptions } from './entities/api-keys/namespace';
+export {
+  Artifact,
+  type ArtifactFile,
+  type ArtifactFiles,
+  type ArtifactPageOptions,
+  type ArtifactPropDeclaration,
+  type ArtifactScene,
+  type ArtifactVersion,
+  type ArtifactVersionSummary,
+} from './entities/artifacts/artifact';
 export { StaticAudio } from './entities/audio/audio';
 export {
   AudioNamespace,
@@ -658,6 +746,7 @@ export {
 export type {
   DatabaseQueryOptions,
   DatabaseQueryResult,
+  DatabaseReadOptions,
   QueryColumn,
   QueryResultSet,
   QueryStatement,
@@ -688,7 +777,7 @@ export {
   type DocumentMarkdownWritten,
   type SetContentOptions,
 } from './entities/documents/markdown';
-export type { FileContent } from './entities/documents/namespace';
+export type { FileContent, SkillListing } from './entities/documents/namespace';
 export type {
   PresentationRender,
   PresentationRenderImage,
@@ -742,6 +831,7 @@ export type {
 } from './entities/initiatives/namespace';
 export {
   MeNamespace,
+  type UpdateAgentProfileOptions,
   type UpdateMeOptions,
   type UploadProfilePictureOptions,
 } from './entities/me/namespace';
@@ -905,6 +995,7 @@ export {
   type WhatsAppCommunity,
 } from './entities/whatsapp/chat';
 export type {
+  WorkspaceEntry,
   WorkspaceFilters,
   WorkspaceItem,
   WorkspaceListOptions,

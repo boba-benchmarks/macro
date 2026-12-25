@@ -7,9 +7,9 @@ export type ClientOptions = {
 export type AbGroup = 'A' | 'B';
 
 /**
- * Whether an account is active or deactivated.
+ * Whether an account is active or deactivated, or doesn't exist yet.
  */
-export type AccountStatus = 'active' | 'deactivated';
+export type AccountStatus = 'active' | 'deactivated' | 'no_account';
 
 /**
  * An agent's API key, and whether its turns can run on it.
@@ -1822,6 +1822,10 @@ export type PatchTeamRequest = {
      */
     name?: string | null;
     /**
+     * Reject task completion while an unfinished dependency remains. Omit to leave unchanged.
+     */
+    prevent_completing_blocked_tasks?: boolean | null;
+    /**
      * The new slug for the team. This is normalized to SCREAMING_SNAKE_CASE.
      */
     slug?: string | null;
@@ -2585,6 +2589,10 @@ export type Team = {
      * The team owner.
      */
     owner_id: string;
+    /**
+     * Whether tasks owned by this team cannot complete while blocked.
+     */
+    prevent_completing_blocked_tasks: boolean;
     /**
      * The team slug.
      */
@@ -4754,6 +4762,7 @@ export type PasswordlessLoginData = {
 export type PasswordlessLoginErrors = {
     400: string;
     403: string;
+    429: string;
     500: string;
 };
 

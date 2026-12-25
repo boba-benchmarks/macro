@@ -10,10 +10,11 @@ use std::sync::atomic::AtomicBool;
 
 use agent_api_keys_core::SessionFunding;
 use agent_client_protocol::schema::v1::SessionId;
+use agent_loop::current_model;
 use agent_runtime_protocol_core::channel::Channel;
 use agent_runtime_protocol_core::schema::v0::SystemEvent;
 use agent_session_core::model::AgentSessionId;
-use ai_chat_core::models::current_model;
+use ai_chat_core::models::CHAT_MODELS;
 use dashmap::DashMap;
 use model_owner::Owner;
 use {
@@ -56,10 +57,21 @@ pub struct SessionFacts {
     /// system prompt. Immutable for the session's life, so a reattach that
     /// finds a live conversation leaves what is stored alone.
     pub instructions: Option<String>,
+    /// The delegating session, when this one is a subagent run.
+    pub parent_session_id: Option<AgentSessionId>,
+    /// Whether the session's conversation turns resolve their code-mode
+    /// kind from the owner's agent permissions flag
+    /// (`agent_code_mode_core::permissions_apply`); routine runs and
+    /// unseen sessions keep TypeScript.
+    pub agent_permissions: bool,
     /// The ACP session id the row carries, when one was ever negotiated. A
     /// cold attach hydrates its rebuilt conversation under this id so the
     /// harness's `session/resume` keeps it.
     pub acp_session_id: Option<SessionId>,
+    /// Initial `reasoning_effort` (`"low"`, `"medium"`, `"high"`) applied on
+    /// fresh sessions before any `session/new` frame has been logged, so the
+    /// runtime starts on it without a separate `session/set_config_option`.
+    pub initial_reasoning_effort: Option<String>,
 }
 
 /// One live agent task and its runtime connection.
@@ -87,6 +99,9 @@ pub struct InMemAgentManager {
     gemini_replays: Option<Arc<dyn GeminiReplayStore>>,
     mcp: Arc<dyn DynMcpToolConnector>,
     enable_dev_commands: bool,
+    /// Each conversation turn's code-mode kind; without it, every turn is
+    /// TypeScript.
+    code_mode_kinds: Option<Arc<dyn agent_code_mode_core::CodeModeKinds>>,
     store: Arc<SessionStore>,
     live: DashMap<AgentSessionId, LiveAgent>,
     /// Each live session's egress token. An in-process session has no
@@ -114,6 +129,7 @@ impl InMemAgentManager {
             gemini_replays: None,
             mcp,
             enable_dev_commands: false,
+            code_mode_kinds: None,
             store: Arc::new(SessionStore::new()),
             live: DashMap::new(),
             tokens: DashMap::new(),
@@ -126,6 +142,17 @@ impl InMemAgentManager {
     #[must_use]
     pub fn with_session_funding(mut self, funding: SessionFunding) -> Self {
         self.funding = funding;
+        self
+    }
+
+    /// Resolve each conversation turn's code-mode kind with `kinds`, for
+    /// sessions agent permissions apply to.
+    #[must_use]
+    pub fn with_code_mode_kinds(
+        mut self,
+        kinds: Arc<dyn agent_code_mode_core::CodeModeKinds>,
+    ) -> Self {
+        self.code_mode_kinds = Some(kinds);
         self
     }
 
@@ -234,6 +261,7 @@ impl InMemAgentManager {
             owner: facts.owner,
             feature: agent_inmem_core::admission::session_feature(facts.billing),
             delivery: facts.delivery,
+            parent_session_id: facts.parent_session_id,
             engine: Arc::clone(&self.engine),
             funding: self.funding.clone(),
             model_access: Arc::clone(&self.model_access),
@@ -247,6 +275,10 @@ impl InMemAgentManager {
             mcp_servers: std::sync::Mutex::new(Vec::new()),
             client_renders_forms: AtomicBool::new(false),
             enable_dev_commands: self.enable_dev_commands,
+            code_mode_kinds: self
+                .code_mode_kinds
+                .clone()
+                .filter(|_| facts.agent_permissions),
         });
         let session_id = facts.id;
         let task = tokio::spawn(async move {
@@ -315,6 +347,7 @@ impl InMemAgentManager {
     pub fn teardown(&self, session: AgentSessionId) {
         self.live.remove(&session);
         self.store.remove(&session);
+        self.engine.release_session(session);
         if let Some((_, token)) = self.tokens.remove(&session) {
             self.mcp.release_dyn(&token);
         }
@@ -331,11 +364,20 @@ fn rebuilt_state(
     >,
 ) -> SessionState {
     // The session resumes on this model, so its settings carry over to it.
-    let model = current_model(&facts.model);
+    let model = current_model(&facts.model, CHAT_MODELS);
     let restored_effort = replay_reasoning_effort(&frames);
+    let desired_effort = if frames.is_empty() {
+        facts
+            .initial_reasoning_effort
+            .as_deref()
+            .and_then(|effort| effort.parse().ok())
+            .unwrap_or(restored_effort)
+    } else {
+        restored_effort
+    };
     let reasoning_effort =
-        if agent_loop::ReasoningEffort::supported(model).contains(&restored_effort) {
-            restored_effort
+        if agent_loop::ReasoningEffort::supported(model).contains(&desired_effort) {
+            desired_effort
         } else {
             agent_loop::ReasoningEffort::default()
         };
@@ -353,6 +395,7 @@ fn rebuilt_state(
         identity: facts.identity.clone(),
         instructions: facts.instructions.clone(),
         history: replay_history_with_gemini(frames, replays),
+        history_generation: 0,
         summarizing: Summarizing::default(),
     }
 }
@@ -381,7 +424,9 @@ fn model_history(history: &[HistoryEntry]) -> Vec<HistoryEntry> {
             }
             // Replay state builds no model message, and state pruned since
             // the turn ran only makes it replay unsigned.
-            HistoryEntry::GeminiReplay(_) => None,
+            // Rounds are kept in memory only: a rebuilt turn replays without
+            // them, which changes no word the model reads.
+            HistoryEntry::GeminiReplay(_) | HistoryEntry::Rounds(_) => None,
             other => Some(other.clone()),
         })
         .collect()

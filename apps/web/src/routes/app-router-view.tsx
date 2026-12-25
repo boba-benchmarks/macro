@@ -42,7 +42,7 @@ import {
   useSolidRouterHistory,
 } from '@app/lib/split-router';
 import { globalSplitManager } from '@app/signal/splitLayout';
-import { ChannelLoading } from '@channel/Channel/ChannelLoading';
+import { ChannelDetailLoading } from '@channel/Channel/ChannelLoading';
 import { createAppSplitRouterMiddleware } from '@components/app/split-layout/split-router/app-middleware';
 import { createAppPanePolicy } from '@components/app/split-layout/split-router/app-pane-policy';
 import {
@@ -104,6 +104,7 @@ import {
 } from './lazy-route-views';
 import {
   BookingReceiptRoutePage,
+  ConnectorCallbackRoutePage,
   EmailCallback,
   EmailLinkCallback,
   GithubConnectRoutePage,
@@ -144,6 +145,7 @@ import {
   channelsSplitRoute,
   codersRoute,
   companiesRoute,
+  connectorCallbackRoute,
   crmItemRoute,
   crmPipelineItemRoute,
   crmPipelineRecordFileItemRoute,
@@ -314,6 +316,10 @@ export function appRouteElements(): JSX.Element {
         <Route
           definition={githubConnectRoute}
           component={GithubConnectRoutePage}
+        />
+        <Route
+          definition={connectorCallbackRoute}
+          component={ConnectorCallbackRoutePage}
         />
         <Route definition={loginRoute} component={LoginPage} />
         <Route definition={welcomeRoute} component={WelcomePage} />
@@ -573,7 +579,7 @@ export function appRouteElements(): JSX.Element {
           <Route
             definition={channelDetailRoute}
             component={ChannelDetailRouteView}
-            loading={ChannelLoading}
+            loading={ChannelDetailLoading}
           />
         </Route>
         <Route

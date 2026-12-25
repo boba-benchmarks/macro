@@ -8,7 +8,7 @@ direct sync-service WebSocket per document; on multiplexes document frames over
 a dedicated DSS `/sync/ws` socket. Confirm all DSS replicas have the sync
 endpoint before enabling; notification traffic still uses connection gateway.
 Verify two clients converge after concurrent edits, a large update, and a forced
-sync disconnect with pending edits. The historical flag name is unchanged. Local stacks can override with `VITE_SYNC_VIA_GATEWAY=true` or `false`.
+sync disconnect with pending edits. The historical flag name is unchanged. Local stacks set it in their flagPig dashboard.
 
 The document header has separate Share, Copy Share Link, and Side Panel buttons.
 They are borderless with a soft rounded background on hover. Share opens the
@@ -26,7 +26,7 @@ horizontally and removal remains available without hover. Composer fixture
 screenshots: [desktop](media/share-images/desktop.png) and
 [phone](media/share-images/mobile.png).
 
-If account or CRM access changes while a document or file is still loading,
+If the account changes while a document or file is still loading,
 its load retries once with fresh permissions and content in both Drive and
 standalone file views. Check a cold file open
 with local storage delayed: the file should finish opening after recovery. A
@@ -328,9 +328,7 @@ the image goes under the item above and the caret stays on the empty item;
 pressing Enter again leaves the list, and an image inserted then sits below it.
 Enter at the end of an item's text starts the next item below its images.
 Dropped files target the item under the pointer's lower half, or the item
-above. Markdown saves the image as an indented line under its item. Verify
-with `list-images.browser.e2e.ts` in
-`apps/web/src/lib/core/component/LexicalMarkdown/component/core/browser-test`.
+above. Markdown saves the image as an indented line under its item.
 
 ## Markdown outline
 
@@ -366,9 +364,7 @@ comments stay in their own column beside the text. The Discussion under the
 document keeps the standard column, centered under the text, so it looks the
 same with wide mode on or off. Toggling keeps the reader's place in the
 document. Version history keeps the standard column. The menu item then reads
-**Turn off wide mode**. The backend-free desktop/phone regression mounts the
-real document view, including a signed-in Discussion with a thread:
-`bunx playwright test --config src/features/block-md/browser-test/playwright.config.ts`.
+**Turn off wide mode**.
 
 On a local HTTPS stack, document and image downloads use `/local-storage/`
 on the app's HTTPS origin. A request to HTTP localhost indicates a stale
@@ -442,6 +438,11 @@ Edits write to the original database. **Open** opens the full database; opening
 a row (its row-number button, a board card or a timeline bar) opens the full
 database at that row.
 **Collapse** converts the editor to a small mention; **Expand** brings it back.
+The database keeps its own sharing permissions when embedded. If a signed-in
+reader lacks access, the expanded card offers **Request access** for View
+permission. A pending request shows **Access requested**, including after a
+reload. The embed and its compact mention display a generic label until a
+permission-checked read returns the database name.
 Removing either reference leaves the database and its rows intact.
 
 Document permission controls changing the reference. Database permission controls
@@ -494,8 +495,8 @@ Imported Excel workbooks keep conditional formatting, data validation and notes.
 Conditional formats recolor cells and draw data bars and icons, and they update as
 values change.
 
-To add an in-cell dropdown, select the cells and choose **Format and data →
-Dropdown…** in the toolbar (sliders icon), or **Dropdown…** in the cell context
+To add an in-cell dropdown, select the cells and choose **Data → Dropdown…** on the
+ribbon, or **Dropdown…** in the cell context
 menu. The **Dropdown** dialog takes **Type the choices** (one per row, **Choice 1**,
 **Choice 2**, …: Enter on a filled choice adds the next one and Enter on an empty
 one saves, **Add choice** appends a row, and pasting several lines adds a row for
@@ -526,7 +527,7 @@ A red corner marks a cell with a note; selecting the cell shows the note, and an
 input message, beside it.
 
 To make a table, select a cell in the records (or the records with their header
-row) and choose **Format and data → Convert to table** (or **Convert to table**
+row) and choose **Insert → Table** on the ribbon (or **Convert to table**
 in the cell menu, or ⌘/Ctrl+Alt+T). It converts at once, with no dialog: one cell
 converts the block of filled cells around it, an empty cell becomes a blank table
 headed **Column1**–**Column4**, and the table is named `Table1`, `Table2`….
@@ -579,8 +580,8 @@ tables with a header row import with their names, styles, totals and value or
 condition filters and download as Excel tables; a table without a header row
 imports as ordinary cells, with its references converted to cell ranges.
 
-To add checkboxes, select the cells and choose **Checkbox** in the toolbar's
-**Insert chart, image or checkbox** menu (chart icon), or **Insert checkbox** in
+To add checkboxes, select the cells and choose **Insert → Checkbox** on the
+ribbon, or **Insert checkbox** in
 the cell context menu. Blank cells become unchecked boxes backed by `FALSE`;
 cells holding `TRUE` or `FALSE` keep their value, and other values stay visible as
 text. Each box is a `checkbox` named after its cell (`B2`) and sits centered in
@@ -618,10 +619,9 @@ category to 100% of its positive values and to 100% of its negative values.
 Scatter charts plot markers without connecting lines. A combo chart draws
 every series but the last as columns and the last series as a line on a second
 axis. Each is a `figure` named after the chart title ("Chart: Revenue") or the
-image description. The toolbar's **Insert chart, image or checkbox** menu (chart icon)
-adds a chart of the selected cells — or, from one cell, of the table around
+image description. The ribbon's **Insert** tab adds a chart (**Insert chart**) of the selected cells — or, from one cell, of the table around
 it, placed beside it — or an image file (PNG, JPEG, GIF, WebP or BMP up to
-2 MB) at the active cell. Its **More charts** submenu holds Radar, Filled
+2 MB) at the active cell (**Image…**); its **More charts** menu holds Radar, Filled
 radar, Bubble, Stock, Contour, Histogram, Waterfall, Funnel, Box and whisker,
 Treemap and Sunburst. Edit chart's type list also offers 100% stacked bar,
 stacked line, 100% stacked line, 100% stacked area, Combo, Pareto, Pie of pie
@@ -723,7 +723,7 @@ off-screen cells; verify the target is visible below the sticky column header.
 Copy within Macro and paste elsewhere to translate relative references: copying
 `=B4-C4` down becomes `=B5-C5`, while `$B$4` stays fixed. Drag the small handle
 at the selection's bottom-right corner to fill down/up or right/left. Select a
-range and use **Format and data → Fill down / Fill right** or **Cmd/Ctrl+D** /
+range and use **Home → Fill → Fill down / Fill right** or **Cmd/Ctrl+D** /
 **Cmd/Ctrl+R**. Drag fill continues arithmetic number sequences and daily,
 weekly, monthly, or quarterly date sequences (including month ends). Text and
 irregular patterns repeat; relative formula references translate. Keyboard/menu
@@ -752,11 +752,22 @@ The resize separator also supports Left/Right arrows and Enter for auto-fit.
 Use **Add rows** in the footer to append 100 rows (up to 1,000 total). Resizing
 and row additions save collaboratively and can be undone.
 
-The document title and Share button sit above a compact formatting ribbon:
-undo/redo, paste, zoom and view options, currency/percent/decimals/number format,
-font and size, text styles, text/fill color, borders, alignment, **Decrease
-indent**/**Increase indent**, wrapping, functions, format/data actions, and find.
-Icon controls expose accessible button names and tooltips. The indent buttons move
+The document title and Share button sit above the office ribbon shared with
+presentations (`@core/component/OfficeRibbon`): **Undo** and
+**Redo**, then the **Home**, **Insert**, **Data**, **Review** (with comments) and
+**View** tabs (`[data-testid="sheet-tab-<id>"]`) over the open tab's
+commands in named groups, and **Show tabs only** (Ctrl+F1, kept per person).
+**Home** has Clipboard (**Paste** with **Paste special**), Font (font, size, text
+styles, borders, fill and text color), Alignment (alignment, indent, **Wrap
+Text**), Number (**Number format**, currency, percent, decimals) and Editing
+(**Functions**, **Fill**, **Clear**, **Find**). **Insert** has Table, charts,
+**Image…** and **Checkbox**; **Data** sorting, **Trim whitespace**,
+**Dropdown…** and **Goal Seek…**; **View** zoom, **Gridlines**, **Formula bar**
+and **Formulas**. Narrow panes shrink groups to icons, then fold each into one
+button. Viewers see the commands disabled and **View only**. On a phone there is
+no ribbon: a bar at the bottom (`sheet-phone-toolbar`: **Undo**, **Redo**,
+**Format**, **Insert**, **Comment**, **More commands**) opens a tab's commands as
+tiles in a sheet (`sheet-phone-ribbon`). The indent buttons move
 each selected cell one level (three spaces) from its own level, from the cell's
 right edge when it is right-aligned and its left edge otherwise; indenting a
 centered cell aligns it left. **Number format → Accounting** shows Excel's accounting layout:
@@ -774,7 +785,8 @@ Excel black text and borders on unfilled cells follow the app's foreground color
 so imported sheets remain readable in dark mode. Explicit text/fill color pairs
 remain unchanged; theme changes never alter saved or exported workbook colors.
 
-**View options** directly toggles gridlines, the formula bar, and formula display.
+The **View** tab's **Gridlines**, **Formula bar** and **Formulas** toggle
+gridlines, the formula bar, and formula display.
 Gridlines are saved with the active sheet, undo like an edit, export as Excel's
 `showGridLines`, and are disabled for viewers; the formula bar, formula display,
 and zoom are local to the editor. **Go to cell** accepts ranges such
@@ -793,16 +805,15 @@ Press the replace toggle to expand replace-with, Replace / All, and match option
 (case, entire cell, formulas). Next/previous select each result. Formula results
 can be searched, but replacements preserve the formulas unless **Formulas** is
 checked.
-**Format and data** sorts the selected rectangle by its active column, keeping each
+The **Data** tab sorts the selected rectangle by its active column, keeping each
 row's values, styles, and relative formulas together, or trims whitespace in text
-cells. **Goal Seek…** in that menu finds the number to put in one cell so a formula
+cells. **Goal Seek…** there finds the number to put in one cell so a formula
 cell reaches a value you type: set the formula cell, the goal, and the number cell
 to change, then confirm to write that number. Cancel leaves the sheet unchanged.
-The same menu offers fill down/right, clear formatting, and clear values.
 Select data without its header when sorting. A concurrent edit cancels a pending
 sort; references elsewhere in the sheet are not rewritten to follow sorted rows.
 
-The footer's bottom-right **Import and export → Import…** accepts `.csv` and `.xlsx`.
+The footer's bottom-right **Import** button accepts `.csv` and `.xlsx`, and **Download** exports `.xlsx` and `.csv`.
 Right-click a row number or column letter for Macro's contextual menu: clipboard actions,
 clear, hide/unhide, resize and fit-to-data; columns also offer whole-sheet sorting.
 The menu keeps an existing whole-row/column selection when opened within it.
@@ -1086,9 +1097,9 @@ neither of which the local stack runs, so verify it against a deployed backend.
 ## Presentations (PowerPoint)
 
 Uploaded `.pptx` files open in the `pptx` block (`/app/pptx/<documentId>`).
-With the `enable-pptx-editor` PostHog flag (on by default in development
-builds; `ENABLE_PPTX_EDITOR` overrides it) the block is a full editor; with the
-flag off it offers the file for download, as before. The deck is parsed,
+With the `enable-pptx-editor` flag (on in hosted dev and by default on a
+local stack; set it there with `just flagpig set enable-pptx-editor on|off`)
+the block is a full editor; with the flag off it offers the file for download, as before. The deck is parsed,
 rendered, and edited by the Rust `pptx_engine` compiled to WebAssembly in a
 lazily created module worker, so the first open of a session pays a
 one-time ~6 MB module download.
@@ -1773,6 +1784,9 @@ stay.
 | Start or end of the text (while typing) | Ctrl+Home, Ctrl+End | Cmd+Up, Cmd+Down |
 | Show tabs only | Ctrl+F1 | Ctrl+F1 |
 
+When a caret shortcut is waiting for typed text to lay out, a later click or
+drag takes precedence.
+
 **KeyTips** (Windows and Linux; PowerPoint for Mac has none, and Option is a
 typing key there). Tap Alt or press F10, and each ribbon tab
 shows its letter (`pptx-keytips`, badges `[data-keytip]`): H Home, N Insert,
@@ -1850,7 +1864,7 @@ To exercise the editor without a backend, run the browser fixture from
 `apps/web`:
 
 ```sh
-bunx vite --config src/features/block-pptx/browser-test/vite.config.ts
+bunx vite --config tests/engines/pptx/vite.config.ts
 # http://127.0.0.1:3018/?deck=generated/kitchen-sink-financial.pptx
 ```
 
@@ -1864,7 +1878,7 @@ fixture is one collaborator on the real sync service
 build it once with `\cd services/sync_service && just worker-build`), and
 `window.pptxFixture.collab` exposes the connection status, peers, and shared
 entries. Its Playwright suites run with
-`bunx playwright test --config src/features/block-pptx/browser-test/playwright.config.ts`
+`bunx playwright test --config tests/engines/pptx/playwright.config.ts`
 (set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` when the bundled browser is not
 installed); `collaboration.browser.e2e.ts` opens several people on one deck. The editor sections above were verified on this fixture; the
 `/app/pptx` route itself needs a backend with an uploaded deck.
@@ -2475,17 +2489,6 @@ saved by reloading: a comment at a moment has its mark back on the timeline,
 and a comment on the whole video is back in the panel under **Whole video**
 (it has no mark).
 
-To verify the player without a backend, use the browser fixture (the real
-player over a bundled clip, with comments kept in memory):
-
-```sh
-cd apps/web
-bunx playwright test --config src/features/block-video/browser-test/playwright.config.ts
-```
-
-See `apps/web/src/features/block-video/browser-test/README.md` for its query
-parameters and `window.videoFixture`.
-
 ## Photoshop editor
 
 Uploaded `.psd` and `.psb` files open in the `psd` block
@@ -2609,26 +2612,6 @@ empty is removed. Other shortcuts: ⌘Z / ⇧⌘Z (Ctrl+Y), ⌘A, ⌘D, ⇧⌘I,
 foreground and background, ⌫ clears the selection or deletes the layer,
 and ⌘/ (or the keyboard button) lists them all (`psd-shortcuts`).
 
-To exercise the editor without a backend, run the browser fixture from
-`apps/web` (build the engine first with `just ensure-psd-engine-wasm`):
-
-```sh
-bunx vite --config src/features/block-psd/browser-test/vite.config.ts
-# http://127.0.0.1:3020/?new
-```
-
-`?new` opens a new document (`&size=800x600` for another size), `?file=`
-a file from the directory `PSD_CORPUS_DIR` names, `?readonly` a viewer,
-and `?reload` reopens each save to check it round-trips. `?collab`
-(`&people=alice,bob`) puts several people side by side on one document
-through an in-page sync server; `window.psdFixture` exposes `engine()`,
-`saves()`, `downloads()`, `errors()`, `notices()`, and `collab`. Its
-Playwright suites run with
-`bunx playwright test --config src/features/block-psd/browser-test/playwright.config.ts`
-(`PSD_BROWSER_PORT` picks another port than 3020; set
-`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` when the bundled browser is not
-installed).
-
 ## Illustrator editor
 
 Uploaded `.ai` files open in the `ai` block (`/app/ai/<documentId>`), and
@@ -2740,35 +2723,6 @@ Layout and test hooks (root `ai-editor`, canvas `ai-canvas`):
   come before the app's; keys it does not use, and Escape with nothing to
   deselect, stay the app's.
 
-The editor has a browser fixture that needs no backend. From `apps/web`
-(build the engine first with `just ensure-ai-engine-wasm`):
-
-```sh
-bunx vite --config src/features/block-ai/browser-test/vite.config.ts
-# http://127.0.0.1:3021/?sample
-```
-
-`?new` opens a blank document as the create menu makes it, `?sample` a
-sample built with the engine (an 800 × 600 artboard with a red rectangle,
-a blue circle, and the text "Hello" on "Layer 1", and an empty layer
-"Notes"), and `?file=<name>` a file from the directory named by
-`AI_CORPUS_DIR` (with a trailing slash); the header also opens a local
-`.ai`. Saves stay in memory (`?reload` reopens each one); `?readonly`
-opens it as a viewer would. `window.aiFixture` exposes `engine()`,
-`saves()`, `errors()`, `notices()`, `downloads()`, `fontRequests()`, and
-`rowsOf(bytes)`. `?collab` (with `&people=alice,bob`, the default, and
-`&sample` or `&file=`) shows several people side by side
-(`ai-person-<Name>` holds each editor), each with the real shared-document
-session over an in-page sync server; `window.aiFixture.collab` has
-`people()` (each `engine()`, `session()`, `saves()`, `status()`,
-`peers()`), `storeOutside()`, `reopen(name)`, `setReachable(bool)`, and
-`stored()`. The Playwright suite runs with
-`bunx playwright test --config src/features/block-ai/browser-test/playwright.config.ts`
-(`AI_BROWSER_PORT` picks another port than 3021; set
-`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` when the bundled browser is not
-installed). The sections above were verified on this fixture; the
-`/app/ai` route itself needs a backend with an uploaded `.ai`.
-
 ## Photoshop and Illustrator documents
 
 Uploaded `.psd` and `.psb` files are Photoshop documents (file types `psd`
@@ -2822,8 +2776,9 @@ and agent chat links also convert to their respective entity mentions.
 Pasting a bare GitHub pull request URL (`github.com/<owner>/<repo>/pull/<n>`,
 including subpages such as `/files`) inserts a link that becomes a PR mention
 once Macro finds the synced PR, usually within a moment. Hovering the mention
-shows its status, diff size, comments, and checks; clicking opens the PR on
-GitHub (a new tab, or the system browser in the desktop app). A PR mention
+shows its status, diff size, comments, and checks, with Copy GitHub link and
+Open on GitHub; clicking opens the PR in Macro (a new split on desktop, the
+PR page in place on a phone). A PR mention
 always stays on one line: a long title truncates with an
 ellipsis before the `#N`, so read the full title from the hover card. In a sent
 message, a mention an agent wrote by URL alone shows `owner/repo#N` until its
@@ -2888,6 +2843,9 @@ content block or use `setCell`. Existing stray inline content directly inside
 table cells is preserved in paragraphs when the editor opens the document.
 Bullet, numbered, and check lists stay in table cells; converting a cell
 paragraph to a list keeps the text.
+
+New Markdown tables start with a header row. An accent ring follows the caret in
+a single cell. Selecting across cells highlights those cells.
 
 `@` opens the mention menu wherever the caret starts a word, including directly
 in front of existing text — the menu opens empty there instead of searching for
@@ -2977,9 +2935,15 @@ them.
 
 ## CRM pipeline mentions
 
-Pipelines are not in the `@` menu or the command menu. Pasting a pipeline link
-into an editor or composer inserts a document mention with a table icon and the
-pipeline's current name: the pipeline's copy-link action
+The shared `@` menu lists the pipelines you can open under **Pipelines**, after
+Contacts & Companies, in documents, tasks, channels, agent chats and email; a
+typed name filters them and ranks the closest name first, and on phones they
+rank among the other rows. The menu reads the pipeline list each time it opens,
+so a pipeline made or shared since shows. Pickers limited to particular sources
+(database and spreadsheet cells, people fields) don't list pipelines, and
+pipelines are not in the command menu. Picking one, or pasting a pipeline link
+into an editor or composer, inserts a document mention with a table icon and
+the pipeline's current name. These links all paste as one: the pipeline's copy-link action
 (`/app/companies/pipeline/<id>`), an older shared view link
 (`/app/companies?crmView=…` whose view is that pipeline) and
 `/app/pipeline/<id>` all work. Copied Customers links for other views
@@ -2994,11 +2958,17 @@ forward instead.
 The mention is stored as
 `<m-document-mention>{"documentId":"<pipeline id>","blockName":"pipeline",…}</m-document-mention>`.
 Like a project mention, it is never a channel-message reference, so mentioning
-a pipeline in a channel does not share it with the channel's members.
+a pipeline in a channel does not share it with the channel's members, and it is
+not recorded as a reference of the pipeline. In an email body it becomes a link
+to `/app/pipeline/<id>`. The
+SDK's `CrmPipeline.toMention()` writes this tag, with the pipeline's name when
+it is loaded.
 
-To verify, copy a pipeline's link in Customers, paste it into a document,
-check the chip's name, click it with Customers closed and again with Customers
-open on Companies, and open `/app/pipeline/<id>` directly.
+To verify, type `@` and part of a pipeline's name in a document, a channel and
+an agent chat, pick it with the keyboard and with the mouse, then copy a
+pipeline's link in Customers, paste it into a document, check the chip's name,
+click it with Customers closed and again with Customers open on Companies, and
+open `/app/pipeline/<id>` directly.
 
 ## CRM associations
 
@@ -3024,7 +2994,9 @@ list and no Sales view reads a custom property.
 the name that the built-in property exists and what it links, with **Use
 Contacts** (or **Use Companies**), which leaves creation and opens that
 property's value instead. For every type but **Any Entity** the note adds that
-the type can't link to CRM records. **Create** still creates the property.
+the type can't link to CRM records. **Create** still creates the property; SDK
+`properties.create` refuses those six names (trimmed, any case, every type),
+pointing agents at `task.setCustomer` or a more specific name.
 A name that is exactly a built-in property's (`Contacts`, `Status`, `Owner`, in
 any case) cannot be used: the note says the name belongs to a built-in
 property, **Create** is disabled, and **Use <name>** appears when that property
@@ -3426,8 +3398,7 @@ starts with an empty canvas. Cancelling must leave no empty signature box.
 
 When `enable-docx-editor` is on, uploaded `.docx` files open at
 `/app/write/<id>` in an editor instead of the PDF preview. The flag is a
-PostHog flag that is on by default in dev mode; set `VITE_ENABLE_DOCX_EDITOR`
-to override it locally. The header label has a **Beta** badge. Pages are laid
+PostHog flag; locally, set it in the stack's flagPig dashboard. The header label has a **Beta** badge. Pages are laid
 out and drawn by Macro's own DOCX engine (Rust compiled to wasm, in a worker)
 as `<canvas>` sheets with Word's pagination, so the document's text is not
 in the DOM. Edits sync through the sync service as you type: every open copy
@@ -3465,25 +3436,32 @@ updates live and shows each collaborator's caret with their name
   (labelled `Document text`); it must have focus, which a click on a page
   gives it. Read text back from another tab or after a download, not from
   the page.
-- Editors get a toolbar labelled `Document formatting`, docked full width
-  under the header (like the spreadsheet toolbar; on touch below the floating
-  header, as are the open error and the `.docx` PDF preview): `Undo`, `Redo`,
-  the `Paragraph style`, `Font` and `Font size` selects, `Bold`, `Italic`,
-  `Underline`, `Strikethrough`, `Superscript`, `Subscript`, the `Text color`
-  and `Highlight` menus (`[data-docx-menu="color"]`,
-  `[data-docx-menu="highlight"]`), `Clear formatting`, `Bulleted list`,
-  `Numbered list`, the alignment buttons, `Decrease indent`, `Increase
-  indent`, the `Line spacing` menu, `Insert table` (inside a table also the
-  `Table rows and columns` menu, `[data-docx-menu="table"]`, to insert or
-  delete rows and columns or the table), the `Insert footnote or endnote`
-  menu (`[data-docx-menu="notes"]`, in the body), `Track changes`, `Hide tracked
-  changes` / `Show tracked changes`, `Comment on selection`, `Find and
-  replace` (viewers get `Find and replace`). The header's three-dot file menu
-  has **Download** on desktop and mobile, which saves the live `.docx`, or the
-  server's export before the editor has loaded.
-  While tracking is on (or the caret is on a tracked change) it also shows
-  `Accept change`, `Reject change`, `Accept all changes` and `Reject all
-  changes`.
+- The editor has the office ribbon shared with presentations and spreadsheets
+  (`@core/component/OfficeRibbon`), docked full width under the header: `Undo`
+  and `Redo`, then tabs (`[data-testid="docx-tab-<id>"]`), the open tab's
+  commands in named groups, and `Show tabs only` (Ctrl+F1, kept per person).
+  **Home**: the `Font` and `Font size` fields (`docx-menu-font`,
+  `docx-menu-size`), `Bold`, `Italic`, `Underline`, `Strikethrough`,
+  `Superscript`, `Subscript`, the `Highlight` and `Text color` menus
+  (`docx-menu-highlight`, `docx-menu-color`), `Clear formatting`; `Bulleted
+  list`, `Numbered list`, `Decrease indent`, `Increase indent`, the alignment
+  buttons and `Line spacing` (`docx-menu-line-spacing`); the `Paragraph style`
+  field (`docx-menu-style`); `Find and replace`. **Insert**: `Insert table`,
+  `Footnote`, `Endnote` (in the body), `Comment on selection`. **Review**:
+  `Comment on selection`, `Track changes`, `Show tracked changes` / `Hide
+  tracked changes`, and the `Accept changes` / `Reject changes` menus
+  (`docx-menu-accept`, `docx-menu-reject`: `Accept change` at the caret,
+  `Accept all changes`, and the same for reject). Inside a table a contextual
+  **Table** tab inserts rows and columns and its `Delete rows, columns or the
+  table` menu (`docx-menu-table-delete`) deletes them. Viewers see edit
+  commands disabled while `Find and replace` stays available. Narrow panes
+  shrink groups to icons, then fold them into one button per group. On a phone
+  there is no ribbon: a bar at the bottom (`docx-phone-toolbar`: `Undo`,
+  `Redo`, `Format`, `Insert`, `Comment on selection`, `Find and replace`,
+  `More commands`) opens a tab's commands as tiles in a sheet
+  (`docx-phone-ribbon`). The header's three-dot file menu has **Download** on
+  desktop and mobile, which saves the live `.docx`, or the server's export
+  before the editor has loaded.
 - The browser's own find cannot see canvas text, so Mod+F in the document
   (or `Find and replace`) opens the editor's find bar (`[data-docx-find]`) in
   the top right; Ctrl+H (Cmd+Shift+H on a Mac) opens it with the replace
@@ -3664,14 +3642,17 @@ In a disposable Markdown document, change several paragraphs in one edit, then
 undo and redo. Verify the text, paragraph count, and a second peer agree after
 each operation; wait for saving to finish and reload to check persistence.
 
-Undo timing has a backend-free browser regression over a 4,000-paragraph
-document (about the length of Moby-Dick): undoing typing and undoing the
-deletion of a thousand paragraphs each stay within a time budget.
-`bunx playwright test --config src/lib/core/component/LexicalMarkdown/collaboration/browser-test/playwright.config.ts`
-from `apps/web`. In traces, `editor.undo` / `editor.redo` carry
+In traces, `editor.undo` and `editor.redo` carry
 `document.id` and `editor.node_count`; the `editor.history.loro` child covers
 Loro's undo and the mirror read, and `editor.history.apply` lasts until the
 reconciled editor update commits.
+
+The same suite checks that focusing a collaborative editor with
+`CAN_UNDO_COMMAND`/`CAN_REDO_COMMAND` listeners registered commits once: one
+focus callback, at most two awareness updates and no `Maximum call stack`
+error. Code that runs inside an update listener reads
+`editor.getEditorState().read(fn, { editor })`, never `editor.read()`, which
+commits any pending update and runs every update listener again.
 
 For in-place collaborative edits, open a disposable Markdown document in two
 editors. Change an existing equation in one, then type alongside it in the

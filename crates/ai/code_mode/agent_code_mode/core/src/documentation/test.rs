@@ -47,6 +47,88 @@ impl Cognition for Classifier {
 fn user() -> MacroUserIdStr<'static> {
     MacroUserIdStr::parse_from_str("macro|fixture@example.com").unwrap()
 }
+
+#[tokio::test]
+async fn initial_delegate_keeps_ordinary_replay_and_ranks_once() {
+    let classifier = Arc::new(Classifier {
+        requests: Mutex::new(vec![]),
+        delay: Duration::ZERO,
+        fail: false,
+        relevant: &["documents", "workspace", "activity", "email"],
+    });
+    let service: Arc<dyn Cognition> = classifier.clone();
+    let request = RoutingRequest {
+        latest: "Check recent documents and workspace activity",
+        previous: None,
+    };
+    let cancel = CancellationToken::new();
+    let ordinary =
+        select_documentation(&user(), request, Some(&service), Guidance::Inline, &cancel).await;
+    let ordinary_calls = classifier.requests.lock().unwrap().len();
+    assert!(ordinary_calls > 0);
+
+    let (replay, override_docs) =
+        select_initial_delegate_documentation(&user(), request, Some(&service), &cancel).await;
+    assert_eq!(replay.catalog, ordinary.catalog);
+    assert_eq!(replay.entities, ordinary.entities);
+    assert_eq!(
+        classifier.requests.lock().unwrap().len(),
+        2 * ordinary_calls
+    );
+
+    let rendered = override_docs.expect("complete ranking").render();
+    assert!(rendered.contains("whose index is missing, even if its area guide is present"));
+    assert!(rendered.contains(entity_guide("email").unwrap()));
+    assert!(rendered.len() <= ROUTED_DOCUMENTATION_BYTES);
+
+    let (replay, override_docs) =
+        select_initial_delegate_documentation(&user(), request, None, &cancel).await;
+    assert!(override_docs.is_none());
+    assert_eq!(
+        replay.render(),
+        select_documentation(&user(), request, None, Guidance::Inline, &cancel)
+            .await
+            .render(),
+    );
+}
+
+#[test]
+fn initial_delegate_keeps_guide_when_a_large_index_drops_out() {
+    let email = SdkDocumentation {
+        name: "email".to_owned(),
+        description: "Email".to_owned(),
+        guide: Some("Search with a nonblank query.".to_owned()),
+        index: Some("x".repeat(ROUTED_DOCUMENTATION_BYTES - MIN_SYMBOL_REFERENCES_BYTES)),
+    };
+    let mut ranking = Ranking {
+        entities: vec![&email],
+        status: SelectionStatus::Selected,
+        complete: true,
+        batches: 1,
+    };
+
+    let catalog_bytes = ROUTED_DOCUMENTATION_BYTES - MIN_SYMBOL_REFERENCES_BYTES;
+    let Ok(plan) = guide_first_sections(&ranking, catalog_bytes) else {
+        panic!("the guide fits even when indexes have no remaining budget");
+    };
+    assert!(plan.indexed_entities.is_empty());
+    assert!(
+        plan.sections
+            .concat()
+            .contains("Search with a nonblank query.")
+    );
+    assert!(matches!(
+        guide_first_sections(&ranking, ROUTED_DOCUMENTATION_BYTES),
+        Err(GuideFirstFallback::MandatoryGuidesOverBudget { .. })
+    ));
+
+    ranking.complete = false;
+    assert!(matches!(
+        guide_first_sections(&ranking, catalog_bytes),
+        Err(GuideFirstFallback::IncompleteRanking)
+    ));
+}
+
 #[tokio::test]
 async fn one_bounded_request_expands_only_selected_entities() {
     let classifier = Arc::new(Classifier {
@@ -74,7 +156,7 @@ async fn one_bounded_request_expands_only_selected_entities() {
     assert!(result.contains("\n## documents\n"));
     assert!(!result.contains("\n## email\n"));
     assert!(result.contains("email:"));
-    assert!(result.len() <= 48 * 1024);
+    assert!(result.len() <= ROUTED_DOCUMENTATION_BYTES);
     let requests = classifier.requests.lock().unwrap();
     for request in requests.iter() {
         assert_eq!(request.input["userRequest"].as_str().unwrap().len(), 8000);
@@ -321,7 +403,7 @@ async fn routed_turns_bring_each_selected_entitys_guidance_with_its_index() {
     assert!(result.contains("\n## databases\n"));
     assert!(result.contains(entity_guide("databases").unwrap()));
     assert!(!result.contains(entity_guide("crm").unwrap()));
-    assert!(result.len() <= 48 * 1024);
+    assert!(result.len() <= ROUTED_DOCUMENTATION_BYTES);
 }
 
 #[test]
@@ -482,83 +564,63 @@ async fn a_routed_routine_request_brings_the_compose_routines_skill() {
 }
 
 /// The skill rides on the routines guide without taking another entity's
-/// place: neither the routed prompt's cap nor a `DescribeCodeTools` budget
-/// counts it.
-#[tokio::test]
-async fn the_attached_skill_leaves_byte_budgets_to_the_entities() {
+/// place: neither the routed prompt's budget nor a `DescribeCodeTools`
+/// budget counts it. Each budget is set to exactly what the entities take,
+/// from the real generated docs, so the SDK growing never moves it.
+#[test]
+fn the_attached_skill_leaves_byte_budgets_to_the_entities() {
     let skill = system_skills::compose_routines::CODE.to_string();
-    // Entities that fit the cap with room for the SDK to grow, but would not
-    // if the skill counted against it.
-    let relevant = &["routines", "tasks", "channels"];
-    let classifier: Arc<dyn Cognition> = Arc::new(Classifier {
-        requests: Mutex::new(vec![]),
-        delay: Duration::ZERO,
-        fail: false,
-        relevant,
-    });
-    let routed = select_documentation(
-        &user(),
-        RoutingRequest {
-            latest: "when a task is done, post it in #sales",
-            previous: None,
-        },
-        Some(&classifier),
-        Guidance::Selected,
-        &CancellationToken::new(),
-    )
-    .await
-    .render();
-    assert!(routed.contains(&skill));
-    let loaded = sdk_documentation()
+    let ranked: Vec<&SdkDocumentation> = ["routines", "tasks", "channels"]
         .iter()
-        .filter(|doc| relevant.contains(&doc.name.as_str()))
-        .filter(|doc| {
-            doc.index
-                .as_ref()
-                .is_some_and(|index| routed.contains(index))
+        .map(|name| {
+            sdk_documentation()
+                .iter()
+                .find(|doc| doc.name == *name)
+                .expect("the entity is in the catalog")
         })
-        .count();
-    assert_eq!(loaded, 3, "only {loaded} entities fit beside the skill");
-    let without_skill = routed.replacen(&format!("\n{skill}\n"), "", 1);
-    assert!(without_skill.len() <= 48 * 1024 + "</macro_sdk>\n".len());
-    assert!(
-        without_skill.len() + skill.len() > 48 * 1024,
-        "fixture no longer proves the skill is uncounted"
-    );
-    let classifier: Arc<dyn Cognition> = Arc::new(Classifier {
-        requests: Mutex::new(vec![]),
-        delay: Duration::ZERO,
-        fail: false,
-        relevant: &["routines", "channels"],
-    });
-    let task = documentation_for_task(
-        &user(),
-        "when a message is posted in #sales, email me",
-        Some(&classifier),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert_eq!(task.entities.len(), 2);
-    assert!(task.omitted.is_empty(), "{:?}", task.omitted);
-    let carried = task
-        .entities
-        .iter()
-        .find(|doc| doc.name == "routines")
-        .and_then(|doc| doc.guide.as_deref())
-        .expect("routines is selected with its guide");
-    assert!(carried.ends_with(&skill));
-    let counted: usize = task
-        .entities
+        .collect();
+
+    let spent = 100;
+    let sections: usize = ranked
         .iter()
         .map(|doc| {
-            doc.index.as_ref().map_or(0, String::len) + doc.guide.as_ref().map_or(0, String::len)
+            let index = doc.index.as_ref().expect("the entity has an index");
+            match &doc.guide {
+                Some(guide) => format!("\n{index}\n{guide}\n").len(),
+                None => format!("\n{index}").len(),
+            }
         })
         .sum();
-    assert!(counted - skill.len() - 2 <= 32 * 1024);
-    assert!(
-        counted > 32 * 1024,
-        "fixture no longer proves the skill is uncounted"
+    let budget = spent + sections;
+    let (routed, names) = routed_sections(
+        ranked.iter().copied(),
+        Guidance::Selected,
+        spent,
+        budget,
+        budget,
     );
+    assert_eq!(names, ["routines", "tasks", "channels"]);
+    assert!(routed[0].ends_with(&format!("\n{skill}\n")));
+    let (_, names) = routed_sections(
+        ranked.iter().copied(),
+        Guidance::Selected,
+        spent,
+        budget - 1,
+        budget - 1,
+    );
+    assert_eq!(names, ["routines", "tasks"], "the budget is exact");
+
+    let budget: usize = ranked.iter().map(|doc| documentation_size(doc)).sum();
+    let (entities, omitted) = task_entities(ranked.iter().copied(), budget);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert_eq!(entities.len(), 3);
+    let carried = entities[0]
+        .guide
+        .as_deref()
+        .expect("routines is selected with its guide");
+    assert!(carried.ends_with(&skill));
+    let (_, omitted) = task_entities(ranked.iter().copied(), budget - 1);
+    assert_eq!(omitted, ["channels"], "the budget is exact");
 }
 
 #[test]
@@ -622,4 +684,165 @@ async fn a_follow_up_keeps_the_previous_requests_entities() {
     .render();
 
     assert!(result.contains("\n## calendar\n"));
+}
+
+#[tokio::test]
+async fn select_documentation_expands_symbol_references_within_budget_deterministically() {
+    let classifier: Arc<dyn Cognition> = Arc::new(Classifier {
+        requests: Mutex::new(vec![]),
+        delay: Duration::ZERO,
+        fail: false,
+        relevant: &["tasks", "calendar"],
+    });
+    let first = select_documentation(
+        &user(),
+        RoutingRequest {
+            latest: "summarize my open tasks and upcoming calendar meetings",
+            previous: None,
+        },
+        Some(&classifier),
+        Guidance::Inline,
+        &CancellationToken::new(),
+    )
+    .await
+    .render();
+    let second = select_documentation(
+        &user(),
+        RoutingRequest {
+            latest: "summarize my open tasks and upcoming calendar meetings",
+            previous: None,
+        },
+        Some(&classifier),
+        Guidance::Inline,
+        &CancellationToken::new(),
+    )
+    .await
+    .render();
+
+    assert_eq!(
+        first, second,
+        "routed documentation must be byte-deterministic for prompt caching"
+    );
+    assert!(
+        first.len() <= ROUTED_DOCUMENTATION_BYTES,
+        "routed documentation exceeded budget: {} > {}",
+        first.len(),
+        ROUTED_DOCUMENTATION_BYTES
+    );
+    assert!(first.contains("\n## tasks\n"));
+    assert!(first.contains("\n## calendar\n"));
+    assert!(
+        first.contains(SYMBOL_REFERENCES_HEADER),
+        "expected dynamically expanded symbol references block"
+    );
+    // Round-robin across both Jev-selected entities loads real parameter/option/return
+    // references from GENERATED.symbols for both `tasks` and `calendar`.
+    assert!(
+        first.contains("#### `TaskNamespace.") || first.contains("#### `TaskTemplateNamespace."),
+        "expected tasks namespace method references in expanded docs"
+    );
+    assert!(
+        first.contains("#### `CalendarNamespace."),
+        "expected calendar namespace method references in expanded docs"
+    );
+    // Unselected entity references stay out.
+    assert!(!first.contains("#### `EmailNamespace."));
+}
+
+#[tokio::test]
+async fn large_entities_never_starve_symbol_references_and_include_qualified_types() {
+    let classifier: Arc<dyn Cognition> = Arc::new(Classifier {
+        requests: Mutex::new(vec![]),
+        delay: Duration::ZERO,
+        fail: false,
+        relevant: &["email", "calendar", "channels"],
+    });
+    for guidance in [Guidance::Inline, Guidance::Selected] {
+        let result = select_documentation(
+            &user(),
+            RoutingRequest {
+                latest: "triage my inbox, calendar meetings and channel messages",
+                previous: None,
+            },
+            Some(&classifier),
+            guidance,
+            &CancellationToken::new(),
+        )
+        .await
+        .render();
+
+        assert!(
+            result.len() <= ROUTED_DOCUMENTATION_BYTES,
+            "{guidance:?} exceeded budget: {} > {}",
+            result.len(),
+            ROUTED_DOCUMENTATION_BYTES
+        );
+        let refs_idx = result
+            .find(SYMBOL_REFERENCES_HEADER)
+            .unwrap_or_else(|| panic!("{guidance:?} starved symbol references"));
+        let refs_block = &result[refs_idx..];
+        assert!(
+            refs_block.len() >= MIN_SYMBOL_REFERENCES_BYTES / 2,
+            "{guidance:?} symbol references unexpectedly tiny: {} bytes",
+            refs_block.len()
+        );
+        assert!(
+            refs_block.contains("#### `CalendarNamespace.occurrences`"),
+            "{guidance:?} missing CalendarNamespace.occurrences"
+        );
+        assert!(
+            refs_block.contains("#### `storage.CalendarOccurrence`"),
+            "{guidance:?} missing storage.CalendarOccurrence"
+        );
+        assert!(
+            refs_block.contains("#### `calendar.CalendarAttendee`"),
+            "{guidance:?} missing calendar.CalendarAttendee"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tasks_calendar_workspace_expands_key_data_types_and_namespace_methods() {
+    let classifier: Arc<dyn Cognition> = Arc::new(Classifier {
+        requests: Mutex::new(vec![]),
+        delay: Duration::ZERO,
+        fail: false,
+        relevant: &["tasks", "calendar", "workspace"],
+    });
+    for guidance in [Guidance::Inline, Guidance::Selected] {
+        let result = select_documentation(
+            &user(),
+            RoutingRequest {
+                latest: "daily brief of open tasks, calendar occurrences and recent workspace items",
+                previous: None,
+            },
+            Some(&classifier),
+            guidance,
+            &CancellationToken::new(),
+        )
+        .await
+        .render();
+
+        assert!(
+            result.len() <= ROUTED_DOCUMENTATION_BYTES,
+            "{guidance:?} exceeded budget: {} > {}",
+            result.len(),
+            ROUTED_DOCUMENTATION_BYTES
+        );
+        for symbol in [
+            "TaskSummary",
+            "WorkspaceType",
+            "WorkspaceItem",
+            "WorkspaceEntry",
+            "CalendarNamespace.occurrences",
+            "storage.CalendarOccurrence",
+            "calendar.CalendarAttendee",
+        ] {
+            let heading = format!("#### `{symbol}`");
+            assert!(
+                result.contains(&heading),
+                "{guidance:?} missing expected symbol reference {heading}"
+            );
+        }
+    }
 }

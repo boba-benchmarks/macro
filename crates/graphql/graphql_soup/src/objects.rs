@@ -22,7 +22,7 @@ use soup_types::{
     chat::SoupChat,
     comms::{
         ChannelBotParticipant, ChannelMessage, ChannelParticipant, ChannelType, SoupAgentDmProfile,
-        SoupChannel, SoupChannelThread,
+        SoupChannel, SoupChannelOutsideMember, SoupChannelThread,
     },
     crm_company::SoupCrmCompany,
     database::SoupDatabase,
@@ -92,6 +92,27 @@ pub trait SoupEntityEdges: ObjectType + Clone + Send + Sync + 'static {
     /// GraphQL activity event object supplied by the activity adapter.
     type ActivityEvent: OutputType;
 
+    /// Task-only dependency facts supplied by the properties adapter.
+    type TaskDependencyState: OutputType;
+
+    /// Resolve batched dependency facts for one task document.
+    fn resolve_task_dependencies(
+        ctx: &Context<'_>,
+        task_id: Uuid,
+    ) -> impl Future<Output = async_graphql::Result<Option<Self::TaskDependencyState>>> + Send;
+
+    /// Resolve one authorized hop of dependents for a task document.
+    fn resolve_dependent_tasks(
+        ctx: &Context<'_>,
+        task_id: Uuid,
+    ) -> impl Future<Output = async_graphql::Result<Vec<Self::TaskDependencyState>>> + Send;
+
+    /// Resolve the states of a task document's prerequisites the viewer may see.
+    fn resolve_blocker_tasks(
+        ctx: &Context<'_>,
+        task_id: Uuid,
+    ) -> impl Future<Output = async_graphql::Result<Vec<Self::TaskDependencyState>>> + Send;
+
     /// Construct the common/global edge object for a Soup entity.
     /// This is for edges that apply to all soup entities, e.g. notifications
     fn from_entity(entity: entity_kind::Entity<'static>) -> Self;
@@ -121,7 +142,8 @@ pub trait SoupEntityEdges: ObjectType + Clone + Send + Sync + 'static {
     /// Loads what a page's items read per item, for all of them in one batch
     /// per loader, into the request's loaders: `ctx` is the `soup` field's
     /// context, whose `items` selection says what is read; `edges` are the
-    /// items' edges and `email_thread_ids` the page's threads. Each item's
+    /// items' edges, `email_thread_ids` the page's threads and `task_ids` its
+    /// task documents. Each item's
     /// fields then read the loaders' cache, instead of batching whatever few
     /// keys reach a loader within its delay. Called only when the request's
     /// loaders cache ([`SoupPagePrefetch`]); the default loads nothing.
@@ -129,8 +151,9 @@ pub trait SoupEntityEdges: ObjectType + Clone + Send + Sync + 'static {
         ctx: &Context<'_>,
         edges: Vec<Self>,
         email_thread_ids: Vec<Uuid>,
+        task_ids: Vec<Uuid>,
     ) -> impl Future<Output = ()> + Send {
-        let _ = (ctx, edges, email_thread_ids);
+        let _ = (ctx, edges, email_thread_ids, task_ids);
         async {}
     }
 
@@ -250,6 +273,21 @@ impl<E: SoupEntityEdges> SoupPage<E> {
     /// The edges of the page's items, in page order.
     pub(crate) fn edges(&self) -> Vec<E> {
         self.items.iter().map(|item| item.edges().clone()).collect()
+    }
+
+    /// The page's task documents, in page order.
+    pub(crate) fn task_ids(&self) -> Vec<Uuid> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                GraphqlSoupEntity::Document(document)
+                    if matches!(document.0.sub_type, Some(SoupDocumentSubType::Task { .. })) =>
+                {
+                    Some(document.0.id)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The page's email threads, in page order.
@@ -711,7 +749,7 @@ where
                     entity_kind::EntityType::Channel
                         .with_entity_string(item.channel.channel.id.0.to_string()),
                 );
-                Self::Channel(GraphqlSoupChannel(item, edges, None))
+                Self::Channel(GraphqlSoupChannel(*item, edges, None))
             }
             SoupItem::ChannelThread(item) => {
                 let edges = E::from_channel_message(item.id, item.channel_id);
@@ -928,6 +966,40 @@ where
     /// Entity-owned icon and color overrides.
     async fn appearance(&self) -> Option<Json<entity_kind::EntityAppearance>> {
         self.0.appearance.clone().map(Json)
+    }
+
+    /// Dependency facts for tasks; ordinary documents do not have dependency state.
+    async fn task_dependencies(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<E::TaskDependencyState>> {
+        if !matches!(self.0.sub_type, Some(SoupDocumentSubType::Task { .. })) {
+            return Ok(None);
+        }
+        E::resolve_task_dependencies(ctx, self.0.id).await
+    }
+
+    /// One hop of authorized dependent states; ordinary documents return no states.
+    async fn dependent_tasks(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Vec<E::TaskDependencyState>> {
+        if !matches!(self.0.sub_type, Some(SoupDocumentSubType::Task { .. })) {
+            return Ok(vec![]);
+        }
+        E::resolve_dependent_tasks(ctx, self.0.id).await
+    }
+
+    /// States of the prerequisites in `taskDependencies.visibleBlockerIds`,
+    /// each authorized as its own state; ordinary documents return no states.
+    async fn blocker_tasks(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Vec<E::TaskDependencyState>> {
+        if !matches!(self.0.sub_type, Some(SoupDocumentSubType::Task { .. })) {
+            return Ok(vec![]);
+        }
+        E::resolve_blocker_tasks(ctx, self.0.id).await
     }
 
     /// User-visible display name.
@@ -1227,12 +1299,25 @@ impl<E: SoupEntityEdges> GraphqlSoupInitiative<E> {
         GraphqlEntityMetadata {
             owner_id: Some(self.0.owner_id.principal_id()),
             owner_type: Some(self.0.owner_id.owner_type().into()),
-            parent: None,
+            parent: self
+                .0
+                .parent_folder_id
+                .map(|id| graphql_entity(entity_kind::EntityType::Project, id)),
             created_at: Some(self.0.created_at.to_rfc3339()),
             updated_at: Some(self.0.updated_at.to_rfc3339()),
             viewed_at: self.0.viewed_at.map(|ts| ts.to_rfc3339()),
             deleted_at: None,
         }
+    }
+
+    /// Backing Drive folder identifier storing files and subfolders for this project.
+    async fn folder_id(&self) -> Option<ID> {
+        self.0.folder_id.map(|id| ID(id.to_string()))
+    }
+
+    /// Immediate parent Drive folder identifier when this project is nested in Drive.
+    async fn parent_folder_id(&self) -> Option<ID> {
+        self.0.parent_folder_id.map(|id| ID(id.to_string()))
     }
 
     /// Always null: project descriptions are collaborative surfaces (#7193),
@@ -1284,9 +1369,9 @@ impl<E: SoupEntityEdges> GraphqlSoupDatabaseRow<E> {
         None
     }
 
-    /// Rows have no name of their own.
+    /// Trimmed non-empty value from the table's first column, when set.
     async fn display_name(&self) -> Option<String> {
-        None
+        self.0.title.clone()
     }
 
     /// Common row metadata; the owner is the database's.
@@ -1310,6 +1395,21 @@ impl<E: SoupEntityEdges> GraphqlSoupDatabaseRow<E> {
     /// The database the table belongs to.
     async fn database_id(&self) -> ID {
         ID(self.0.database_id.to_string())
+    }
+
+    /// The display name of the table the row belongs to.
+    async fn table_name(&self) -> Option<&str> {
+        self.0.table_name.as_deref()
+    }
+
+    /// The display name of the database the row belongs to.
+    async fn database_name(&self) -> Option<&str> {
+        self.0.database_name.as_deref()
+    }
+
+    /// The parent database's icon and color overrides, when set.
+    async fn database_appearance(&self) -> Option<Json<entity_kind::EntityAppearance>> {
+        self.0.database_appearance.clone().map(Json)
     }
 
     /// Fractional index ordering the row within its table.
@@ -2051,6 +2151,16 @@ where
         self.0.parent_id.map(|id| ID(id.to_string()))
     }
 
+    /// Linked user-facing project (initiative) identifier when this folder backs a project.
+    async fn initiative_id(&self) -> Option<ID> {
+        self.0.initiative_id.map(|id| ID(id.to_string()))
+    }
+
+    /// Entity-owned icon and color overrides, populated from the linked project for backing folders.
+    async fn appearance(&self) -> Option<Json<entity_kind::EntityAppearance>> {
+        self.0.appearance.clone().map(Json)
+    }
+
     /// The created timestamp in RFC 3339 format.
     async fn created_at(&self) -> String {
         self.0.created_at.to_rfc3339()
@@ -2627,6 +2737,31 @@ impl GraphqlSoupChannelAgentDm {
     }
 }
 
+/// A member the viewer would not know a channel by, embedded in its channel
+/// with no `id`.
+pub struct GraphqlSoupChannelOutsideMember(SoupChannelOutsideMember);
+
+/// A person outside the viewer's team and work domain who belongs to the
+/// channel, as channel name search reads them. Embedded, with no `id`.
+#[Object]
+impl GraphqlSoupChannelOutsideMember {
+    /// Display name, when the person has one.
+    async fn name(&self) -> Option<&str> {
+        self.0.name.as_deref()
+    }
+
+    /// Address, lowercased.
+    async fn email(&self) -> &str {
+        &self.0.email
+    }
+
+    /// The address's work domain; null for a free-mail or other generic
+    /// domain.
+    async fn domain(&self) -> Option<&str> {
+        self.0.work_domain.as_deref()
+    }
+}
+
 /// GraphQL channel entity.
 pub struct GraphqlSoupChannel<E: SoupEntityEdges>(SoupChannel, E, Option<f64>);
 
@@ -2727,6 +2862,18 @@ where
     /// agent; null for every other channel.
     async fn agent_dm(&self) -> Option<GraphqlSoupChannelAgentDm> {
         self.0.agent_dm.clone().map(GraphqlSoupChannelAgentDm)
+    }
+
+    /// Up to 20 active members outside the viewer's team and work domain, so
+    /// search finds a channel by the people it was made with. Empty unless
+    /// the channel has a name and the viewer is a member.
+    async fn outside_members(&self) -> Vec<GraphqlSoupChannelOutsideMember> {
+        self.0
+            .outside_members
+            .iter()
+            .cloned()
+            .map(GraphqlSoupChannelOutsideMember)
+            .collect()
     }
 
     /// The created timestamp in RFC 3339 format.
@@ -3189,6 +3336,18 @@ where
         self.0.description.as_deref()
     }
 
+    /// Effective logo URL: the custom static image, or the primary domain's resolved logo.
+    async fn icon_url(&self) -> Option<&str> {
+        self.0.icon_url.as_deref()
+    }
+
+    /// Custom static image id; absent when using the automatic domain logo.
+    async fn custom_logo_file_id(&self) -> Option<async_graphql::ID> {
+        self.0
+            .custom_logo_file_id
+            .map(|id| async_graphql::ID(id.to_string()))
+    }
+
     /// Whether email sync is enabled for this company.
     async fn email_sync(&self) -> bool {
         self.0.email_sync
@@ -3197,6 +3356,11 @@ where
     /// Whether the company is hidden from CRM listings.
     async fn hidden(&self) -> bool {
         self.0.hidden
+    }
+
+    /// Whether the company is private: only its owner, the viewer, sees it.
+    async fn private(&self) -> bool {
+        self.0.private
     }
 
     /// The created timestamp in RFC 3339 format.
@@ -3482,7 +3646,7 @@ impl<E: SoupEntityEdges> SoupPatch<E> {
                     user_id = %user_id,
                     entity_type = %entity.entity_type,
                     entity_id = %entity.entity_id,
-                    "Soup update hydration returned no visible item; omitting update"
+                    "Soup update hydration returned no visible item"
                 );
                 Ok(None)
             }

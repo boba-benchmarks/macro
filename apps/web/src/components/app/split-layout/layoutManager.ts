@@ -170,6 +170,11 @@ export type PopoverSplitOptions = {
   wide?: boolean;
   /** Handles a close request. Call `close` to finish closing the popover. */
   onClose?: (close: () => void) => void;
+  /**
+   * Where focus returns on close, in place of the element focused when the
+   * popover opened, which may be gone by then.
+   */
+  returnFocus?: () => HTMLElement | undefined;
 };
 
 export type PopoverSplitHandle = {
@@ -363,7 +368,13 @@ export type SplitManager = {
   /** Changes when route-owned navigation becomes available. */
   readonly contentNavigationVersion: Accessor<number>;
   /** Find the view owning this content without activating it. */
-  findOpenView: (content: SplitContent) => OpenView | undefined;
+  findOpenView: (
+    content: SplitContent,
+    options?: {
+      /** Instances to pass over, such as those inside the asking split. */
+      skip?: (view: ContentInstance) => boolean;
+    }
+  ) => OpenView | undefined;
   /**
    * The split that already shows this content, by its claim, outside
    * `exclude`: a hosted detail too, which `findOpenView` can't tell from its
@@ -385,11 +396,20 @@ export type SplitManager = {
   readonly events: Accessor<SplitEventWithType | undefined>;
 
   // methods
+  settled: () => Promise<void>;
   /** Get a split by its split id */
   getSplit: (id: SplitId) => SplitHandle | undefined;
 
   /** Remove a split by its split id */
   removeSplit: (id: SplitId) => void;
+
+  /**
+   * An Undo brought back what splits' `removeFromHistory(predicate)` removed:
+   * the browser's Back and Forward reach it again.
+   */
+  releaseHistoryRemoval: (
+    predicate: (content: SplitContent) => boolean
+  ) => void;
 
   /** Swap a split with its immediate neighbor in the requested direction. */
   swapSplit: (id: SplitId, direction: 'left' | 'right') => void;
@@ -508,6 +528,8 @@ export type SplitHandle<TMeta extends ComponentMeta = ComponentMeta> = {
     next: SplitContent;
     mergeHistory?: boolean;
     referredFrom?: ReferredFrom;
+    /** Show a shell here even while another split shows it. */
+    allowDuplicate?: boolean;
   }) => void;
   /**
    * Point this split at a new id for the same mounted surface without remounting it.
@@ -552,7 +574,7 @@ export type SplitHandle<TMeta extends ComponentMeta = ComponentMeta> = {
    */
   goBackTo: (predicate: (content: SplitContent) => boolean) => boolean;
   close: () => void;
-  reset: () => void;
+  reset: (options?: { replace?: boolean }) => void;
   /** Returns the content item one step back in this split's history, without mutating. */
   previousContent: () => SplitContent | null;
   /**
@@ -721,6 +743,18 @@ export function createSplitLayout(
   const canOpenContent = (content: SplitContent, owner?: SplitId) =>
     !contentInstances.isOpenElsewhere(contentIdentity(content), owner);
 
+  /**
+   * Whether `content` lands on its shell's own claim (Notifications' list),
+   * not on an entity the shell hosts (a CRM record in Customers). Only an open
+   * aimed at a split (its header's view switcher) may duplicate the former
+   * there; the rail and Go To bring up the split already showing it, and an
+   * entity always stays in the one split that shows it.
+   */
+  const claimsItsShell = (content: SplitContent) =>
+    content.type === 'component' &&
+    claimOf(router.routes, toLocation(content).route) ===
+      `component:${content.id}`;
+
   // An open that reuses a view gives it the keyboard, as a new split takes
   // focus: otherwise focus stays where the open started, in a split that is
   // no longer active, whose keys then stop working. Focus moves after the
@@ -750,9 +784,12 @@ export function createSplitLayout(
   }
 
   /** Resolve an entity to its owning view, regardless of how that view renders it. */
-  function findOpenView(content: SplitContent): OpenView | undefined {
+  function findOpenView(
+    content: SplitContent,
+    options: { skip?: (view: ContentInstance) => boolean } = {}
+  ): OpenView | undefined {
     const identity = contentIdentity(content);
-    const instance = contentInstances.find(identity);
+    const instance = contentInstances.find(identity, undefined, options.skip);
     if (instance) {
       const split = state.splits.find((split) => split.id === instance.owner);
       return {
@@ -764,7 +801,7 @@ export function createSplitLayout(
     // Shells have no entity identity; find them by their route instead.
     if (identity.type !== 'component') return;
     const split = getSplitByContent(content.type, content.id);
-    if (split)
+    if (split && !options.skip?.({ owner: split.id, content: identity }))
       return {
         owner: split.id,
         content: identity,
@@ -1029,14 +1066,19 @@ export function createSplitLayout(
   function navigateSplit(
     id: SplitId,
     content: SplitContent,
-    navigateOptions: { replace?: boolean; referredFrom?: ReferredFrom } = {}
+    navigateOptions: {
+      replace?: boolean;
+      referredFrom?: ReferredFrom;
+      allowDuplicate?: boolean;
+    } = {}
   ): MaybePromise<NavigationResult> {
-    const { replace, referredFrom } = navigateOptions;
+    const { replace, referredFrom, allowDuplicate } = navigateOptions;
     const target = { location: toLocation(content) };
 
     return router.navigatePane(paneOf(id), target, {
       ...entryOptionsOf(content, { referredFrom }),
       replace,
+      allowDuplicate,
     });
   }
 
@@ -1085,6 +1127,13 @@ export function createSplitLayout(
     fireAndForget(router.removeEntries(paneOf(id), matches), 'split-layout');
   }
 
+  function releaseHistoryRemoval(
+    predicate: (content: SplitContent) => boolean
+  ) {
+    const matches = entryPredicates.get(predicate);
+    if (matches) router.releaseRemoval(matches);
+  }
+
   /**
    * Replace the content of a split with the provided content. If mergeHistory is true, the current history index will be replaced with the new content.
    */
@@ -1094,9 +1143,10 @@ export function createSplitLayout(
       next: SplitContent;
       mergeHistory?: boolean;
       referredFrom?: ReferredFrom;
+      allowDuplicate?: boolean;
     }
   ) {
-    const { next, mergeHistory, referredFrom } = options;
+    const { next, mergeHistory, referredFrom, allowDuplicate } = options;
     if (!findSplitById(id))
       return console.error(`Split with id ${id} not found`);
 
@@ -1107,7 +1157,11 @@ export function createSplitLayout(
     }
 
     fireAndForget(
-      navigateSplit(id, content, { replace: mergeHistory, referredFrom }),
+      navigateSplit(id, content, {
+        replace: mergeHistory,
+        referredFrom,
+        allowDuplicate,
+      }),
       'split-layout'
     );
   }
@@ -1187,11 +1241,14 @@ export function createSplitLayout(
     );
   }
 
-  function reset(id: SplitId) {
+  function reset(id: SplitId, options?: { replace?: boolean }) {
     if (!findSplitById(id))
       return console.error(`Split with id ${id} not found`);
 
-    fireAndForget(navigateSplit(id, DEFAULT_SPLIT_CONTENT), 'split-layout');
+    fireAndForget(
+      navigateSplit(id, DEFAULT_SPLIT_CONTENT, options),
+      'split-layout'
+    );
   }
 
   /** Mirrors a pane's new current entry onto its split, creating the split when the pane is new. */
@@ -1387,10 +1444,15 @@ export function createSplitLayout(
       goBack: () => back(currentSplit.id),
       goBackTo: (predicate: (content: SplitContent) => boolean) =>
         backTo(currentSplit.id, predicate),
-      reset: () => reset(currentSplit.id),
+      reset: (options) => reset(currentSplit.id, options),
       goForward: () => forward(currentSplit.id),
-      replace: ({ next, mergeHistory = false, referredFrom }) =>
-        replace(currentSplit.id, { next, mergeHistory, referredFrom }),
+      replace: ({ next, mergeHistory = false, referredFrom, allowDuplicate }) =>
+        replace(currentSplit.id, {
+          next,
+          mergeHistory,
+          referredFrom,
+          allowDuplicate,
+        }),
       adoptContentId: ({ type, nextId }) =>
         adoptContentId(currentSplit.id, type, nextId),
       removeFromHistory: (predicate: (content: SplitContent) => boolean) => {
@@ -1697,7 +1759,7 @@ export function createSplitLayout(
       closed = true;
 
       // Release focus lock to return focus to previously focused element
-      focusLock.release();
+      focusLock.release(true, options.returnFocus);
 
       setState('popovers', (prev) => {
         const newMap = new Map(prev);
@@ -2006,6 +2068,10 @@ export function createSplitLayout(
         next: content,
         referredFrom: options.referredFrom ?? null,
         mergeHistory: options.mergeHistory,
+        allowDuplicate:
+          options.allowDuplicate &&
+          options.handle !== undefined &&
+          claimsItsShell(content),
       });
 
       return { status: 'opened', split: splitHandle, sourceOwner };
@@ -2104,6 +2170,8 @@ export function createSplitLayout(
       }
     },
     removeSplit,
+    releaseHistoryRemoval,
+    settled: () => router.settled(),
     swapSplit,
     canSwapSplit,
     adjacentSplit,

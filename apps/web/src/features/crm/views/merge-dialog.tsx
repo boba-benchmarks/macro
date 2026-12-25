@@ -1,5 +1,5 @@
 import { formatLocale, t } from '@app/lib/i18n';
-import { EntityIcon } from '@core/component/EntityIcon';
+import { CrmRecordIcon } from '@core/component/CrmRecordIcon';
 import { isMobile } from '@core/mobile/isMobile';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
 import {
@@ -905,7 +905,8 @@ function CandidateLine(props: {
   return (
     <span class="flex min-w-0 flex-1 flex-col gap-0.5">
       <span class="flex min-w-0 items-center gap-1.5 text-sm font-medium text-ink">
-        <EntityIcon
+        <CrmRecordIcon
+          recordId={props.candidate.id}
           targetType={COPY[props.recordType].entityType}
           size="xs"
           class="shrink-0"
@@ -1195,6 +1196,12 @@ function ReviewBody(props: {
   /** The people merges that run with a company merge. */
   people?: JSX.Element;
 }) {
+  const leavingName = (person: MergeOtherCompanyPerson) => {
+    const source = props.review.sources.find(
+      (source) => source.id === person.contactId
+    );
+    return source ? mergeName(source) : (person.name ?? '');
+  };
   return (
     <div class="space-y-4">
       <ReviewSections
@@ -1203,6 +1210,22 @@ function ReviewBody(props: {
         survivor={props.survivor}
         valueLabel={props.valueLabel}
       />
+      <Show when={props.review.leavingPeople?.length}>
+        <Section title={t('crm.mergeLeavingCompanies')}>
+          <ul class="space-y-1 text-sm text-ink">
+            <For each={props.review.leavingPeople}>
+              {(person) => (
+                <li>
+                  {t('crm.mergeLeavesCompany', {
+                    name: leavingName(person),
+                    company: person.companyName,
+                  })}
+                </li>
+              )}
+            </For>
+          </ul>
+        </Section>
+      </Show>
       {props.people}
       <Section title={t('crm.mergeEmailSync')}>
         <ul class="space-y-1 text-sm text-ink">
@@ -1316,7 +1339,9 @@ function ReviewSections(props: {
       </Show>
       <Show
         when={
-          props.review.conflicts.length > 0 || props.review.linkedinConflict
+          props.review.conflicts.length > 0 ||
+          props.review.linkedinConflict ||
+          props.review.roleConflict
         }
       >
         <Section title={t('crm.mergeConflicts')}>
@@ -1367,6 +1392,30 @@ function ReviewSections(props: {
                       {(dropped) => (
                         <span class="block wrap-break-word">
                           <s>{linkedinLinkLabel(dropped.url)}</s>{' '}
+                          <span class="text-xs text-ink-extra-muted touch:block">
+                            {sourceName(dropped.recordId)}
+                          </span>
+                        </span>
+                      )}
+                    </For>
+                  </span>
+                </div>
+              )}
+            </Show>
+            <Show when={props.review.roleConflict}>
+              {(conflict) => (
+                <div class="grid grid-cols-[6rem_1fr_1fr] gap-3 px-3 py-2">
+                  <span class="min-w-0 truncate text-ink-muted">
+                    {t('crm.role')}
+                  </span>
+                  <span class="min-w-0 wrap-break-word text-ink">
+                    {conflict().kept}
+                  </span>
+                  <span class="min-w-0 text-ink-muted">
+                    <For each={conflict().dropped}>
+                      {(dropped) => (
+                        <span class="block wrap-break-word">
+                          <s>{dropped.role}</s>{' '}
                           <span class="text-xs text-ink-extra-muted touch:block">
                             {sourceName(dropped.recordId)}
                           </span>

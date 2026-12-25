@@ -65,8 +65,12 @@ where
                 domain.as_deref(),
                 name,
                 Utc::now(),
-                id,
-                import,
+                crate::companies_repo::ManualCreateOptions {
+                    recheck_member_access: import.is_none(),
+                    id,
+                    import,
+                    actor: access.member_user(),
+                },
             )
             .await
     }
@@ -91,14 +95,20 @@ where
         let include_hidden = access.include_hidden();
         self.companies_repository
             .create_contact_for_company_with_id(
-                &team_id,
-                &company_id,
+                crate::companies_repo::ContactCompanyTarget {
+                    team_id,
+                    company_id,
+                    include_hidden,
+                },
                 email.as_deref(),
                 name,
                 Utc::now(),
-                include_hidden,
-                id,
-                import,
+                crate::companies_repo::ManualCreateOptions {
+                    recheck_member_access: import.is_none(),
+                    id,
+                    import,
+                    actor: access.member_user(),
+                },
             )
             .await
     }
@@ -140,8 +150,12 @@ where
                     email.as_deref(),
                     name,
                     Utc::now(),
-                    id,
-                    import,
+                    crate::companies_repo::ManualCreateOptions {
+                        recheck_member_access: import.is_none(),
+                        id,
+                        import,
+                        actor: access.member_user(),
+                    },
                 )
                 .await;
         };
@@ -155,10 +169,50 @@ where
                 company_address,
                 name,
                 Utc::now(),
-                id,
-                import,
+                crate::companies_repo::ManualCreateOptions {
+                    recheck_member_access: import.is_none(),
+                    id,
+                    import,
+                    actor: access.member_user(),
+                },
             )
             .await
+    }
+
+    pub(super) async fn create_contact_with_domain_company_as(
+        &self,
+        access: &CrmTeamReceipt<MemberTeamRole>,
+        name: &str,
+        email: &str,
+    ) -> Result<CrmContact, CrmError> {
+        access.check_access(&self.companies_repository).await?;
+        let email = normalize_contact_email(email.trim())?;
+        let (_, raw_domain) = email
+            .split_once('@')
+            .ok_or_else(|| CrmError::InvalidRequest("contact email must contain '@'".into()))?;
+        let domain = normalize_company_domain(raw_domain)?;
+        if is_generic_email_domain(&domain) {
+            return Err(CrmError::InvalidRequest(
+                "generic email provider domains cannot be added as crm companies; omit the domain to create a company by name".into(),
+            ));
+        }
+        let company_name = validate_display_name(&domain)?;
+        let contact_name = validate_display_name(name)?;
+        let (contact, _) = self
+            .companies_repository
+            .create_contact_with_domain_company(
+                &access.team_id(),
+                crate::companies_repo::NewDomainContact {
+                    domain: &domain,
+                    company_name,
+                    email: &email,
+                    contact_name,
+                    now: Utc::now(),
+                    actor: access.member_user(),
+                },
+            )
+            .await?;
+        Ok(contact)
     }
 
     /// What `request`'s receipt says it made, when it made one: the record
@@ -169,10 +223,11 @@ where
         kind: ImportRecordKind,
         record_id: uuid::Uuid,
         completed: bool,
+        actor: Option<&str>,
     ) -> Result<ImportedRecord, CrmError> {
         let now = self
             .companies_repository
-            .import_record_now(&request.team_id, kind, &record_id)
+            .import_record_now_for_viewer(&request.team_id, kind, &record_id, actor)
             .await?;
         Ok(match now {
             Some(id) => ImportedRecord::Live {
@@ -193,6 +248,7 @@ where
         &self,
         request: &ImportRequest,
         kind: ImportRecordKind,
+        actor: Option<&str>,
         error: CrmError,
     ) -> Result<ImportedRecord, CrmError> {
         // A membership refusal was already classified, from one read, by the
@@ -207,7 +263,7 @@ where
             .filter(|receipt| receipt.made);
         match made {
             Some(receipt) => {
-                self.made_record(request, kind, receipt.record_id, receipt.completed)
+                self.made_record(request, kind, receipt.record_id, receipt.completed, actor)
                     .await
             }
             None => Err(error),
@@ -261,7 +317,7 @@ where
         self.authorize_import_team(access).await?;
         let now = self
             .companies_repository
-            .import_record_now(&access.team_id(), kind, &record_id)
+            .import_record_now_for_viewer(&access.team_id(), kind, &record_id, access.member_user())
             .await?;
         tracing::Span::current().record("found", now.is_some());
         Ok(now)
@@ -283,7 +339,13 @@ where
                 .await?;
             if receipt.made {
                 return self
-                    .made_record(&request, ImportRecordKind::Company, receipt.record_id, true)
+                    .made_record(
+                        &request,
+                        ImportRecordKind::Company,
+                        receipt.record_id,
+                        true,
+                        access.member_user(),
+                    )
                     .await;
             }
             let made = self
@@ -307,8 +369,13 @@ where
                     completed: true,
                 }),
                 Err(error) => {
-                    self.replay_or(&request, ImportRecordKind::Company, error)
-                        .await
+                    self.replay_or(
+                        &request,
+                        ImportRecordKind::Company,
+                        access.member_user(),
+                        error,
+                    )
+                    .await
                 }
             }
         }
@@ -344,6 +411,7 @@ where
                         ImportRecordKind::Contact,
                         receipt.record_id,
                         receipt.completed,
+                        parent.team().member_user(),
                     )
                     .await;
             }
@@ -376,8 +444,13 @@ where
                     completed,
                 }),
                 Err(error) => {
-                    self.replay_or(&request, ImportRecordKind::Contact, error)
-                        .await
+                    self.replay_or(
+                        &request,
+                        ImportRecordKind::Contact,
+                        parent.team().member_user(),
+                        error,
+                    )
+                    .await
                 }
             }
         }
@@ -403,9 +476,15 @@ where
             else {
                 return Ok(None);
             };
-            self.made_record(&request, kind, receipt.record_id, receipt.completed)
-                .await
-                .map(Some)
+            self.made_record(
+                &request,
+                kind,
+                receipt.record_id,
+                receipt.completed,
+                access.member_user(),
+            )
+            .await
+            .map(Some)
         }
         .await;
         let span = tracing::Span::current();
@@ -434,9 +513,15 @@ where
         else {
             return Ok(None);
         };
-        self.made_record(&request, kind, receipt.record_id, receipt.completed)
-            .await
-            .map(Some)
+        self.made_record(
+            &request,
+            kind,
+            receipt.record_id,
+            receipt.completed,
+            access.member_user(),
+        )
+        .await
+        .map(Some)
     }
 
     #[tracing::instrument(name = "crm.import.complete", skip_all, fields(team_id = %access.team_id(), request_id = %request.id, error.kind = tracing::field::Empty))]

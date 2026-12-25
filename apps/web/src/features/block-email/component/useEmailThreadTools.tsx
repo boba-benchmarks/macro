@@ -8,10 +8,12 @@ import type { EmailThreadListNavigation } from '@app/features/email-thread/conte
 import { useEmailThreadState } from '@app/features/email-thread/context/email-thread-state-context';
 import { useEmailThreadViewContext } from '@app/features/email-thread/context/email-thread-view-context';
 import { selectEmlMessage } from '@app/features/email-thread/core/thread-messages';
+import { useEmailLabelsDialog } from '@app/features/email-view/email-labels';
 import {
   emailSenderBucket,
   makeMoveToProjectAction,
 } from '@app/features/next-soup/actions';
+import { removeTrashedEmailsFromHistory } from '@app/features/next-soup/email-trash-history';
 import { useMaybeSoup } from '@app/features/next-soup/soup-context';
 import {
   openEntityInSplitFromUnifiedList,
@@ -19,8 +21,10 @@ import {
   undoTrashWithNotice,
 } from '@app/features/next-soup/utils';
 import { EmailReminderStatus } from '@app/features/reminders/email-reminder-status';
+import { useFeatureFlag } from '@app/lib/analytics/posthog';
 import { t } from '@app/lib/i18n';
 import type { BlockTool } from '@components/app/block-tool';
+import { useMaybePreviewPanel } from '@components/app/PreviewPanel';
 import { getPermissions } from '@core/component/SharePermissions';
 import { toast } from '@core/component/Toast/Toast';
 import {
@@ -28,7 +32,10 @@ import {
   ShareTrigger,
 } from '@core/component/TopBar/ShareButton';
 import { useShareModal } from '@core/component/TopBar/shareModal';
-import { ENABLE_EMAIL_SHARING } from '@core/constant/featureFlags';
+import {
+  ENABLE_EMAIL_SHARING,
+  enableEmailLabelManagement,
+} from '@core/constant/featureFlags';
 import { useUserId } from '@core/context/user';
 import { TOKENS } from '@core/hotkey/tokens';
 import { getActiveCommandByToken, runCommand } from '@core/hotkey/utils';
@@ -49,6 +56,7 @@ import SparkleIcon from '@icon/system/regular/sparkle.svg';
 import TrashIcon from '@icon/system/regular/trash-simple.svg';
 import SignalIcon from '@icon/system/regular/wave-sine.svg';
 import NoiseIcon from '@icon/system/regular/waveform.svg';
+import { LabelIcon } from '@property/tags/LabelPill';
 import { useEmailLinksQuery } from '@queries/email/link';
 import { queryReadyGate } from '@queries/gate';
 import type { JSX } from 'solid-js';
@@ -85,6 +93,9 @@ export type EmailThreadMenuActions = ReturnType<
 
 export function useEmailThreadTools(props: EmailThreadToolsOptions) {
   const emailCtx = useEmailThreadState();
+  const labelDialog = useEmailLabelsDialog();
+  const labelManagement = useFeatureFlag(enableEmailLabelManagement);
+  const canManageLabels = () => labelManagement().enabled && isOwnThread();
   const openShare = useShareModal(() => {
     const thread = emailCtx.thread();
     if (!thread) return;
@@ -97,9 +108,11 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
     };
   });
   const soup = useMaybeSoup();
+  const preview = useMaybePreviewPanel();
   const linksQuery = useEmailLinksQuery();
+  const userId = useUserId();
   const moveToProjectAction = makeMoveToProjectAction({
-    userId: useUserId(),
+    userId,
   });
 
   const isInvite = () => {
@@ -113,9 +126,19 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
     if (!thread || !queryReadyGate(linksQuery)) return false;
     return linksQuery.data.links.some((link) => link.id === thread.link_id);
   };
+  // Per-thread CRM exclusions apply to a member's own primary or secondary
+  // mailboxes, not promoted shared inboxes whose macro_id is dedicated.
+  const isOwnPersonalMailbox = () => {
+    const thread = emailCtx.thread();
+    const uid = userId();
+    if (!thread || !uid || !queryReadyGate(linksQuery)) return false;
+    return linksQuery.data.links.some(
+      (link) => link.id === thread.link_id && link.macro_id === uid
+    );
+  };
   const crmPrivacy = useThreadExclusionAction(
     () => props.id,
-    isOwnThread,
+    isOwnPersonalMailbox,
     () => emailCtx.thread()?.link_id
   );
 
@@ -189,6 +212,8 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
       );
       return;
     }
+    // In a preview, the host's own Mark done takes what it shows and moves on.
+    if (preview?.markDone()?.()) return;
     // Prefer the active Mark done command so it drives soup navigation and
     // notifications; fall back to archiving the thread directly. A command
     // can be found but still decline (condition/handler returns false, e.g.
@@ -230,6 +255,7 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
         'email-thread-tools'
       );
     }
+    const releaseHistory = removeTrashedEmailsFromHistory([thread.db_id]);
 
     const toastId = toast.success('Moved to Trash', {
       dismissStyle: 'icon',
@@ -243,9 +269,10 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
             // A host that shows the thread again confirms the Undo; one
             // that left it restores it off screen.
             const undone = undoTrashWithNotice(handle, {
-              restored: props.onTrashUndone
-                ? undefined
-                : () => toast.success('Restored from Trash'),
+              restored: () => {
+                releaseHistory();
+                if (!props.onTrashUndone) toast.success('Restored from Trash');
+              },
               failed: () => toast.failure('Failed to restore from Trash'),
             });
             props.onTrashUndone?.(thread.db_id, undone);
@@ -259,6 +286,8 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
     });
 
     handle.done.catch(() => {
+      // A failed Trash puts the thread back, as Undo does.
+      releaseHistory();
       toast.failure('Failed to move to Trash');
     });
   };
@@ -287,6 +316,19 @@ export function useEmailThreadTools(props: EmailThreadToolsOptions) {
   };
 
   const actions = {
+    labels: {
+      group: 'file',
+      get label() {
+        return t('emailViews.labels');
+      },
+      icon: LabelIcon,
+      condition: canManageLabels,
+      action: () => {
+        const thread = emailCtx.thread();
+        if (thread && canManageLabels())
+          labelDialog.open({ threadId: thread.db_id, linkId: thread.link_id });
+      },
+    },
     markDone: {
       label: 'Mark Done',
       icon: CheckCircleIcon,

@@ -122,13 +122,14 @@ automatic reload changes, credit purchases, and the sweep. Enable them
 together. Settlement without `ENABLE_AI_USAGE_ENFORCEMENT` finds nothing to
 settle, because only counted rows are chargeable.
 
-A requesting host presents the authentication service's own internal key,
-`AUTHENTICATION_SERVICE_SECRET_KEY`. In deployed Doppler configs this value is
-the Secrets Manager name; services resolve it at startup. Locally it is the
-key itself. The harness, scheduling, and cognition configs require the key
-regardless of `ENABLE_AI_USAGE_BILLING`; a missing key fails configuration
-loading even when billing is disabled. The billing flag controls settlement
-requests, not whether the authentication client is available. Hosts without
+A requesting host calls the authentication service's internal gRPC API
+(`authentication_service_rpc`) with its internal-CA certificate
+(`INTERNAL_RPC_CERTIFICATE`, `INTERNAL_RPC_PRIVATE_KEY`,
+`INTERNAL_RPC_CA_BUNDLE`); only the agent harness may settle. The harness
+requires the certificate unconditionally at startup regardless of
+`ENABLE_AI_USAGE_BILLING`; a missing one fails startup even when billing is
+disabled. The billing flag controls settlement requests, not whether the
+authentication client is available. Hosts without
 the recorder (document storage, the standalone trigger service, memory) are
 covered by the sweep alone; memory's usage is exempt and never chargeable.
 
@@ -356,7 +357,7 @@ requests settlement). Admission itself never records usage or calls settlement.
 | Session naming / ChatRename | [name generator gate](../../crates/ai/sessions/agent_session/core/src/name_generation.rs) | Harness main, the same settling recorder for `HaikuAgentSessionNameGenerator` (exempt, so never counted or settled) | [fallback without provider calls](../../crates/ai/sessions/agent_session/core/src/name_generation/test.rs) |
 | Repository chooser / AgentRepositoryChoice | [repository choice service](../../crates/ai/sessions/agent_harness/core/src/repository_choice.rs) | Harness main → `CursorContainerManager`, the same settling recorder | [deterministic bypass / typed model refusal](../../crates/ai/sessions/agent_harness/core/src/repository_choice/test.rs) |
 | Scheduled manual/cron/event model work / Automation | [shared executor](../../crates/ai/routines/scheduled_action/core/src/execution.rs) | [scheduled service](../../services/agent_harness_service/src/scheduling.rs): `pg_settling_recorder` for the condition classifier; agent targets are funded and metered by the harness | [claims, schedules, terminal events](../../crates/ai/routines/scheduled_action/core/src/execution/test.rs), [manual HTTP](../../crates/ai/routines/scheduled_action/inbound/src/axum_router/test.rs) |
-| Scheduled agent targets / session funding policy | [target runner](../../crates/ai/routines/scheduled_action/core/src/target_runner.rs) → session/harness admission | Target runtime's recorder, not duplicate scheduler metering | [delegation and typed errors](../../crates/ai/routines/scheduled_action/core/src/target_runner/test.rs), [routine error transport](../../crates/ai/sessions/agent_session/inbound/src/routine_sessions/test.rs) |
+| Scheduled agent targets / session funding policy | [target runner](../../crates/ai/routines/scheduled_action/core/src/target_runner.rs) → session/harness admission | Target runtime's recorder, not duplicate scheduler metering | [delegation and typed errors](../../crates/ai/routines/scheduled_action/core/src/target_runner/test.rs), [routine session service](../../crates/ai/sessions/agent_session/core/src/routines/service/test.rs) |
 | Memory, projection, call summary, dictation, chat rename / exempt | [shared admission policy](../../crates/billing/ai_billing/core/src/admission.rs) skips quota; ordinary permissions still apply | DCS/DSS configured recorders; [memory context](../../crates/ai/primitives/agent_tools/src/bin/memory/context.rs) uses T; DSS independent call-summary/dictation recorders use R | [all exempt features](../../crates/billing/ai_usage/core/src/counting/test.rs), [no billing I/O](../../crates/billing/ai_billing/core/src/admission/test.rs), [configured recording](../../crates/billing/ai_billing/outbound/src/composition/test.rs) |
 | Existing system task duplicate judge / Automation | [system attribution](../../crates/projects/tasks/task_dedup/outbound/src/judge.rs), no user quota gate | DSS main, independent R; system events stay uncounted | [system counting](../../crates/billing/ai_usage/core/src/counting/test.rs), [system recorder behavior](../../crates/billing/ai_billing/outbound/src/settling_recorder/test.rs) |
 | Billing summary (not execution) | [billing service policy](../../crates/billing/ai_billing/core/src/service.rs) | [authentication main](../../services/authentication_service/src/main.rs) configures the same flag plus `ENABLE_AI_USAGE_BILLING`, no usage producer | [settlement policy/free/unlimited/settlement](../../crates/billing/ai_billing/core/src/service/test.rs), [authentication configuration](../../services/authentication_service/src/config/test.rs) |
@@ -421,11 +422,10 @@ procedure. Operators must approve and record each release gate.
    participating config, and check its effective value there (each service's
    Doppler validation binary, such as `authentication_service_doppler_config`),
    before deploying the release that reads it.
-   Before starting the agent harness, MCP, or scheduled action service,
-   register `AUTHENTICATION_SERVICE_SECRET_KEY` (the authentication service's
-   Secrets Manager name in deployed configs)
-   in that service's Doppler config; those hosts refuse to start with the key
-   absent, regardless of billing flags.
+   Before starting the agent harness, register its internal-CA certificate
+   (`INTERNAL_RPC_CERTIFICATE`, `INTERNAL_RPC_PRIVATE_KEY`,
+   `INTERNAL_RPC_CA_BUNDLE`) in its Doppler config; it refuses to start
+   without them, regardless of billing flags.
    Verify the effective startup value for every replica/worker. Registration and
    hosted access require operator approval; code defaults are not proof of it.
 4. **Validate locally, then in an approved staging environment.** Use the checklist

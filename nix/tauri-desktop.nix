@@ -339,17 +339,17 @@
         );
 
       # The macrod agent daemon, bundled with the desktop app as a Tauri
-      # sidecar, supervised by the app (src-tauri desktop/macrod.rs).
+      # sidecar so "run agents on this computer" needs no separate download.
       # The standalone release tarballs keep their own musl/darwin pipeline in
       # build_agent_daemon_on_tag.yml.
       macrodBinary = workspaceBinary {
         pname = "macrod";
-        package = "macrod";
+        package = "macrod_cli";
       };
       # The sidecar of the Intel Mac app.
       macrodX86_64Darwin = workspaceBinary {
         pname = "macrod";
-        package = "macrod";
+        package = "macrod_cli";
         target = "x86_64-apple-darwin";
         crane = craneLibX86_64Darwin;
       };
@@ -517,6 +517,7 @@
           (lib.fileset.fileFilter (file: file.hasExt "sql") ../crates/local_cache/cache_turso/src)
           # cache-core embeds its unrecorded-schema marker with `include_bytes!`.
           ../crates/local_cache/cache_core/src/schema_change/unrecorded.schema
+          ../crates/local_cache/soup_filter_cache_adapter/src/mail/trash_restore.graphql
           ../apps/web/tauri/src-tauri/tauri.macos.conf.json
         ];
         inherit frontend;

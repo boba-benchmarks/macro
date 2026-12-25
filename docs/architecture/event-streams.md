@@ -11,8 +11,10 @@ are relative to `crates/platform/events/event_stream`.
 
 ## How the live stream works
 
-Each DSS process runs its own ungrouped Kafka consumer over the public topics
-(`inbound/src/stream_consumer.rs`), as main's webhook stream consumer did. A
+Each `event_stream_service` process runs its own ungrouped Kafka consumer over
+the public topics (`inbound/src/stream_consumer.rs`). The gateway and the
+local proxy route `/dss/events/*` and `/dss/webhook/events/stream` to that
+service, so clients keep the storage service's paths. A
 freshly started process seeks every partition to its first record of the
 last 2 minutes (`KafkaEventConsumer::assign_topics_since`, by broker
 timestamp) and fills the feed with what was published before it started,
@@ -42,7 +44,7 @@ the durable delivery.
   add samples of every event type to
   `core/src/catalog/access_samples.json` (or list an always-internal
   type in `ALWAYS_INTERNAL` in `core/src/catalog/test.rs`). New families ship
-  `Preview` (flag `public-event-stream`) first.
+  `Preview` first.
 - New access-changing event: return its `Invalidation` in
   `core/src/invalidations.rs`; if its topic is internal, add it to
   `ACCESS_CHANGE_TOPICS` and `StreamMacroEvent`.
@@ -99,8 +101,8 @@ the durable delivery.
 - A stream re-validates the headers it opened with every 60 s, so an expired
   session closes it as `revoked`; clients reconnect with a fresh credential.
 - Resuming (main's contract, which macrod, teammates and the SDK rely on):
-  `resume=true` with a `Last-Event-ID` works the same on every stream,
-  flagged or not. A UUIDv7 broker event id, or one macrod mints from a
+  `resume=true` with a `Last-Event-ID` works the same on every stream. A
+  UUIDv7 broker event id, or one macrod mints from a
   timestamp, replays the feed's events minted or published (broker record
   timestamp) from 5 s before it on, except that event; clients drop repeats
   by id. Publish time catches an event an outbox published long after it
@@ -109,8 +111,8 @@ the durable delivery.
   (`FEED_RETENTION`, 4,096 events) are kept. Never refused: an unreadable id
   opens live, an older one replays what is kept. Without `resume=true` a
   `Last-Event-ID` is ignored, so a browser `EventSource` never replays. A
-  resuming stream closes as `lagged` (naming its last delivered event id)
-  when its buffer fills; a live-only unflagged stream skips instead.
+  stream closes as `lagged` (naming its last delivered event id) when its
+  buffer fills.
 - Heartbeats: every response carries `x-macro-stream-heartbeat: 20`; streams
   hear `event: heartbeat` (data `{}`, no id) after the events before it, and
   none while this process' consumer is not progressing. Every stream opens
@@ -122,12 +124,7 @@ the durable delivery.
   publisher's trace (`kafka_util::record_trace_context`). Nobody else gets
   one; persisted webhooks never.
 - `ContactsOf` admits a subscriber who has the user in their directory
-  (directed; DSS reads it through the `contacts-list-reads` flag).
-- Without the flag a stream behaves as before: `*` matches every stable
-  event (main's contract; agents rely on it), `family.*` is a literal name,
-  preview events are never delivered, and any `*` string passes validation
-  as a literal. `filters::WildcardSupport` says
-  which wildcards each delivery honours.
+  (directed; the stream reads it through the `contacts-list-reads` flag).
 
 ## Memory
 

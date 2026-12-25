@@ -74,16 +74,26 @@ type Args = {
    * role's Session Manager channels. Stack config `operator_exec`.
    */
   operatorExec: boolean;
+  /**
+   * The KMS keys (ARNs) whose public halves the service publishes as the
+   * connector service's client keys at `/connectors/jwks.json`
+   * (`CONNECTOR_CLIENT_JWKS_KMS_KEY_IDS` in Doppler names the same keys):
+   * every key allowed to sign as Macro's client, including any being rotated
+   * in or out. The task role may read their public halves
+   * (`kms:GetPublicKey`) and nothing else; each key's own policy must allow
+   * the role too. Stack config `connector_client_jwks_kms_key_arns`.
+   */
+  connectorClientJwksKmsKeyArns: string[];
 };
 
 /**
  * The agent harness service. Replicated in every environment: each replica
- * claims the sessions whose live actors it holds through Postgres ownership,
- * and commands are broadcast through the shared Redis deployment so the
- * responsible replica can execute them. The Kafka consumer group splits
- * partitions across live tasks; ownership plus Redis routing is what makes
- * that split correct.
- *
+ * claims the sessions whose live actors it holds through Postgres ownership
+ * (`harness_replica.address`) and forwards session commands directly to peer
+ * tasks over private VPC mTLS gRPC on TCP `:8449` (no NLB or extra target
+ * group). The Kafka consumer group splits partitions across live tasks;
+ * ownership plus direct replica-addressed mTLS gRPC routing makes that split
+ * correct.
  */
 export class AgentHarnessService extends pulumi.ComponentResource {
   public role: aws.iam.Role;
@@ -394,6 +404,9 @@ export class AgentHarnessService extends pulumi.ComponentResource {
     );
 
     const mcpOauthKms = this.createMcpOauthKmsKey(tags);
+    const connectorClientJwks = this.allowConnectorClientJwks(
+      args.connectorClientJwksKmsKeyArns
+    );
 
     const image = new EcrImage(
       `${BASE_NAME}-ecr-image-${stack}`,
@@ -614,7 +627,6 @@ export class AgentHarnessService extends pulumi.ComponentResource {
               // Daytona cleanup can make two 30-second stop attempts. Give the
               // draining replica time to release capacity before ECS kills it.
               stopTimeout: 120,
-              // Shared by the harness and up to eight restricted Deno children.
               cpu: 4096,
               memory: 8192,
               environment: [
@@ -647,6 +659,7 @@ export class AgentHarnessService extends pulumi.ComponentResource {
               portMappings: [
                 { containerPort: 8111, hostPort: 8111, protocol: 'tcp' },
                 { containerPort: 2222, hostPort: 2222, protocol: 'tcp' },
+                { containerPort: 8449, hostPort: 8449, protocol: 'tcp' },
                 {
                   appProtocol: 'http',
                   name: `${BASE_NAME}-tcp-${stack}`,
@@ -683,6 +696,7 @@ export class AgentHarnessService extends pulumi.ComponentResource {
           ...repoStorage.mountTargets,
           ...args.configurationSecrets,
           ...mcpOauthKms,
+          ...connectorClientJwks,
           gatewayTargetGroup.listener_rule,
           ...publicHostRules,
           ...sharedApiRules,
@@ -793,6 +807,37 @@ export class AgentHarnessService extends pulumi.ComponentResource {
     return [rolePolicy, dopplerKeyId];
   }
 
+  /**
+   * Let the task role read the public halves of the connector client keys
+   * the service publishes, so it can build `/connectors/jwks.json` at
+   * startup (it refuses to start when a listed key can't be read). Nothing
+   * when none are listed.
+   */
+  private allowConnectorClientJwks(keyArns: string[]) {
+    if (keyArns.length === 0) {
+      return [];
+    }
+    return [
+      new aws.iam.RolePolicy(
+        `${BASE_NAME}-connector-client-jwks-policy`,
+        {
+          role: this.role.id,
+          policy: {
+            Version: '2012-10-17',
+            Statement: [
+              {
+                Action: ['kms:GetPublicKey'],
+                Resource: keyArns,
+                Effect: 'Allow',
+              },
+            ],
+          },
+        },
+        { parent: this }
+      ),
+    ];
+  }
+
   private initializeSecurityGroups({
     vpcId,
   }: {
@@ -816,6 +861,20 @@ export class AgentHarnessService extends pulumi.ComponentResource {
         description: 'Allow all outbound traffic',
         cidrIpv4: '0.0.0.0/0',
         ipProtocol: '-1',
+        tags: this.tags,
+      },
+      { parent: this }
+    );
+
+    new aws.vpc.SecurityGroupIngressRule(
+      `${BASE_NAME}-internal-rpc-in`,
+      {
+        securityGroupId: serviceSg.id,
+        description: 'Internal replica-to-replica mTLS gRPC command forwarding',
+        referencedSecurityGroupId: serviceSg.id,
+        ipProtocol: 'tcp',
+        fromPort: 8449,
+        toPort: 8449,
         tags: this.tags,
       },
       { parent: this }

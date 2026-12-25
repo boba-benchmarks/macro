@@ -1,7 +1,7 @@
 # The observability EKS cluster in Ohio. Argo CD syncs main from this path.
 {
   nixidy.target = {
-    repository = "https://github.com/macro-inc/macro.git";
+    repository = "git@github.com:macro-inc/macro-internal.git";
     branch = "main";
     rootPath = "./infra/k8s/observability/cluster/manifests/prod";
   };
@@ -52,6 +52,17 @@
       "10.88.0.0/24"
       "10.88.1.0/24"
     ];
+    # ../aws settings `privateIngest`: the internal NLB behind the
+    # PrivateLink endpoint service. On since the AWS layer made its target
+    # group; a binding to a missing one would hold every new edge pod unready.
+    privateIngest = {
+      enable = true;
+      targetGroup = "obs-k8s-otlp-private";
+      sourceCidrs = [
+        "10.88.48.0/27"
+        "10.88.48.32/27"
+      ];
+    };
   };
 
   # ../aws settings `hosts.argocd`, which also makes its DNS record and
@@ -90,4 +101,38 @@
       ];
     };
   };
+
+  # ../aws settings and outputs (README "Forgejo").
+  macro.forgejo = {
+    hostname = "git.macro-internal.com";
+    targetGroup = "obs-k8s-forgejo";
+    ssh = {
+      hostname = "ssh.git.macro-internal.com";
+      targetGroup = "obs-k8s-forgejo-ssh";
+      # Its node's tag in the tailnet (`macro.tailscale`), which the policy
+      # lets members reach on tcp:22 and the operator's tag owns.
+      tailnet.tag = "tag:forgejo";
+    };
+    # ../aws outputs forgejo_db_address and forgejo_db_secret_arn
+    # (`nix run .#tofu -- main output`), as `{ host; secretArn; }`. Forgejo
+    # runs 0 replicas, with nothing that needs AWS, while null.
+    database = {
+      host = "observability-forgejo.c7laebw90i5d.us-east-2.rds.amazonaws.com";
+      secretArn = "arn:aws:secretsmanager:us-east-2:569036502058:secret:rds!db-15fe1783-35cf-42c0-9f09-cec4d93e7506-cAIFqn";
+    };
+  };
+  # ../aws settings `tailnet` (README "Tailnet"): the tailnet Forgejo's SSH
+  # is on, through the operator's OAuth client in `oauthSecret`.
+  macro.tailscale = {
+    tailnet = "tail41eab0.ts.net";
+    oauthSecret = "observability/k8s/tailscale-operator";
+  };
+  macro.forgejoRunners.privateCidrs = [
+    # The VPC (../aws), the cluster's Service range
+    # (`aws eks describe-cluster`: kubernetesNetworkConfig.serviceIpv4Cidr)
+    # and link-local.
+    "10.88.0.0/16"
+    "172.20.0.0/16"
+    "169.254.0.0/16"
+  ];
 }

@@ -144,39 +144,6 @@ async fn stream_caches_tools_system_and_conversation() {
 }
 
 #[test]
-fn only_probed_models_load_tools_by_reference() {
-    let client = Arc::new(
-        anthropic::Client::builder()
-            .api_key("test-anthropic-key")
-            .build()
-            .unwrap(),
-    );
-    let loads_by_reference = |id: &str| {
-        AnthropicModel::new(Model::try_from(id).unwrap(), client.clone()).loads_tools_by_reference()
-    };
-    for id in [
-        "anthropic/claude-haiku-4-5",
-        "anthropic/claude-opus-4-7",
-        "anthropic/claude-opus-4-8",
-        "anthropic/claude-opus-5",
-        "anthropic/claude-opus-5-5",
-        "anthropic/claude-sonnet-4-6",
-        "anthropic/claude-sonnet-5",
-        "anthropic/claude-sonnet-5-5",
-    ] {
-        assert!(loads_by_reference(id), "{id}");
-    }
-    for id in [
-        "anthropic/claude-fable-5",
-        "anthropic/claude-fable-5-1",
-        "anthropic/claude-opus-4-6",
-        "anthropic/claude-opus-4-8-unreleased",
-    ] {
-        assert!(!loads_by_reference(id), "{id}");
-    }
-}
-
-#[test]
 fn max_output_tokens_is_each_models_cap() {
     let client = Arc::new(
         anthropic::Client::builder()
@@ -197,20 +164,7 @@ fn max_output_tokens_is_each_models_cap() {
     ] {
         assert_eq!(cap(id), 128_000, "{id}");
     }
-    for id in [
-        "anthropic/claude-haiku-4-5",
-        "anthropic/claude-opus-4-5",
-        "anthropic/claude-sonnet-4-5",
-        "anthropic/claude-sonnet-4-0",
-        "anthropic/claude-sonnet-4-20250514",
-    ] {
+    for id in ["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-5"] {
         assert_eq!(cap(id), 64_000, "{id}");
-    }
-    for id in [
-        "anthropic/claude-opus-4-1",
-        "anthropic/claude-opus-4-0",
-        "anthropic/claude-opus-4-20250514",
-    ] {
-        assert_eq!(cap(id), 32_000, "{id}");
     }
 }

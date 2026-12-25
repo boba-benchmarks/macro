@@ -6,6 +6,8 @@ pub mod set_email_sync;
 /// Toggle the `hidden` flag on a `crm_companies` row.
 pub mod set_company_hidden;
 
+/// Company logo changes.
+pub mod set_company_logo;
 /// Set the team-scoped display-name override (`custom_name`) on a
 /// `crm_companies` row.
 pub mod set_company_name;
@@ -13,12 +15,19 @@ pub mod set_company_name;
 /// Toggle the `hidden` flag on a `crm_contacts` row.
 pub mod set_contact_hidden;
 
+/// Make a company or person private, or Team again.
+pub mod record_visibility;
+
 /// Add or remove one of a company's domains.
 pub mod company_domains;
 
 pub mod contact_emails;
 /// Set or remove a contact's LinkedIn profile.
 pub mod contact_linkedin;
+/// Read and replace contact phone numbers.
+pub mod contact_phones;
+/// Set or remove a contact's role.
+pub mod contact_role;
 pub mod set_contact_company;
 pub mod set_contact_email;
 /// Set the display name (`name`) on a `crm_contacts` row.
@@ -183,7 +192,8 @@ pub fn crm_router<C, St, Eas, Auth, S>(state: CrmRouterState<C, St, Eas, Auth>) 
 where
     C: CrmService
         + crm_core::email_policy_api::EmailPolicyService
-        + crm_core::email_policy_preview::EmailPreviewService,
+        + crm_core::email_policy_preview::EmailPreviewService
+        + crm_core::record_visibility::RecordVisibilityApi,
     St: CrmStageService,
     Eas: EntityAccessService,
     Auth: MacroAuthorizationService,
@@ -217,8 +227,17 @@ where
             put(set_company_hidden::handler::<C, St, Eas, Auth>),
         )
         .route(
+            "/companies/{company_id}/logo",
+            put(set_company_logo::handler::<C, St, Eas, Auth>),
+        )
+        .route(
             "/companies/{company_id}/name",
             put(set_company_name::handler::<C, St, Eas, Auth>),
+        )
+        .route(
+            "/companies/{company_id}/visibility",
+            get(record_visibility::get_company_handler::<C, St, Eas, Auth>)
+                .put(record_visibility::set_company_handler::<C, St, Eas, Auth>),
         )
         .route(
             "/companies/{company_id}/domains",
@@ -261,6 +280,11 @@ where
             put(set_contact_hidden::handler::<C, St, Eas, Auth>),
         )
         .route(
+            "/contacts/{contact_id}/visibility",
+            get(record_visibility::get_contact_handler::<C, St, Eas, Auth>)
+                .put(record_visibility::set_contact_handler::<C, St, Eas, Auth>),
+        )
+        .route(
             "/contacts/{contact_id}/email",
             put(set_contact_email::handler::<C, St, Eas, Auth>),
         )
@@ -279,9 +303,19 @@ where
             put(set_contact_name::handler::<C, St, Eas, Auth>),
         )
         .route(
+            "/contacts/{contact_id}/phones",
+            put(contact_phones::set_handler::<C, St, Eas, Auth>)
+                .get(contact_phones::get_handler::<C, St, Eas, Auth>),
+        )
+        .route(
             "/contacts/{contact_id}/linkedin",
             put(contact_linkedin::set_handler::<C, St, Eas, Auth>)
                 .delete(contact_linkedin::remove_handler::<C, St, Eas, Auth>),
+        )
+        .route(
+            "/contacts/{contact_id}/role",
+            put(contact_role::set_handler::<C, St, Eas, Auth>)
+                .delete(contact_role::remove_handler::<C, St, Eas, Auth>),
         )
         .route(
             "/settings",
@@ -305,6 +339,8 @@ where
         )
         .with_state(state)
 }
+
+pub(crate) const COMPANY_ARCHIVED_REFUSAL: &str = "the company is archived, so this change can't be made; restoring an archived company needs the team admin or owner role, and a private company can be restored only by its owner";
 
 /// HTTP response mapping for the owning CRM domain error.
 #[derive(Debug, thiserror::Error)]
@@ -368,10 +404,53 @@ impl IntoResponse for CrmHttpError {
                     message: "thread exclusions are not available".into(),
                 }),
             ),
+            CrmError::PrivateRecordsUnavailable => (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    message: "private CRM records are not available".into(),
+                }),
+            ),
+            CrmError::PrivateRecordsAvailabilityUnknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    message: "couldn't check whether private CRM records are available; try again"
+                        .into(),
+                }),
+            ),
+            CrmError::PrivateRecordRefused(eligibility) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    message: eligibility.refusal().into(),
+                }),
+            ),
+            CrmError::ContactPhonesUnavailable => (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    message: "phone numbers are not available".into(),
+                }),
+            ),
+            CrmError::ContactPhonesAvailabilityUnknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    message: "couldn't check whether phone numbers are available; try again".into(),
+                }),
+            ),
             CrmError::SelectiveEmailUnavailable => (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
                     message: "selective email contribution is not available".into(),
+                }),
+            ),
+            CrmError::MultiInboxUnavailable => (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    message: "multi-inbox email contribution is not available".into(),
+                }),
+            ),
+            CrmError::SharedInboxAccessRequired => (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    message: "managing a shared inbox requires being a team admin or owner connected to that inbox".into(),
                 }),
             ),
             CrmError::EmailPolicyConflict => (
@@ -380,6 +459,12 @@ impl IntoResponse for CrmHttpError {
                     message:
                         "email contribution changed; inspect the current policy before retrying"
                             .into(),
+                }),
+            ),
+            CrmError::LogoUrlImportRefused => (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    message: CrmError::LogoUrlImportRefused.to_string().into(),
                 }),
             ),
             CrmError::EmailPolicySharingRefused => (
@@ -406,6 +491,12 @@ impl IntoResponse for CrmHttpError {
                     message: "email contribution preview reached its work budget".into(),
                 }),
             ),
+            CrmError::EmailCorrespondentsDeadline => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    message: "reading recent mail took too long; try again".into(),
+                }),
+            ),
             CrmError::StageEditRoleRequired(role) => (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
@@ -419,7 +510,7 @@ impl IntoResponse for CrmHttpError {
             CrmError::CompanyHidden => (
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
-                    message: "crm company is archived; restore it before making this change".into(),
+                    message: COMPANY_ARCHIVED_REFUSAL.into(),
                 }),
             ),
             CrmError::CompanyDomainTaken(holder) => {
@@ -438,7 +529,7 @@ impl IntoResponse for CrmHttpError {
             CrmError::CompanyAlreadyExistsForTeam => (
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
-                    message: "a crm company already exists for this domain; get it with GET /crm/companies/by-domain, which returns an archived company to team admins only".into(),
+                    message: "a crm company already exists for this domain; get it with GET /crm/companies/by-domain, which returns it only when the caller can see it".into(),
                 }),
             ),
             CrmError::ContactAlreadyExistsForCompany => (
@@ -465,6 +556,9 @@ impl IntoResponse for CrmHttpError {
                     message: "crm records are busy; retry later".into(),
                 }),
             ),
+            CrmError::Upstream(error) => {
+                return <upstream_error::UpstreamError as IntoResponse>::into_response(error);
+            }
             CrmError::InvalidTeamId | CrmError::StorageLayerError(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {

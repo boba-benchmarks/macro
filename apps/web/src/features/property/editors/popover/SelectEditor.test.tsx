@@ -97,6 +97,7 @@ function setup(value = property) {
     canEdit: () => true,
     editorOpen,
     openEditor: () => setEditorOpen(true),
+    editorSection: () => undefined,
     closeEditor: () => setEditorOpen(false),
     restoreFocus: () => {},
     onSave,
@@ -172,6 +173,8 @@ it('keeps all task statuses available', () => {
     'IN_REVIEW',
     'COMPLETED',
     'CANCELED',
+    'BACKLOG',
+    'DUPLICATE',
   ]);
 });
 

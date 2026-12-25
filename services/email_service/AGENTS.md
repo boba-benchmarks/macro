@@ -1,9 +1,9 @@
 # email_service
 
-The service behind the gateway's `/email` prefix: the email API and the SQS
+The `/email` service: the email API and SQS
 workers (`pubsub_workers`: sync, backfill, label writes, link management,
 attachments, CRM). Policy lives in `crates/email`; see the
-[architecture](../../docs/architecture/email-backend.md).
+[architecture and CRM workers](../../docs/architecture/email-backend.md#crm-population).
 
 ## Checks
 
@@ -41,9 +41,9 @@ attachments, CRM). Policy lives in `crates/email`; see the
 - Program runs read sign-in emails redacted (`rewrite_program_json`).
 - `AttachmentDeleted`: a newer draft revision owns the rows; skip it.
 - Local debug workers run on 2 MiB stacks: pass Gmail calls as a `BoxFuture`.
-- `POST /internal/admin/mail` runs the control plane's `mail` (harness only).
-- Without `POSTHOG_API_KEY` Outlook flags read off and agent mailboxes answer
-  `not_an_agent`. `gmail_emulator` needs every `OVERRIDE_*` it lists, with
+- Internal gRPC (`email_service_rpc`, `:8448`, mTLS) requires `INTERNAL_RPC_*`.
+- `POSTHOG_API_KEY` is required; a failed flag read is off, and agent mailboxes
+  then answer `not_an_agent`. `gmail_emulator` needs every `OVERRIDE_*` it lists, with
   `OVERRIDE_GOOGLE_OAUTH_TOKEN_INFO_URL`, or calendar sync never starts.
 
 [IMAP host integration](../../docs/architecture/imap-engine.md#host-integration) (in process), [Outlook sync](../../docs/runbooks/outlook-sync.md),

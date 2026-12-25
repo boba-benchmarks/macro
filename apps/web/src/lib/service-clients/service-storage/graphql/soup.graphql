@@ -111,6 +111,21 @@ query MailAccounts {
 		id
 		emailLinks {
 			...MailAccountFields
+			syncStatus
+			sendAs { emailAddress displayName }
+			aliasSignatures { emailAddress signature }
+		}
+	}
+}
+
+# MailAccounts for a server from before alias signatures, which refuses the
+# whole document: the web app can go live before the server does.
+query MailAccountsWithoutAliasSignatures {
+	user {
+		id
+		emailLinks {
+			...MailAccountFields
+			syncStatus
 			sendAs { emailAddress displayName }
 		}
 	}
@@ -220,6 +235,8 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 	}
 	... on GraphqlSoupInitiative {
         appearance
+		folderId
+		parentFolderId
 		metadata { ownerId createdAt updatedAt viewedAt }
 		viewerPermission {
 			__typename
@@ -229,6 +246,7 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 	}
 	... on GraphqlSoupDocument {
         appearance
+        taskDependencies { ...TaskDependencyStateFields }
 		documentName: name
 		ownerId
 		fileType
@@ -237,6 +255,10 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 		updatedAt
 		viewedAt
 		deletedAt
+		viewerPermission {
+			__typename
+			... on GraphqlAccessLevelPermission { accessLevel }
+		}
 		subType {
 			__typename
 			... on GraphqlTaskSubType {
@@ -265,6 +287,8 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 		projectName: name
 		ownerId
 		parentId
+		initiativeId
+		appearance
 		createdAt
 		updatedAt
 		viewedAt
@@ -410,6 +434,7 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 	}
 	...GraphqlCrmContactFields
 	... on GraphqlSoupCrmContact {
+		contactRole: role
 		properties {
 			...SoupPropertyFields
 		}
@@ -417,6 +442,8 @@ fragment SoupItemPreviewFields on GraphqlSoupEntity {
 	... on GraphqlSoupCrmCompany {
 		crmTeamId: teamId
 		crmCompanyName: name
+		iconUrl
+		customLogoFileId
 		description
 		emailSync
 		hidden
@@ -541,6 +568,13 @@ fragment SoupPropertyValueFields on GraphqlPropertyValue {
 	}
 	... on GraphqlSelectOptionPropertyValue {
 		optionIds
+		selectedOptions {
+			__typename
+			id
+			group
+			sourceOptionId
+			displayOrder
+		}
 	}
 	... on GraphqlEntityReferencePropertyValue {
 		references {
@@ -762,6 +796,13 @@ fragment SoupNotificationNavigationMetadataFields on GraphqlNotifEvent {
 	... on GraphqlInboxReauthRequiredMetadata {
 		inboxReauthRequiredEmailAddress: emailAddress
 	}
+	... on GraphqlTeamMemberJoinedMetadata {
+		teamMemberJoinedTeamId: teamId
+		teamMemberJoinedTeamName: teamName
+		teamMemberJoinedMemberId: memberId
+		teamMemberJoinedMemberName: memberName
+		teamMemberJoinedJoinMethod: joinMethod
+	}
 	... on GraphqlCrmEmailSharingChangedMetadata {
 		crmEmailSharingChangedTeamId: teamId
 		crmEmailSharingChangedReason: reason
@@ -779,6 +820,11 @@ fragment SoupNotificationNavigationMetadataFields on GraphqlNotifEvent {
 		agentSignInExpiryComputerName: computerName
 		agentSignInExpiryStage: stage
 		agentSignInExpiryExpiresAt: expiresAt
+	}
+	... on GraphqlAccountManagerNoticeMetadata {
+		accountManagerNoticeGrantId: grantId
+		accountManagerNoticeStage: stage
+		accountManagerNoticeManagerName: managerName
 	}
 	... on GraphqlComputerSetupMetadata {
 		computerSetupComputerId: computerId

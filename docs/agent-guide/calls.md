@@ -21,9 +21,8 @@ call`, `Call a channel or contact`, and `Manage call links`. `Start an instant c
 without creating a meeting, the same setup reached from `New Call` beside
 Calendar's `New event` or `Create` → `Call` (`C C`). Scheduled calls are created
 through Calendar and can be shared with people who do not have a Macro account.
-Verify signed-in joins for both instant and scheduled links with
-`enable-programmatic-calls` on and off: the app's empty POST must work even
-with its `Content-Type: application/json` header. Guest joins send a JSON body
+Verify signed-in joins for both instant and scheduled links: the app's empty
+POST must work even with its `Content-Type: application/json` header. Guest joins send a JSON body
 through the separate public endpoint.
 The channel/contact option opens the recipient picker. Starting a channel call
 connects the creator without waiting for recording, transcription, or recipient
@@ -38,8 +37,7 @@ before the scheduled start) resumes as the same entry in a new room; otherwise,
 and for channel and instant calls, use Start call or Call again to start a new
 entry.
 Check a stale incoming notification and a disconnect during permission setup:
-neither may create or join a replacement call. These joins work for signed-in
-human sessions with `enable-programmatic-calls` off as well as on.
+neither may create or join a replacement call.
 
 Channel navigation uses `open_call_tab=<callId>` to show a selected call's
 waiting room without joining, and `open_call_tab=true` to return to its call tab.
@@ -267,8 +265,8 @@ contain only the call ID and tab kind, never transcript or message contents.
 
 Adding Granola in **Settings → Integrations** (Granola Business or Enterprise
 API key) is the only setup; there are no sync controls. Sync needs a
-connection that provides Granola's API; one that does not (Macro Connect holds
-Granola as tools only) reads **Connected · Meetings don't sync**.
+connection that provides Granola's API; one that does not (tools only) reads
+**Connected · Meetings don't sync**.
 Within about 30 seconds the backend registers a Granola webhook at the widest
 scope the key allows, and removing or disabling the connection stops sync. Notes
 whose first summary is generated, edited, or shared after that are imported as
@@ -391,6 +389,9 @@ LiveKit speaking state. Background noise can also activate this audio indicator.
 With the `enable-call-channel-thread` server flag on for the caller, a new call in a channel stores
 `channel_thread` as its discussion, and `CallRecord.discussion` says so. Past channel calls, calls
 already running, and calls with no channel keep `call_chat`, and behave as described elsewhere here.
+With `enable-message-translation` on, foreign-language channel discussion messages
+keep Translate beside their timestamp in saved-call Chat and transcript views.
+Translation does not apply to speech transcript segments or standalone call chat.
 
 While a call is active and you have not joined, a compact **Call in progress**
 card stays above the composer with a light success tint, live duration, attendee
@@ -1045,20 +1046,8 @@ part that plays (**Download part 2**, saved as "<call> Part 2");
 `GET /call/record/{id}/recording?part=N` reads any part. A part 0 whose own
 row has no file yet plays the call's own recording.
 
-The backend-free regressions are the full call host:
-`CALL_FULL_HOST=true bunx playwright test --config src/features/channel/Call/discussion/browser-test/playwright.config.ts stop-recording.browser.e2e.ts resume-recording.browser.e2e.ts`
-(`?recording=owner` for the owner, otherwise a participant; `stopped=true`
-joins a stopped call; `recordingLatency=<ms>` is how long the server takes to
-answer a stop or resume (300 ms by default; 2000 shows the pending chip);
-`recordingStop=fail`, `recordingResume=fail`,
-`recordingResume=rollback` (announces the resume and the stop that undoes it,
-then fails), `recordingResume=late-fail` (answers the resume, then a moment
-later announces the rollback, as when the recorder won't start);
-`leaveLatency=<ms>` is how long Disconnect takes to leave; the
-`fixture-recording-stopped` and `fixture-recording-resumed` window events are
-the owner acting elsewhere; `STOP_RECORDING_SCREENSHOT_DIR` and
-`RESUME_RECORDING_SCREENSHOT_DIR` save screenshots). A real stop or resume
-needs a local stack with Doppler (real LiveKit) and a recording bucket.
+Verify a stop or resume on a local stack with Doppler (real LiveKit) and a
+recording bucket.
 
 ### Programs in calls
 
@@ -1236,7 +1225,8 @@ For local collector verification and the exporter fixture, see
 
 An agent teammate (`enable-agent-teammates`) joins calls from its own computer
 and speaks with the voice in its repository's `config/voice.json`: the one
-picked when it was invited, or set later from **Team → Members** (see
+picked when it was invited, a random voice from the catalog when none was picked,
+or one set later from **Team → Members** (see
 [agent teammates](settings.md#agent-teammates)). A changed voice applies from
 the agent's next call. Its speech runs through Macro's speech gateway on the
 agent harness service (`/brain/inference/stt` and `/brain/inference/tts`, the

@@ -333,6 +333,7 @@ mod code_mode {
                 activity_truncated: false,
                 result: Some(serde_json::json!({"data": source.len()})),
                 error: None,
+                permission: None,
             })
         }
     }
@@ -1100,6 +1101,7 @@ mod code_mode {
             _: &MacroUserIdStr<'static>,
             _: &ToolCaller,
             _: Option<uuid::Uuid>,
+            _: bool,
         ) -> Result<code_execution_core::RunEnvironment, CodeModeError> {
             Ok(code_execution_core::RunEnvironment::default())
         }
@@ -1148,25 +1150,17 @@ mod code_mode {
             .unwrap();
         assert!(path.status.success(), "Deno 2.9.6 must be on PATH");
         let binary: std::path::PathBuf = String::from_utf8(path.stdout).unwrap().trim().into();
-        let deno = code_execution_outbound::deno::DenoRunner::new(
-            binary.clone(),
-            scratch.path().join("runs"),
-            128,
-        )
-        .await
-        .unwrap();
-        let checker = code_execution_outbound::deno::check::DenoChecker::new(
-            binary,
-            scratch.path().join("checks"),
-            1,
-            4,
-            64 * 1024,
+        let environment = code_execution_environment_outbound::in_process::start(
+            code_execution_environment_outbound::InProcessSettings {
+                deno: binary,
+                scratch: scratch.path().to_owned(),
+                heap_mb: 128,
+            },
         )
         .await
         .unwrap();
         let runner = code_execution_core::ExecutionService::new(
-            Arc::new(deno),
-            Arc::new(checker),
+            Arc::new(environment),
             code_execution_core::Limits::default(),
         )
         .unwrap();
@@ -1232,4 +1226,7 @@ mod code_mode {
         assert_eq!(receipt["status"], "succeeded", "{revised}");
         assert_eq!(receipt["result"], serde_json::json!({"data": 7}));
     }
+
+    mod flag_off;
+    mod permissions;
 }

@@ -150,6 +150,30 @@ export type CreatePropertyDefinitionRequest = {
 export type CreatePropertyScope = 'user' | 'team';
 
 /**
+ * Add a status to a catalog.
+ */
+export type CreateStatusOptionRequest = {
+    /**
+     * `#RRGGBB`; omitted to use the group's color.
+     */
+    color?: string | null;
+    /**
+     * One of backlog, unstarted, started, completed, canceled. Fixed once
+     * created.
+     */
+    group: string;
+    /**
+     * Chosen by the client, so a retried create returns the status it made.
+     */
+    id: string;
+    name: string;
+    /**
+     * The team's catalog; omitted for the caller's own.
+     */
+    team_id?: string | null;
+};
+
+/**
  * Data type for property values, determining storage and validation.
  */
 export type DataType = 'BOOLEAN' | 'DATE' | 'DATE_RANGE' | 'NUMBER' | 'STRING' | 'SELECT_NUMBER' | 'SELECT_STRING' | 'TAG' | 'ENTITY' | 'LINK';
@@ -241,6 +265,10 @@ export type EntityPropertyResponse = {
  */
 export type EntityPropertyWithDefinition = {
     definition: PropertyDefinition;
+    /**
+     * The definition's options on reads. A task Status write carries only
+     * the option it stored.
+     */
     options?: Array<PropertyOption> | null;
     property: EntityProperty;
     value?: null | PropertyValue;
@@ -311,6 +339,15 @@ export type MergeTagRequest = {
      * The team label every entity carrying `option_id` is retagged with.
      */
     target_option_id: string;
+};
+
+/**
+ * Setting write scoped to the controller the user last viewed.
+ */
+export type PatchTaskSettingsRequest = {
+    prevent_completing_blocked_tasks: boolean;
+    scope: TaskSettingsScope;
+    team_id?: string | null;
 };
 
 /**
@@ -422,11 +459,26 @@ export type PropertyDefinitionWithOptionsResponse = {
  * A selectable option for select-type properties (service representation).
  */
 export type PropertyOption = {
+    /**
+     * An archived option stays on the values that hold it but is no longer
+     * offered for new ones.
+     */
+    archived?: boolean;
     color: string | null;
     created_at: string;
     display_order: number;
+    /**
+     * The option's group; each property defines its values (Status: its
+     * category).
+     */
+    group?: string | null;
     id: string;
+    owner?: null | PropertyOwner;
     property_definition_id: string;
+    /**
+     * The option this owned copy was made from.
+     */
+    source_option_id?: string | null;
     updated_at: string;
     value: PropertyOptionValue;
 };
@@ -435,10 +487,25 @@ export type PropertyOption = {
  * Property option response (API representation).
  */
 export type PropertyOptionResponse = {
+    /**
+     * An archived option stays on the values that hold it but is no longer
+     * offered for new ones.
+     */
+    archived?: boolean;
     color?: string | null;
     displayOrder: number;
+    /**
+     * The option's group; each property defines its values (Status: its
+     * category).
+     */
+    group?: string | null;
     id: string;
+    owner?: null | PropertyOwner;
     propertyDefinitionId: string;
+    /**
+     * The option this owned copy was made from.
+     */
+    sourceOptionId?: string | null;
     value: PropertyOptionValue;
 };
 
@@ -575,6 +642,22 @@ export type PropertyValue = {
 };
 
 /**
+ * The new order of a catalog's statuses: each listed status takes its
+ * position as its display order; statuses not listed keep theirs. A built-in
+ * status stands for the catalog's copy of it.
+ */
+export type ReorderStatusOptionsRequest = {
+    /**
+     * Every active status of the catalog, each once, in the new order.
+     */
+    option_ids: Array<string>;
+    /**
+     * The team's catalog; omitted for the caller's own.
+     */
+    team_id?: string | null;
+};
+
+/**
  * Option for select number properties in requests.
  */
 export type SelectNumberOption = {
@@ -594,6 +677,14 @@ export type SelectStringOption = {
  * Type-safe request for setting entity property values.
  */
 export type SetEntityPropertyRequest = {
+    /**
+     * Task dependencies to add to the currently stored relationships.
+     */
+    add_ids?: Array<string> | null;
+    /**
+     * Task dependencies to remove from the currently stored relationships.
+     */
+    remove_ids?: Array<string> | null;
     value?: null | SetPropertyValue;
 };
 
@@ -668,6 +759,30 @@ export type TagSetResponse = {
 };
 
 /**
+ * A policy and the caller's edit capability.
+ */
+export type TaskCompletionSettings = {
+    can_edit: boolean;
+    prevent_completing_blocked_tasks: boolean;
+    scope: TaskSettingsScope;
+    team_id?: string | null;
+    team_name?: string | null;
+};
+
+/**
+ * Both policies available to the authenticated user.
+ */
+export type TaskSettings = {
+    personal: TaskCompletionSettings;
+    team?: null | TaskCompletionSettings;
+};
+
+/**
+ * The account or team that controls one completion policy.
+ */
+export type TaskSettingsScope = 'personal' | 'team';
+
+/**
  * Request to update a property option in place. Omitted fields keep their current value.
  * The option id is preserved, so the change propagates to every entity referencing it.
  */
@@ -684,6 +799,22 @@ export type UpdatePropertyOptionRequest = {
      * New string value (label text). Only valid for SelectString and Tag properties.
      */
     value?: string | null;
+};
+
+/**
+ * Rename or recolor a status. Omitted fields keep their value.
+ */
+export type UpdateStatusOptionRequest = {
+    /**
+     * `#RRGGBB`, or an empty string to use the group's color again.
+     */
+    color?: string | null;
+    name?: string | null;
+    /**
+     * For a built-in status, the team's catalog whose copy to edit; omitted
+     * for the caller's own. Ignored for a catalog's own status.
+     */
+    team_id?: string | null;
 };
 
 export type ListPropertiesData = {
@@ -1101,9 +1232,9 @@ export type BulkUpdateEntityPropertyOptionsData = {
 
 export type BulkUpdateEntityPropertyOptionsErrors = {
     /**
-     * Invalid request, a property is not multi-select, or an option does not belong to its property
+     * Invalid request, invalid options, or DEPENDENCY_OPTION_DELTA_UNSUPPORTED for Blocked by/Blocking. Use PUT /properties/entities/{entity_type}/{entity_id}/{property_id} with add_ids/remove_ids for dependencies.
      */
-    400: unknown;
+    400: string;
     /**
      * No edit access to the entity
      */
@@ -1113,6 +1244,8 @@ export type BulkUpdateEntityPropertyOptionsErrors = {
      */
     500: unknown;
 };
+
+export type BulkUpdateEntityPropertyOptionsError = BulkUpdateEntityPropertyOptionsErrors[keyof BulkUpdateEntityPropertyOptionsErrors];
 
 export type BulkUpdateEntityPropertyOptionsResponses = {
     /**
@@ -1149,7 +1282,7 @@ export type SetEntityPropertyErrors = {
      */
     400: unknown;
     /**
-     * No edit access to the entity
+     * Insufficient access to the entity or changed task dependencies
      */
     403: unknown;
     /**
@@ -1308,9 +1441,9 @@ export type BulkUpdateEntitiesPropertyOptionsData = {
 
 export type BulkUpdateEntitiesPropertyOptionsErrors = {
     /**
-     * Invalid request, the property is not multi-select, or an option does not belong to the property
+     * Invalid request, invalid options, or DEPENDENCY_OPTION_DELTA_UNSUPPORTED for Blocked by/Blocking. Use PUT /properties/entities/{entity_type}/{entity_id}/{property_id} with add_ids/remove_ids for dependencies.
      */
-    400: unknown;
+    400: string;
     /**
      * Unauthenticated
      */
@@ -1321,6 +1454,8 @@ export type BulkUpdateEntitiesPropertyOptionsErrors = {
     500: unknown;
 };
 
+export type BulkUpdateEntitiesPropertyOptionsError = BulkUpdateEntitiesPropertyOptionsErrors[keyof BulkUpdateEntitiesPropertyOptionsErrors];
+
 export type BulkUpdateEntitiesPropertyOptionsResponses = {
     /**
      * Per-entity results: each entity applied, skipped, or failed
@@ -1329,6 +1464,141 @@ export type BulkUpdateEntitiesPropertyOptionsResponses = {
 };
 
 export type BulkUpdateEntitiesPropertyOptionsResponse2 = BulkUpdateEntitiesPropertyOptionsResponses[keyof BulkUpdateEntitiesPropertyOptionsResponses];
+
+export type CreateStatusOptionData = {
+    body: CreateStatusOptionRequest;
+    path?: never;
+    query?: never;
+    url: '/properties/status_options';
+};
+
+export type CreateStatusOptionErrors = {
+    /**
+     * Invalid name, group or color
+     */
+    400: unknown;
+    /**
+     * Not an owner or admin of the team
+     */
+    403: unknown;
+    /**
+     * Custom statuses are not available
+     */
+    404: unknown;
+    /**
+     * Duplicate name, id in use, or the catalog is full
+     */
+    409: unknown;
+};
+
+export type CreateStatusOptionResponses = {
+    201: PropertyOption;
+};
+
+export type CreateStatusOptionResponse = CreateStatusOptionResponses[keyof CreateStatusOptionResponses];
+
+export type ReorderStatusOptionsData = {
+    body: ReorderStatusOptionsRequest;
+    path?: never;
+    query?: never;
+    url: '/properties/status_options/order';
+};
+
+export type ReorderStatusOptionsErrors = {
+    /**
+     * Not an owner or admin of the team
+     */
+    403: unknown;
+    /**
+     * The ids are not every active status of the catalog, each once
+     */
+    404: unknown;
+};
+
+export type ReorderStatusOptionsResponses = {
+    /**
+     * Reordered
+     */
+    204: void;
+};
+
+export type ReorderStatusOptionsResponse = ReorderStatusOptionsResponses[keyof ReorderStatusOptionsResponses];
+
+export type UpdateStatusOptionData = {
+    body: UpdateStatusOptionRequest;
+    path: {
+        /**
+         * Status option ID
+         */
+        option_id: string;
+    };
+    query?: never;
+    url: '/properties/status_options/{option_id}';
+};
+
+export type UpdateStatusOptionErrors = {
+    /**
+     * Invalid name or color
+     */
+    400: unknown;
+    /**
+     * Not an owner or admin of the team
+     */
+    403: unknown;
+    /**
+     * No active status the caller can edit
+     */
+    404: unknown;
+    /**
+     * Duplicate name
+     */
+    409: unknown;
+};
+
+export type UpdateStatusOptionResponses = {
+    200: PropertyOption;
+};
+
+export type UpdateStatusOptionResponse = UpdateStatusOptionResponses[keyof UpdateStatusOptionResponses];
+
+export type ArchiveStatusOptionData = {
+    body?: never;
+    path: {
+        /**
+         * Status option ID
+         */
+        option_id: string;
+    };
+    query?: {
+        /**
+         * For a built-in status, the team's catalog whose copy to archive;
+         * omitted for the caller's own. Ignored for a catalog's own status.
+         */
+        team_id?: string;
+    };
+    url: '/properties/status_options/{option_id}/archive';
+};
+
+export type ArchiveStatusOptionErrors = {
+    /**
+     * Not an owner or admin of the team
+     */
+    403: unknown;
+    /**
+     * No status the caller can edit
+     */
+    404: unknown;
+    /**
+     * The catalog's last unstarted or completed status
+     */
+    409: unknown;
+};
+
+export type ArchiveStatusOptionResponses = {
+    200: PropertyOption;
+};
+
+export type ArchiveStatusOptionResponse = ArchiveStatusOptionResponses[keyof ArchiveStatusOptionResponses];
 
 export type ListTagsData = {
     body?: never;
@@ -1451,3 +1721,42 @@ export type PromoteTagResponses = {
 };
 
 export type PromoteTagResponse = PromoteTagResponses[keyof PromoteTagResponses];
+
+export type GetTaskSettingsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/properties/task_settings';
+};
+
+export type GetTaskSettingsErrors = {
+    401: unknown;
+    404: unknown;
+    500: unknown;
+};
+
+export type GetTaskSettingsResponses = {
+    200: TaskSettings;
+};
+
+export type GetTaskSettingsResponse = GetTaskSettingsResponses[keyof GetTaskSettingsResponses];
+
+export type PatchTaskSettingsData = {
+    body: PatchTaskSettingsRequest;
+    path?: never;
+    query?: never;
+    url: '/properties/task_settings';
+};
+
+export type PatchTaskSettingsErrors = {
+    401: unknown;
+    403: unknown;
+    409: unknown;
+    500: unknown;
+};
+
+export type PatchTaskSettingsResponses = {
+    200: TaskSettings;
+};
+
+export type PatchTaskSettingsResponse = PatchTaskSettingsResponses[keyof PatchTaskSettingsResponses];

@@ -11,6 +11,7 @@ use {
     import_core::ports::NotionRunRepo, import_core::ports::SharedEntity,
     import_core::ports::WorkspaceWriter,
 };
+mod depth;
 mod drive;
 mod host;
 
@@ -216,8 +217,8 @@ async fn team_folder_link_does_not_open_an_owner_only_child(pool: PgPool) -> any
 }
 
 /// No user holds any connection.
-fn no_connections() -> Arc<connectors_outbound::composition::Connectors> {
-    Arc::new(connectors_outbound::fake::FakeConnectors::new().build())
+fn no_connections() -> Arc<integrations_core::mcp_runtime::Connectors> {
+    Arc::new(integration_catalog::fake::FakeConnectors::new().build())
 }
 
 #[sqlx::test(migrator = "macro_db_migrator::MACRO_DB_MIGRATIONS")]
@@ -399,7 +400,7 @@ async fn the_personal_mirror_root_and_paths_survive_two_runs(pool: PgPool) -> an
 }
 
 #[sqlx::test(migrator = "macro_db_migrator::MACRO_DB_MIGRATIONS")]
-async fn teamless_shared_imports_keep_markdown_defaults(pool: PgPool) -> anyhow::Result<()> {
+async fn teamless_imports_start_with_link_sharing_off(pool: PgPool) -> anyhow::Result<()> {
     let users = users(&pool).await?;
     sqlx::query!(
         "DELETE FROM team_user WHERE user_id = $1",
@@ -460,15 +461,13 @@ async fn teamless_shared_imports_keep_markdown_defaults(pool: PgPool) -> anyhow:
                         .id
                 }
             };
-            let expected = match visibility {
-                ImportVisibility::Shared => Some(AccessLevel::Edit),
-                ImportVisibility::Personal => None,
-            };
+            // Without a team, nothing starts link-shared, so a shared import
+            // opens to nobody else either.
             assert_eq!(
                 access
                     .get_document_access(&document, Some(&users.teammate.0))
                     .await?,
-                expected,
+                None,
                 "{kind}, {visibility:?}"
             );
         }

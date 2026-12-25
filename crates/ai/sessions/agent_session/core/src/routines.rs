@@ -31,6 +31,28 @@ pub trait RoutineSessions: Send + Sync + 'static {
         command: PromptRoutineSession,
     ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send;
 
+    /// Submit the first prompt with an optional `reasoning_effort` (`"low"`,
+    /// `"medium"`, `"high"`) configured on the session right before the prompt
+    /// runs. Defaults to [`Self::prompt`] when not overridden.
+    fn prompt_with_reasoning_effort(
+        &self,
+        command: PromptRoutineSession,
+        reasoning_effort: Option<String>,
+    ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send {
+        let _ = reasoning_effort;
+        self.prompt(command)
+    }
+
+    /// Submit a follow-up prompt to an existing session (e.g., `MessageRun` on a
+    /// subagent child session) without rejecting already-prompted sessions.
+    fn follow_up(
+        &self,
+        command: PromptRoutineSession,
+    ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send {
+        let _ = command;
+        async { Err(RoutineSessionError::OperationFailed) }
+    }
+
     /// Read the initial action's progress, never the session's latest turn alone.
     fn status(
         &self,
@@ -62,6 +84,72 @@ pub trait RoutineSessions: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), RoutineSessionError>> + Send {
         let _ = command;
         async { Err(RoutineSessionError::OperationFailed) }
+    }
+}
+
+impl<T: RoutineSessions> RoutineSessions for std::sync::Arc<T> {
+    fn validate(
+        &self,
+        command: ValidateRoutineSession,
+    ) -> impl Future<Output = Result<ValidatedRoutineSession, RoutineSessionError>> + Send {
+        (**self).validate(command)
+    }
+
+    fn prepare(
+        &self,
+        command: PrepareRoutineSession,
+    ) -> impl Future<Output = Result<PreparedRoutineSession, RoutineSessionError>> + Send {
+        (**self).prepare(command)
+    }
+
+    fn prompt(
+        &self,
+        command: PromptRoutineSession,
+    ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send {
+        (**self).prompt(command)
+    }
+
+    fn prompt_with_reasoning_effort(
+        &self,
+        command: PromptRoutineSession,
+        reasoning_effort: Option<String>,
+    ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send {
+        (**self).prompt_with_reasoning_effort(command, reasoning_effort)
+    }
+
+    fn follow_up(
+        &self,
+        command: PromptRoutineSession,
+    ) -> impl Future<Output = Result<RoutinePromptAccepted, RoutineSessionError>> + Send {
+        (**self).follow_up(command)
+    }
+
+    fn status(
+        &self,
+        command: RoutineSessionAction,
+    ) -> impl Future<Output = Result<RoutineActionStatus, RoutineSessionError>> + Send {
+        (**self).status(command)
+    }
+
+    fn cancel(
+        &self,
+        command: RoutineSessionAction,
+    ) -> impl Future<Output = Result<(), RoutineSessionError>> + Send {
+        (**self).cancel(command)
+    }
+
+    fn activity(
+        &self,
+        command: RoutineSessionAction,
+    ) -> impl Future<Output = Result<RoutineActivity, RoutineSessionError>> + Send {
+        (**self).activity(command)
+    }
+
+    fn delete(
+        &self,
+        command: RoutineSessionAction,
+    ) -> impl Future<Output = Result<(), RoutineSessionError>> + Send {
+        (**self).delete(command)
     }
 }
 

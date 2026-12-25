@@ -51,7 +51,8 @@ export type SdkVerb =
 const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
   'agent-harness': {
     read: `
-      getAgentAutoArchivePreferences getAgentCodingPreferences getAgentSandboxSize getAgentSession
+      getAgentAutoArchivePreferences getAgentCodingPreferences getAgentDefaults getAgentSandboxSize
+      getAgentSession
       getAgentSessionAutoArchive getAgentSessionChanges getAgentSessionChangesPatch getCodeExecution
       getAgentSessionLog getAgentSessionFoldedLog getAgentSessionPermissions getSessionReview
       getAgentVoiceSample listTeammateEvents
@@ -65,7 +66,8 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     searched: 'discoverConnectedApps searchConnectedAppTools',
     created: 'createAgentSession createSessionReview',
     edited: `
-      putAgentAutoArchivePreferences putAgentCodingPreferences putAgentSandboxSize chooseAgentMode
+      putAgentAutoArchivePreferences putAgentCodingPreferences putAgentDefaults putAgentSandboxSize
+      chooseAgentMode
       putAgentSessionAutoArchive updateAgentSessionPermissions editQueuedAction
       putAgentSessionSandboxSize setAgentNextWake ackTeammateEvents
     `,
@@ -142,7 +144,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     cancelled: 'discardCalendarReplacement',
   },
   cognition: {
-    listed: 'listSkills listImportEntities',
+    listed: 'listSkills listImportEntities listAiUsageLedger',
     added: 'trackImportEntity',
     rejected: 'declineImportEntity',
     imported: 'importNotionPage',
@@ -180,6 +182,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     unblocked: 'unblockSender',
     restored: 'recoverDraftTransfer',
     created: 'createDraft createLabel createAgentMailSnapshot',
+    renamed: 'renameLabel',
     scheduled: 'upsertScheduledMessage',
     deleted: 'deleteScheduledDraft deleteDraft deleteEmailFilter deleteLabel',
     added: 'addDraftAttachment addForwardedAttachment',
@@ -226,10 +229,12 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     created: 'createPropertyDefinition',
     deleted:
       'deletePropertyDefinition deletePropertyOption deleteEntityProperty',
-    added: 'addPropertyOption addEntityPropertyOption',
+    added: 'addPropertyOption addEntityPropertyOption createStatusOption',
     removed: 'removeEntityPropertyOption',
+    reordered: 'reorderStatusOptions',
+    archived: 'archiveStatusOption',
     edited: `
-      updatePropertyOption bulkUpdateEntityPropertyOptions setEntityProperty
+      updatePropertyOption updateStatusOption bulkUpdateEntityPropertyOptions setEntityProperty
       bulkUpdateEntitiesPropertyOptions
     `,
   },
@@ -240,7 +245,8 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     read: `
       getAccountManagerGrant getAccountManagerPair getDocumentAnchors getSelfBot getBot meetingLookup
       meetingInvitePermissions getCallRecord getCallSharePermissions previewSmartTag getActivity getChannel
-      getMyChannelAccessRequest getChannelAccessRequest getContactByEmail getContact getCompany getCompanyByDomain
+      getMyChannelAccessRequest getChannelAccessRequest getContactByEmail getContact getCrmContactPhones getCompany getCompanyByDomain
+      getCrmCompanyVisibility getCrmContactVisibility
       getCrmPipeline getCrmPipelinePermissions getCrmPipelineStageRequirements getCrmPipelineTable
       getCrmEmailPolicy getCrmEmailPrivacy getCrmEmailRulePreview getCrmEmailRuleRevision
       getCrmMemberAccess getCrmTeamSettings getCrmTeamStages getDatabase getDatabasePermissions getDatabaseRowHistory
@@ -260,13 +266,14 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
       exportCrmPipelineCsv getBatchCallRecordPreview getCallRecording getCrmPipelineCsv getDatabaseQuery getDocumentMarkdown getInitiativeActivity getInitiativeDescription getSavedViewDefinition readCanvasScene readDesign readIllustratorDocument readPhotoshopDocument readPresentation readSpreadsheet readWordDocument
       getTaskTemplate getProjectTemplate captureProjectTemplate getTimer getTimeSummary exportTime getCrmTrashRemoval
       getPlannedSession
+      getArtifact getArtifactVersion getArtifactVersionFiles
     `,
     listed: `
       eventCatalog listAccountManagers listAgents listBots listBotChannels listBotTokens listOccurrences
       listTeamCalendar listTeamOutOfOffice meetingList meetingListActive listChannelLabels
       getChannelAttachments listChannelBots getChannelParticipants getChannels listCrmBlockedDomains
-      listCrmEmailPolicyHistory listCrmExcludedEmailThreads
-      listCompanyContacts listCrmPipelines listCrmPipelineDetails getCrmPipelineRows listDatabases listDatabaseColumnCasts
+      listCrmEmailCorrespondents listCrmEmailPolicyHistory listCrmExcludedEmailThreads
+      listCompanyContacts listCrmPipelines listTrashedCrmPipelines listCrmPipelineDetails getCrmPipelineRows listDatabases listDatabaseColumnCasts
       listDatabaseWebhooks getUserDocumentsHandler getSystemSkillsHandler externalChats
       externalChatMessages externalChatMessageAttachments listFavorites listForms
       listAccessibleForms getGithubPullRequestFacets getGithubPullRequestTasks listHarnesses
@@ -276,6 +283,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
       getCallParticipants getLiveCalls listCrmRecordPipelineEntries listHarnessDirectory listHarnessResidents listSavedViewDefinitions pageInitiatives
       listTaskTemplates listProjectTemplates listTimeEntries listCrmSharedMailboxes listCrmTrash
       listPlannedSessions listTaskPlannedSessions
+      listArtifactVersions
     `,
     searched: `
       searchContacts taskSimilaritySearchHandler passwordsAgentSearch
@@ -283,8 +291,8 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     `,
     queried: `
       previewCrmEmailRules validateCrmEmailRules previewCrmMerge
-      previewCrmMailboxRemoval
-      queryCrmPipelineRows queryDatabases postItemsSoupAst
+      previewCrmMailboxRemoval previewCrmRecordDeletion
+      queryCrmPipelineRows queryDatabases readDatabases postItemsSoupAst
       calculateSpreadsheet
     `,
     checked: `
@@ -302,14 +310,16 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
       entityMessageCreate createProjectHandler createUserApiKey createWebhook
       createSavedViewDefinition createSpreadsheet createPresentation saveDatabaseQuery startCall
       createTaskTemplate createProjectTemplate applyProjectTemplate passwordsAgentCreate
+      createArtifact publishArtifactVersion
     `,
     edited: `
       passwordsAgentUpdate passwordsAgentSetTotp
       updateCrmEmailPolicy updateCrmEmailPrivacy
       resetCrmTeamStages updateAgent editAnchor patchBot meetingUpdate editCallRecord
       editCallTranscript patchChannel setChannelPicture setEmailSync setCompanyHidden
-      setCrmCompanyName setContactHidden setCrmContactName setCrmContactLinkedin
-      removeCrmContactLinkedin applyCrmPipelineOps
+      setCrmCompanyName setCrmCompanyLogo setContactHidden setCrmContactName setCrmContactLinkedin
+      removeCrmContactLinkedin setCrmContactRole removeCrmContactRole setCrmContactPhones applyCrmPipelineOps
+      setCrmCompanyVisibility setCrmContactVisibility
       updateCrmPipelinePermissions setCrmPipelineStageRequirement putCrmTeamSettings
       putCrmTeamStages applyDatabaseOps updateDatabasePermissions convertDatabaseColumn
       presaveDocumentHandler editDocument saveDocumentHandler editDocumentWithAi simpleSave
@@ -331,6 +341,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
       permanentlyDeleteProject deleteUserApiKey deleteWebhook
       deleteSavedViewDefinition
       deleteTaskTemplate deleteProjectTemplate deleteTimeEntry deletePlannedSession
+      deleteCrmRecords
     `,
     removed: `
       removeBotFromChannelByBot removeParticipants removeFavoriteByEntity removePinHandler
@@ -352,7 +363,8 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     `,
     uploaded: 'uploadFile externalChatUpload',
     archived: 'trashCrmPipeline',
-    restored: 'revertDeleteDocument revertDeleteProject restoreCrmTrashRecords',
+    restored:
+      'revertDeleteDocument revertDeleteProject restoreCrmTrashRecords restoreArtifactVersion',
     shared: `
       meetingShare toggleShareWithTeam shareCrmPipeline accessRequestsDirect
       shareWithChannel
@@ -370,7 +382,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
       leaveCall
     `,
     confirmed: `
-      respondToAccountManagerRequest resolveChannelAccessRequest accessRequestsResolve
+      respondToAccountManagerRequest acceptAccountManagerGrant resolveChannelAccessRequest accessRequestsResolve
       approveHarnessPairing claimHarnessPairing agentApprovalsAgentUse
     `,
     submitted: 'submitFormResponse',
@@ -391,7 +403,7 @@ const methods: Record<string, Partial<Record<SdkVerb, string>>> = {
     `,
     labeled: 'setChannelLabel',
     marked: 'setEmailFollowup externalChatRead',
-    ran: 'claimAccountManagerToken startTimer',
+    ran: 'startTimer',
     stopped: 'stopTimer',
     scheduled: 'planTime',
     moved: 'updatePlannedSession',

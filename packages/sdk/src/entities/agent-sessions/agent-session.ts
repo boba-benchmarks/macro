@@ -22,7 +22,7 @@ import type { MacroClient } from '../../utils/client';
 import type { Agent } from '../agents/agent';
 import type { Channel } from '../channels/channel';
 import { shareWithChannel } from '../channels/share';
-import { MacroEntity } from '../entity';
+import { FavoritableEntity } from '../entity';
 import { EntityAccess } from '../sharing/access';
 import {
   type SharePermissionOptions,
@@ -216,8 +216,13 @@ export type CreateManagedSessionOptions = {
   repoBranch?: string;
 };
 
-/** A managed or externally hosted coding-agent session. */
-export class AgentSession extends MacroEntity<AgentSessionResponse> {
+/**
+ * A managed or externally hosted coding-agent session. Favorite it with
+ * `favorite()` or `macro.favorites.add(session)`.
+ */
+export class AgentSession extends FavoritableEntity<AgentSessionResponse> {
+  readonly entityType = 'agent_session' as const;
+
   /** Access requests and direct user grants. */
   readonly access = new EntityAccess(this.client, 'agent_session', this);
 
@@ -910,6 +915,11 @@ export class AgentSession extends MacroEntity<AgentSessionResponse> {
 
   /** Persisted reviews scoped to this session, with or without a code execution. */
   readonly reviews = {
+    /**
+     * Save a review block on this session.
+     *
+     * @write
+     */
     create: (input: CreateReviewOptions) =>
       SessionReview.createForSession(this.client, this, input),
     byId: (id: string) => SessionReview.byId(this.client, this, id),
@@ -917,6 +927,11 @@ export class AgentSession extends MacroEntity<AgentSessionResponse> {
 
   /** Views shown in this session at once, with nothing saved. */
   readonly views = {
+    /**
+     * Show a view to the user now, saving nothing.
+     *
+     * @write
+     */
     present: (view: SessionView) => presentView(this.client, this, view),
   };
 

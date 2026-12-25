@@ -1,7 +1,14 @@
+import { setImmediate } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { parseDatabaseCsv } from '../../database/core/csv';
 import type { DatabaseViewColumn } from '../../database/core/database-view';
-import { encodePipelineCsv, planPipelineImport } from './pipeline-csv';
+import { isValidE164PhoneNumber } from './phone';
+import {
+  encodePipelineCsv,
+  importContactPhones,
+  pipelineImportSummary,
+  planPipelineImport,
+} from './pipeline-csv';
 
 const columns: DatabaseViewColumn[] = [
   {
@@ -298,4 +305,278 @@ describe('a generic pipeline', () => {
       'Launch site,Doing',
     ]);
   });
+});
+
+it('imports people and valid numbers while counting invalid phone numbers', () => {
+  const phone: DatabaseViewColumn = {
+    id: 'phone-property',
+    name: 'Phone',
+    dataType: 'STRING',
+    isMultiSelect: false,
+    options: [],
+    writable: true,
+  };
+  const plan = planPipelineImport(
+    parseDatabaseCsv(
+      'Email,Name,Phone,Mobile\nfirst@example.com,Example,+1 202 555 (0)143; +12025550144,0012025550143\nsecond@example.com,Other,2025550143; invalid; +12025550144,+12025550143\nthird@example.com,No number,invalid,+1 211 555 0143'
+    )._unsafeUnwrap(),
+    {
+      recordType: 'contact',
+      primaryColumnId: 'contact',
+      columns: [phone],
+      isValidPhoneNumber: isValidE164PhoneNumber,
+    }
+  )._unsafeUnwrap();
+  expect(plan.rows).toEqual([
+    {
+      record: {
+        name: 'Example',
+        key: 'first@example.com',
+        phones: ['+12025550143', '+12025550144'],
+      },
+      cells: [],
+    },
+    {
+      record: {
+        name: 'Other',
+        key: 'second@example.com',
+        phones: ['+12025550144', '+12025550143'],
+      },
+      cells: [],
+    },
+    { record: { name: 'No number', key: 'third@example.com' }, cells: [] },
+  ]);
+  expect(plan.columns).toEqual([]);
+  expect(plan.ignored).toEqual([]);
+  expect(plan.skipped).toBe(0);
+  // A number outside its country's ranges is left out like a malformed one,
+  // so the server never refuses the person's numbers and drops the row.
+  expect(plan.invalidPhones).toBe(4);
+  expect(plan.extraPhones).toBe(0);
+  expect(plan.invalidCells).toBe(0);
+});
+
+it('describes skipped phone numbers apart from values left empty, in the plural they need', () => {
+  const phone: DatabaseViewColumn = {
+    id: 'phone-property',
+    name: 'Phone',
+    dataType: 'STRING',
+    isMultiSelect: false,
+    options: [],
+    writable: true,
+  };
+  const twelve = Array.from(
+    { length: 12 },
+    (_, index) => `+1 202 555 01${String(index + 10)}`
+  ).join('; ');
+  const plan = planPipelineImport(
+    parseDatabaseCsv(
+      `Email,Name,Phone\nfirst@example.com,Example,+1 202 555 0144; +1 211 555 0143\n,No email,\n,Also none,\nsecond@example.com,Many,"${twelve}"`
+    )._unsafeUnwrap(),
+    {
+      recordType: 'contact',
+      primaryColumnId: 'contact',
+      columns: [phone],
+      isValidPhoneNumber: isValidE164PhoneNumber,
+    }
+  )._unsafeUnwrap();
+  expect(plan.rows[0].record.phones).toEqual(['+12025550144']);
+  expect(plan.rows[1].record.phones).toHaveLength(10);
+  expect(pipelineImportSummary(plan, 'contact')).toEqual({
+    ready: '2 entries ready to import.',
+    notes: [
+      'Skips 2 rows without an email.',
+      'Skips 1 invalid phone number.',
+      'Skips 2 phone numbers past a person’s 10.',
+    ],
+  });
+  expect(
+    pipelineImportSummary(
+      {
+        rows: plan.rows.slice(0, 1),
+        columns: ['Stage'],
+        ignored: [],
+        skipped: 1,
+        invalidSystemRows: 1,
+        invalidCells: 1,
+        invalidPhones: 2,
+        extraPhones: 0,
+      },
+      'company'
+    )
+  ).toEqual({
+    ready: '1 entry ready to import.',
+    notes: [
+      'Fills Stage.',
+      'Skips 1 row without a domain.',
+      'Leaves 1 value empty that doesn’t fit its column.',
+      'Skips 2 invalid phone numbers.',
+      'Skips 1 row with an unsupported Outcome or currency.',
+    ],
+  });
+});
+
+it('unions imported aliases serially and isolates a refused person', async () => {
+  const ids = new Map([
+    ['first@example.com', 'shared'],
+    ['alias@example.com', 'shared'],
+    ['gone@example.com', 'removed'],
+  ]);
+  const first = [
+    '+12025550100',
+    '+12025550101',
+    '+12025550102',
+    '+12025550103',
+    '+12025550104',
+    '+12025550105',
+    '+12025550106',
+    '+12025550107',
+    '+12025550108',
+    '+12025550109',
+  ];
+  const numbers = new Map([
+    ['first@example.com', new Set(first)],
+    ['alias@example.com', new Set([...first, '+12025550143'])],
+    ['gone@example.com', new Set(['+12025550144'])],
+  ]);
+  const stored = new Map([['shared', new Set(['+12025550145'])]]);
+  const writing = new Set<string>();
+  await importContactPhones(
+    numbers,
+    ids,
+    async (id, phones) => {
+      if (id === 'removed') return false;
+      if (writing.has(id))
+        throw new Error('Overlapping writes can publish a stale union');
+      writing.add(id);
+      await Promise.resolve();
+      for (const phone of phones) stored.get(id)?.add(phone);
+      writing.delete(id);
+      return true;
+    },
+    new AbortController().signal
+  );
+  expect([...ids]).toEqual([
+    ['first@example.com', 'shared'],
+    ['alias@example.com', 'shared'],
+  ]);
+  expect(stored.get('shared')).toEqual(
+    new Set([...first, '+12025550143', '+12025550145'])
+  );
+});
+
+it('stops a phone import on authorization or infrastructure failure', async () => {
+  const ids = new Map([['first@example.com', 'person']]);
+  await expect(
+    importContactPhones(
+      new Map([['first@example.com', new Set(['+12025550143'])]]),
+      ids,
+      async () => {
+        throw new Error('Access revoked');
+      },
+      new AbortController().signal
+    )
+  ).rejects.toThrow('Access revoked');
+});
+
+it('keeps phone columns as pipeline fields before the rollout', () => {
+  const column: DatabaseViewColumn = {
+    id: 'phone-property',
+    name: 'Phone',
+    dataType: 'STRING',
+    isMultiSelect: false,
+    options: [],
+    writable: true,
+  };
+  const plan = planPipelineImport(
+    parseDatabaseCsv(
+      'Email,Phone\nfirst@example.com,+12025550143'
+    )._unsafeUnwrap(),
+    { recordType: 'contact', primaryColumnId: 'contact', columns: [column] }
+  )._unsafeUnwrap();
+  expect(plan.rows[0].record.phones).toBeUndefined();
+  expect(plan.rows[0].cells).toEqual([
+    { column: column.id, value: { type: 'text', value: '+12025550143' } },
+  ]);
+});
+
+it('stops other phone workers before dispatching another batch after a fatal error', async () => {
+  const held = Promise.withResolvers<void>();
+  const failure = new Error('Access revoked');
+  const ids = new Map([
+    ['first@example.com', 'failed'],
+    ['second@example.com', 'held'],
+  ]);
+  const phones = [
+    '+12025550100',
+    '+12025550101',
+    '+12025550102',
+    '+12025550103',
+    '+12025550104',
+    '+12025550105',
+    '+12025550106',
+    '+12025550107',
+    '+12025550108',
+    '+12025550109',
+    '+12025550110',
+  ];
+  const stored: string[] = [];
+  const imported = importContactPhones(
+    new Map([
+      ['first@example.com', new Set(['+12025550143'])],
+      ['second@example.com', new Set(phones)],
+    ]),
+    ids,
+    async (id, batch) => {
+      if (id === 'failed') throw failure;
+      await held.promise;
+      stored.push(...batch);
+      return true;
+    },
+    new AbortController().signal
+  );
+  let settled = false;
+  const outcome = (async () => {
+    try {
+      await imported;
+    } catch (error) {
+      return error;
+    } finally {
+      settled = true;
+    }
+  })();
+  await setImmediate();
+  const settledBeforeDrain = settled;
+  held.resolve();
+  expect(await outcome).toBe(failure);
+  expect(settledBeforeDrain).toBe(false);
+  expect(stored).toEqual(phones.slice(0, 10));
+});
+
+it('recognizes duplicate phone headers without treating a literal numbered field as a phone', () => {
+  const plan = planPipelineImport(
+    parseDatabaseCsv(
+      'Email,Phone,Phone,Phone 2\nperson@example.com,+12025550143,+12025550144,desk'
+    )._unsafeUnwrap(),
+    {
+      recordType: 'contact',
+      primaryColumnId: 'person',
+      isValidPhoneNumber: isValidE164PhoneNumber,
+      columns: [
+        {
+          id: 'custom',
+          name: 'Phone 2 2',
+          dataType: 'STRING',
+          isMultiSelect: false,
+          options: [],
+          writable: true,
+        },
+      ],
+    }
+  )._unsafeUnwrap();
+  expect(plan.rows[0].record.phones).toEqual(['+12025550143', '+12025550144']);
+  expect(plan.rows[0].cells).toEqual([
+    { column: 'custom', value: { type: 'text', value: 'desk' } },
+  ]);
+  expect(plan.invalidCells).toBe(0);
 });

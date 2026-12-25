@@ -22,7 +22,10 @@ import type {
   SoupInitialInput,
 } from '@service-storage/graphql/generated/graphql';
 import type { DriveSelection } from '../context/drive-source';
-import { resolveCreatorOptionIds } from '../core/drive-filters';
+import {
+  driveEmailAttachmentFilter,
+  resolveCreatorOptionIds,
+} from '../core/drive-filters';
 import {
   DRIVE_SHARE_SOURCE_FACET_ID,
   isDriveShareSourceFilter,
@@ -44,6 +47,11 @@ export type BuildDriveQueryOptions = {
    * timestamp sorts newest first only.
    */
   nameSortDirection?: DriveSortDirection;
+  /**
+   * Exclude task documents (`subType: 'TASK'`) from folder listings so a
+   * project's backing folder lists only files and subfolders.
+   */
+  excludeTasksInFolder?: boolean;
 };
 
 /** Whether a creator filter replaces My files' owner restriction. */
@@ -100,16 +108,13 @@ const documentTree = (literal: GraphqlDocumentLiteral): DocumentTree =>
 const andAll = (trees: DocumentTree[]): DocumentTree =>
   trees.reduce((left, right) => joinTrees('and', left, right));
 
-/** Whether a scope lists email attachments, files, or both. */
+/** Whether a list keeps email attachments, other files, or both. */
 function attachmentScopeTree(
   selection: DriveSelection
 ): DocumentTree | undefined {
-  if (selection.scope === 'default')
-    return documentTree({ isEmailAttachment: false });
-  if (selection.scope === 'attachments')
-    return documentTree({ isEmailAttachment: true });
-
-  return undefined;
+  const isEmailAttachment = driveEmailAttachmentFilter(selection);
+  if (isEmailAttachment === undefined) return undefined;
+  return documentTree({ isEmailAttachment });
 }
 
 /** The documents a Drive tab lists. */
@@ -154,7 +159,8 @@ function tabDocumentScopeTree(
 function baseTrees(
   selection: DriveSelection,
   userId: string | undefined,
-  allowCrossOwnerCreatorFilter: boolean
+  allowCrossOwnerCreatorFilter: boolean,
+  excludeTasksInFolder: boolean
 ): DriveSoupTrees {
   const trees = excludedEntityTargetTrees();
 
@@ -177,6 +183,8 @@ function baseTrees(
   }
 
   const folder: DocumentTree[] = [documentTree({ projectId: location.id })];
+  if (excludeTasksInFolder)
+    folder.push(notTree(documentTree({ subType: 'TASK' })));
   const attachment = attachmentScopeTree(selection);
   if (attachment) folder.push(attachment);
 
@@ -269,6 +277,20 @@ function catalogTrees(options: BuildDriveQueryOptions): CatalogTrees {
   };
 }
 
+/**
+ * Whether a Drive list holds rows the on-device cache does not index (a
+ * folder's mail, or databases and forms): the cache evaluates the rest and
+ * server pages supply these.
+ */
+export function driveListsUnindexedRows(
+  options: BuildDriveQueryOptions
+): boolean {
+  const { location } = options.selection;
+  if (location.kind === 'folder' && location.id) return true;
+  const catalog = catalogTrees(options);
+  return Boolean(catalog.dbf || catalog.formf);
+}
+
 const DRIVE_SORT_METHODS = {
   updated_at: 'UPDATED_AT',
   created_at: 'CREATED_AT',
@@ -286,7 +308,8 @@ export function buildDriveSoupInput(
   const base = baseTrees(
     selection,
     options.userId,
-    Boolean(options.allowCrossOwnerCreatorFilter)
+    Boolean(options.allowCrossOwnerCreatorFilter),
+    Boolean(options.excludeTasksInFolder)
   );
   const trees = mergeGraphqlFacetTrees(
     base.trees,

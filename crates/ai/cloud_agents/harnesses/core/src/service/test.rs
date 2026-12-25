@@ -68,6 +68,7 @@ struct Calls {
     updated: Vec<(HarnessId, HarnessChanges)>,
     team_lookups: Vec<(String, Uuid)>,
     hosted_upserts: Vec<(NewPairing, NewHarness)>,
+    hosted_harnesses: Vec<NewHarness>,
     account_logins: Vec<(HarnessId, AccountLoginChange)>,
     team_access: Vec<(Uuid, bool)>,
 }
@@ -163,6 +164,16 @@ impl HarnessRepo for FakeRepo {
             .hosted_upserts
             .push((pairing, new_harness));
         Ok(self.hosted_upsert)
+    }
+
+    async fn upsert_hosted_harness(&self, new_harness: NewHarness) -> Result<HarnessId, Self::Err> {
+        let id = new_harness.id;
+        self.calls
+            .lock()
+            .unwrap()
+            .hosted_harnesses
+            .push(new_harness);
+        Ok(self.harness.as_ref().map_or(id, |harness| harness.id))
     }
 
     async fn computer_harness(
@@ -1033,6 +1044,7 @@ async fn a_manager_changes_bypass_and_name_on_the_web() {
     let updated = service(repo.clone())
         .patch_harness(
             caller(OWNER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest {
                 name: Some("  studio  ".to_owned()),
@@ -1067,6 +1079,7 @@ async fn an_empty_patch_writes_nothing() {
     let unchanged = service(repo.clone())
         .patch_harness(
             caller(OWNER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest::default(),
         )
@@ -1088,6 +1101,7 @@ async fn a_patch_rejects_a_blank_name() {
     let result = service(repo.clone())
         .patch_harness(
             caller(OWNER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest {
                 name: Some("   ".to_owned()),
@@ -1120,6 +1134,7 @@ async fn only_a_harness_manager_may_patch() {
         let result = service(repo.clone())
             .patch_harness(
                 caller(caller_id),
+                CallerPresence::InApp,
                 HarnessId::TEST_A,
                 PatchHarnessRequest {
                     name: None,
@@ -1142,6 +1157,7 @@ async fn only_a_harness_manager_may_patch() {
     let result = service(FakeRepo::default())
         .patch_harness(
             caller(OWNER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest {
                 name: None,
@@ -1152,10 +1168,213 @@ async fn only_a_harness_manager_may_patch() {
     assert!(matches!(result, Err(HarnessError::NotFound(_))));
 }
 
+fn bypass(allowed: bool) -> PatchHarnessRequest {
+    PatchHarnessRequest {
+        name: None,
+        allow_permission_bypass: Some(allowed),
+    }
+}
+
+/// A member's machine shared with a team whose owner is calling.
+fn team_owners_view(bypass_on: bool) -> FakeRepo {
+    FakeRepo {
+        harness: Some(Harness {
+            shared_team_ids: vec![TEAM_ID],
+            allow_permission_bypass: bypass_on,
+            ..harness(user_owner(OWNER_ID))
+        }),
+        access: HarnessAccess::User,
+        user_owns_team: true,
+        ..FakeRepo::default()
+    }
+}
+
+/// A team owner may take a member's team machine out of service, rename it
+/// and turn its bypass off, but only the machine's owner turns it on.
+#[tokio::test]
+async fn a_team_owner_cannot_turn_on_a_members_bypass() {
+    let repo = team_owners_view(false);
+    let refused = service(repo.clone())
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::InApp,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HarnessError::BypassOwnerOnly)),
+        "{refused:?}"
+    );
+    let renamed_with_bypass = service(repo.clone())
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::InApp,
+            HarnessId::TEST_A,
+            PatchHarnessRequest {
+                name: Some("studio".to_owned()),
+                allow_permission_bypass: Some(true),
+            },
+        )
+        .await;
+    assert!(
+        matches!(renamed_with_bypass, Err(HarnessError::BypassOwnerOnly)),
+        "{renamed_with_bypass:?}"
+    );
+    assert!(repo.calls.lock().unwrap().updated.is_empty());
+
+    let renamed = service(repo.clone())
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::InApp,
+            HarnessId::TEST_A,
+            PatchHarnessRequest {
+                name: Some("studio".to_owned()),
+                allow_permission_bypass: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "studio");
+
+    let repo = team_owners_view(true);
+    let off = service(repo.clone())
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            bypass(false),
+        )
+        .await
+        .unwrap();
+    assert!(!off.allow_permission_bypass);
+
+    let deleted = service(FakeRepo {
+        delete_result: true,
+        ..team_owners_view(false)
+    })
+    .delete_harness(caller(MEMBER_ID), HarnessId::TEST_A)
+    .await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+}
+
+/// The owner turns bypass on only in the app; a program, API key or the SDK
+/// is refused, yet may still turn it off or rename the machine.
+#[tokio::test]
+async fn only_the_owner_in_the_app_turns_bypass_on() {
+    let owned = |bypass_on: bool| FakeRepo {
+        harness: Some(Harness {
+            allow_permission_bypass: bypass_on,
+            ..harness(user_owner(OWNER_ID))
+        }),
+        ..FakeRepo::default()
+    };
+
+    let repo = owned(false);
+    let refused = service(repo.clone())
+        .patch_harness(
+            caller(OWNER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HarnessError::BypassNeedsPersonInApp)),
+        "{refused:?}"
+    );
+    assert!(repo.calls.lock().unwrap().updated.is_empty());
+
+    let renamed = service(repo.clone())
+        .patch_harness(
+            caller(OWNER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            PatchHarnessRequest {
+                name: Some("studio".to_owned()),
+                allow_permission_bypass: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "studio");
+
+    let on = service(repo)
+        .patch_harness(
+            caller(OWNER_ID),
+            CallerPresence::InApp,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await
+        .unwrap();
+    assert!(on.allow_permission_bypass);
+
+    // Already on: restating it changes nothing, so a program may.
+    let restated = service(owned(true))
+        .patch_harness(
+            caller(OWNER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await
+        .unwrap();
+    assert!(restated.allow_permission_bypass);
+
+    let off = service(owned(true))
+        .patch_harness(
+            caller(OWNER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            bypass(false),
+        )
+        .await
+        .unwrap();
+    assert!(!off.allow_permission_bypass);
+}
+
+/// A Macro computer's owners are its team's owner and admins: in the app they
+/// turn its bypass back on; a program cannot.
+#[tokio::test]
+async fn a_computers_team_admin_turns_its_bypass_on_in_the_app() {
+    let repo = FakeRepo {
+        harness: Some(Harness {
+            computer_id: Some(COMPUTER_ID),
+            shared_team_ids: vec![TEAM_ID],
+            ..harness(user_owner(OWNER_ID))
+        }),
+        access: HarnessAccess::Owner,
+        ..FakeRepo::default()
+    };
+    let refused = service(repo.clone())
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::Program,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HarnessError::BypassNeedsPersonInApp)),
+        "{refused:?}"
+    );
+    let on = service(repo)
+        .patch_harness(
+            caller(MEMBER_ID),
+            CallerPresence::InApp,
+            HarnessId::TEST_A,
+            bypass(true),
+        )
+        .await
+        .unwrap();
+    assert!(on.allow_permission_bypass);
+}
+
 const COMPUTER_ID: ComputerId = ComputerId::new_from_uuid(Uuid::from_u128(42));
 
-fn hosted_request() -> CreateHostedPairing {
-    CreateHostedPairing {
+fn hosted_request() -> CreateHostedHarness {
+    CreateHostedHarness {
         team_id: TEAM_ID,
         name: "  Team computer  ".to_owned(),
         created_by: caller(OWNER_ID),
@@ -1267,12 +1486,34 @@ async fn hosted_pairing_rotates_before_claim_and_returns_fresh_pairing_after_rek
 #[tokio::test]
 async fn hosted_pairing_validates_the_name() {
     let result = service(FakeRepo::default())
-        .create_hosted_pairing(CreateHostedPairing {
+        .create_hosted_pairing(CreateHostedHarness {
             name: "   ".to_owned(),
             ..hosted_request()
         })
         .await;
     assert!(matches!(result, Err(HarnessError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn an_agent_computer_harness_is_the_team_harness_without_a_pairing() {
+    let repo = FakeRepo::default();
+    let harness_id = service(repo.clone())
+        .create_hosted_harness(hosted_request())
+        .await
+        .unwrap();
+
+    let calls = repo.calls.lock().unwrap();
+    assert!(calls.hosted_upserts.is_empty());
+    assert!(calls.inserted_pairings.is_empty());
+    let [new_harness] = calls.hosted_harnesses.as_slice() else {
+        panic!("expected one harness, got {:?}", calls.hosted_harnesses);
+    };
+    assert_eq!(new_harness.id, harness_id);
+    assert_eq!(new_harness.name, "Team computer");
+    assert_eq!(new_harness.owner, user_owner(OWNER_ID));
+    assert_eq!(new_harness.team_grant, Some(TEAM_ID));
+    assert!(new_harness.allow_permission_bypass);
+    assert_eq!(new_harness.computer_id, Some(COMPUTER_ID));
 }
 
 #[tokio::test]
@@ -1404,6 +1645,7 @@ async fn a_computer_harness_is_managed_by_its_team_admins_not_its_buyer() {
     let patched = service(repo)
         .patch_harness(
             caller(MEMBER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest {
                 name: Some("Team computer".to_owned()),
@@ -1434,6 +1676,7 @@ async fn a_computer_harness_is_managed_by_its_team_admins_not_its_buyer() {
     let patched = service(repo.clone())
         .patch_harness(
             caller(OWNER_ID),
+            CallerPresence::InApp,
             HarnessId::TEST_A,
             PatchHarnessRequest {
                 name: Some("Mine now".to_owned()),

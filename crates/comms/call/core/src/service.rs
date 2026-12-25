@@ -15,8 +15,8 @@ use recording::RecordingChanges;
 
 use connection_core::ports::ConnectionService;
 use entity_access_core::models::{
-    CallListReach, EditAccessLevel, EntityAccessAuth, EntityAccessReceipt, EntityPermission,
-    EntityType, OwnerAccessLevel, ViewAccessLevel,
+    AccessError, CallListReach, EditAccessLevel, EntityAccessAuth, EntityAccessReceipt,
+    EntityPermission, EntityType, OwnerAccessLevel, ViewAccessLevel,
 };
 use entity_access_core::ports::EntityAccessService;
 use macro_event_broker_core::{MacroEventBroker, NoopMacroEventBroker};
@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+use tracing::Instrument as _;
 
 use uuid::Uuid;
 
@@ -49,8 +50,8 @@ use crate::events::{
     CallRecordUpdatedMetadata, CallRecordingReadyMetadata, CallStartedMetadata,
 };
 use crate::models::{
-    CallRecordPage, EditCallRecordRepoArgs, EditCallRecordRequest, EditCallTranscriptRequest,
-    VoipPushPayloadRequest,
+    CallRecordPage, CallRecordPreview, EditCallRecordRepoArgs, EditCallRecordRequest,
+    EditCallTranscriptRequest, VoipPushPayloadRequest, WithCallId,
 };
 use crate::notification_events::{
     CallNotificationEvent, CallNotificationMacroEvent, CallNotificationMetadata,
@@ -72,8 +73,8 @@ use super::models::{
 };
 use super::ports::{
     CallRecordQueryService, CallRecordReader, CallRepository, CallRtcClient, CallService,
-    CallStartLimiter, CallSummarizer, NoOpVoiceRepository, ProgrammaticCallGate, RecordingDownload,
-    RecordingStorage, VoiceRepository,
+    CallStartLimiter, CallSummarizer, NoOpVoiceRepository, RecordingDownload, RecordingStorage,
+    VoiceRepository,
 };
 
 /// The concrete call service implementation.
@@ -105,7 +106,6 @@ pub struct CallServiceImpl<
     event_broker: B,
     channel_threads: Option<Arc<dyn crate::ports::ChannelThreads>>,
     start_limiter: Option<Arc<dyn CallStartLimiter>>,
-    programmatic_call_gate: Option<Arc<dyn ProgrammaticCallGate>>,
     recording_changes: RecordingChanges,
 }
 
@@ -146,7 +146,6 @@ impl<
             event_broker: NoopMacroEventBroker,
             channel_threads: None,
             start_limiter: None,
-            programmatic_call_gate: None,
             recording_changes: RecordingChanges::default(),
         }
     }
@@ -177,12 +176,6 @@ impl<
     /// Attach a per-account budget for calls that ring others.
     pub fn with_start_limiter(mut self, limiter: impl CallStartLimiter + 'static) -> Self {
         self.start_limiter = Some(Arc::new(limiter));
-        self
-    }
-
-    /// Attach the per-caller switch for explicit programmatic call routes.
-    pub fn with_programmatic_call_gate(mut self, gate: impl ProgrammaticCallGate) -> Self {
-        self.programmatic_call_gate = Some(Arc::new(gate));
         self
     }
 
@@ -236,7 +229,6 @@ impl<
             event_broker: self.event_broker,
             channel_threads: self.channel_threads,
             start_limiter: self.start_limiter,
-            programmatic_call_gate: self.programmatic_call_gate,
             recording_changes: self.recording_changes,
         }
     }
@@ -263,7 +255,6 @@ impl<
             event_broker: self.event_broker,
             channel_threads: self.channel_threads,
             start_limiter: self.start_limiter,
-            programmatic_call_gate: self.programmatic_call_gate,
             recording_changes: self.recording_changes,
         }
     }
@@ -290,7 +281,6 @@ impl<
             event_broker,
             channel_threads: self.channel_threads,
             start_limiter: self.start_limiter,
-            programmatic_call_gate: self.programmatic_call_gate,
             recording_changes: self.recording_changes,
         }
     }
@@ -342,21 +332,35 @@ impl<
         publish_call_notification(&self.event_broker, event);
     }
 
-    /// Best-effort: a record still reads without its recording URL.
+    /// Best-effort: a record still reads without its recording URL. A service
+    /// built without recording storage (agent tools) gives no URL, quietly.
     async fn presign_recording_url(&self, recording_key: Option<&str>) -> Option<String> {
         self.recording_storage
             .presign_recording_url(recording_key?)
             .await
-            .inspect_err(|e| tracing::error!(error=?e, "failed to presign recording URL"))
+            .inspect_err(|e| {
+                if e.is::<crate::ports::RecordingStorageNotConfigured>() {
+                    tracing::debug!("no recording storage; omitting recording URL");
+                } else {
+                    tracing::error!(error=?e, "failed to presign recording URL");
+                }
+            })
             .ok()
     }
 
-    /// Best-effort: a record still reads without its preview URL.
+    /// Best-effort: a record still reads without its preview URL. A service
+    /// built without recording storage (agent tools) gives no URL, quietly.
     async fn presign_recording_preview_url(&self, preview_key: Option<&str>) -> Option<String> {
         self.recording_storage
             .presign_recording_preview_url(preview_key?)
             .await
-            .inspect_err(|e| tracing::error!(error=?e, "failed to presign recording preview URL"))
+            .inspect_err(|e| {
+                if e.is::<crate::ports::RecordingStorageNotConfigured>() {
+                    tracing::debug!("no recording storage; omitting recording preview URL");
+                } else {
+                    tracing::error!(error=?e, "failed to presign recording preview URL");
+                }
+            })
             .ok()
     }
 
@@ -506,6 +510,40 @@ impl<
             .send_channel_message(&users, message_type, message.clone())
             .await
             .inspect_err(|e| tracing::error!(error=?e, message_type, "failed to send call event"));
+    }
+
+    /// Refresh the record for its current grant audience. The gateway carries
+    /// only the call ID, and the record read checks access again.
+    fn publish_call_record_change(&self, call: &Call, message_type: &'static str) {
+        let call_id = call.id;
+        let reach = CallListReach::new(call.channel_id.is_some());
+        let access = self.entity_access_service.clone();
+        let connection = Arc::clone(&self.connection_service);
+        let span = tracing::info_span!("call.record.change", call.id = %call_id, message_type);
+        tokio::spawn(
+            async move {
+                let users = match access.get_call_list_viewers(&call_id, reach).await {
+                    Ok(users) => users,
+                    Err(error) => {
+                        tracing::warn!(?error, "failed to resolve call record event audience");
+                        return;
+                    }
+                };
+                for batch in users.chunks(500) {
+                    let _ = connection
+                        .send_channel_message(
+                            batch,
+                            message_type,
+                            serde_json::json!({ "call_id": call_id }),
+                        )
+                        .await
+                        .inspect_err(|error| {
+                            tracing::warn!(?error, "failed to send call record event")
+                        });
+                }
+            }
+            .instrument(span),
+        );
     }
 
     /// Send an event to the active participants of a call (best-effort).
@@ -822,13 +860,6 @@ impl<
         call_id: Uuid,
     ) -> Result<CallRecordingResumed, CallError> {
         self.resume_recording(actor, call_id).await
-    }
-
-    async fn programmatic_calls_enabled(&self, caller: MacroUserIdStr<'_>) -> bool {
-        match &self.programmatic_call_gate {
-            Some(gate) => gate.enabled_for(caller).await,
-            None => false,
-        }
     }
 
     async fn prepare_meeting(
@@ -1184,7 +1215,10 @@ impl<
         // returns AddParticipantError::UserAlreadyActive, which we translate
         // to a typed CallError::AlreadyInCall.
         match self.repo.add_participant(&call.id, user_id.copied()).await {
-            Ok(_) => self.publish_call_attendance(call.id, user_id.copied()),
+            Ok(_) => {
+                self.publish_call_attendance(call.id, user_id.copied());
+                self.publish_call_record_change(&call, "call_participant_joined");
+            }
             Err(AddParticipantError::UserAlreadyActive) => {
                 let channel = self
                     .repo
@@ -1415,7 +1449,10 @@ impl<
                 .await
         };
         match add {
-            Ok(_) => self.publish_call_attendance(*call_id, user_id.copied()),
+            Ok(_) => {
+                self.publish_call_attendance(*call_id, user_id.copied());
+                self.publish_call_record_change(&call, "call_participant_joined");
+            }
             Err(AddParticipantError::UserAlreadyActive) => return Err(CallError::InOtherCall),
             Err(AddParticipantError::Repository(error)) => return Err(CallError::Internal(error)),
         }
@@ -1506,7 +1543,9 @@ impl<
             .remove_participant(call_id, user_id.copied())
             .await
             .map_err(|e| CallError::Internal(e.into()))?;
-        if self.finish_empty_call(&call).await? {
+        let ended = self.finish_empty_call(&call).await;
+        self.publish_call_record_change(&call, "call_participant_left");
+        if ended? {
             return Ok(LeaveCallResponse { call_ended: true });
         }
         self.rtc_client
@@ -1669,6 +1708,7 @@ impl<
         metadata.identity = Some(user_id.to_string());
         metadata.user_id = Some(user_id.to_string());
         self.publish_call_notification(CallNotificationEvent::ParticipantLeft(metadata));
+        self.publish_call_record_change(&call, "call_participant_left");
 
         // Kick from LiveKit. The resulting participant_left webhook
         // handles archival and room deletion.
@@ -1821,6 +1861,7 @@ impl<
                     tracing::info!(call_id = %call.id, room_name, "archiving call on room_finished");
                     let archived = self.repo.archive_call(&call.id, &call.room_name).await?;
                     self.publish_archived_call_event(&archived, CallArchiveReason::RoomFinished);
+                    self.publish_call_record_change(&call, "call_participant_left");
 
                     // Fire-and-forget summarization now that the
                     // `call_records` row is persisted.
@@ -1872,6 +1913,7 @@ impl<
                             self.publish_call_notification(
                                 CallNotificationEvent::ParticipantJoined(metadata),
                             );
+                            self.publish_call_record_change(&call, "call_participant_joined");
                         }
                         None => {
                             self.evict_from_untracked_room(
@@ -1940,6 +1982,7 @@ impl<
                         self.publish_call_notification(CallNotificationEvent::ParticipantJoined(
                             metadata,
                         ));
+                        self.publish_call_record_change(&call, "call_participant_joined");
                     }
                     Err(AddParticipantError::UserAlreadyActive) => {
                         tracing::warn!(
@@ -1997,7 +2040,9 @@ impl<
                     ));
                 }
 
-                self.finish_empty_call(&call).await?;
+                let ended = self.finish_empty_call(&call).await;
+                self.publish_call_record_change(&call, "call_participant_left");
+                ended?;
             }
             "egress_started" | "egress_updated" => {
                 tracing::info!(
@@ -2583,7 +2628,14 @@ impl<
             .map_err(|e| CallError::Internal(e.into()))
     }
 
-    #[tracing::instrument(err, skip(self, request, user_id), fields(num_call_ids = request.call_ids.len()))]
+    #[tracing::instrument(
+        err,
+        skip(self, request, user_id),
+        fields(
+            num_call_ids = request.call_ids.len(),
+            no_access_count = tracing::field::Empty
+        )
+    )]
     async fn get_batch_call_record_previews<'a>(
         &self,
         request: GetBatchCallRecordPreviewRequest,
@@ -2591,10 +2643,66 @@ impl<
     ) -> Result<GetBatchCallRecordPreviewResponse, CallError> {
         let previews = self
             .repo
-            .batch_get_call_record_previews(&request.call_ids, user_id)
+            .batch_get_call_record_previews(&request.call_ids, user_id.clone())
             .await
             .map_err(|e| CallError::Internal(e.into()))?;
-        Ok(GetBatchCallRecordPreviewResponse { previews })
+
+        // Each found call answers as `GET /call/record/{call_id}` would for
+        // this caller. A call they may not view answers `does_not_exist`, not
+        // `no_access`: web bundles that predate `no_access` have no case for
+        // it and drop the whole preview batch. Switch once the oldest
+        // supported bundle handles it.
+        let found: Vec<entity_kind::Entity<'static>> = previews
+            .iter()
+            .filter(|preview| matches!(preview, CallRecordPreview::Exists(_)))
+            .map(|preview| EntityType::Call.with_entity_string(preview.call_id().to_string()))
+            .collect();
+        let mut permissions = self
+            .entity_access_service
+            .get_entity_permissions(&user_id, None, &found)
+            .await
+            .into_iter();
+
+        let mut no_access_count = 0_usize;
+        let mut previews_out = Vec::with_capacity(previews.len());
+        for preview in previews {
+            let CallRecordPreview::Exists(data) = preview else {
+                previews_out.push(preview);
+                continue;
+            };
+            let call_id = data.call_id;
+            let permission = permissions.next().ok_or_else(|| {
+                CallError::Internal(anyhow::anyhow!(
+                    "entity access returned fewer permissions than requested"
+                ))
+            })?;
+            previews_out.push(match permission {
+                Ok(permission) if permission.satisfies::<ViewAccessLevel>() => {
+                    CallRecordPreview::Exists(data)
+                }
+                Ok(_)
+                | Err(AccessError::Unauthorized | AccessError::UnauthorizedWithMessage(_)) => {
+                    no_access_count += 1;
+                    CallRecordPreview::DoesNotExist(WithCallId { call_id })
+                }
+                Err(AccessError::NotFound(_)) => {
+                    CallRecordPreview::DoesNotExist(WithCallId { call_id })
+                }
+                Err(
+                    error @ (AccessError::Unavailable(_)
+                    | AccessError::BadRequest(_)
+                    | AccessError::Internal(_)),
+                ) => {
+                    return Err(CallError::Internal(
+                        anyhow::Error::new(error).context("check call preview access"),
+                    ));
+                }
+            });
+        }
+        tracing::Span::current().record("no_access_count", no_access_count);
+        Ok(GetBatchCallRecordPreviewResponse {
+            previews: previews_out,
+        })
     }
 
     #[tracing::instrument(err, skip(self))]
@@ -2939,7 +3047,7 @@ where
     }
 
     let candidate_speakers = repo
-        .get_call_participants_with_team_members(call_record_id)
+        .get_call_speaker_candidates(call_record_id)
         .await
         .map_err(Into::into)?;
     if candidate_speakers.is_empty() {

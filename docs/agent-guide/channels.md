@@ -1,5 +1,35 @@
 # Channels and Messaging
 
+## Translate a message
+
+With `enable-message-translation` enabled, messages in another language show a
+small translation icon beside the timestamp. Grouped messages show their own
+compact timestamp and action on the right, including standalone thread replies.
+Thread parents use the same timestamp placement. Its tooltip is **Translate**. The
+target is the viewer's interface language. The browser detects each rendered
+message's language in idle time (no request) and shows the button only when it
+differs from that target. Text under ten letters or an uncertain result shows
+no button, and closely related languages (Danish/Norwegian, Croatian/Serbian/
+Bosnian/Slovene, Czech/Slovak, Malay/Indonesian) count as the same. If the
+model finds the message already in the target language, the original stays and
+an **Already in <language>** toast appears.
+
+Press Translate and wait for the spinner. Prose and link labels translate in
+place; inline formatting can move with the grammar. Mentions, link destinations,
+code, equations, and attachments come from the original message. The button stays
+accented with **Show original**; press it to restore the exact original. Editing,
+copying stored content, and replies still use the original. A malformed block
+stays original while valid blocks translate; a failed request restores the body.
+Each row shares one translation state between its action and body. Markdown is
+parsed only when Translate is pressed, without a hidden duplicate renderer.
+
+Verify a main timeline message, a thread parent, and a thread reply on desktop
+and at 390px with touch emulation. Check long text, mixed formatting, keyboard
+activation, and restoring the original. Change the interface language or leave
+the view during a pending translation: no stale result should replace content.
+With the flag off, no translation control or request appears, and the language
+detector never loads.
+
 ## Deleting a channel
 
 The channel owner can permanently delete their channel, including a direct
@@ -122,9 +152,7 @@ including underscores and other Markdown punctuation in it.
 Verify a bare App Store URL on desktop and mobile, a percent-encoded URL, a URL
 containing Markdown punctuation, a URL with `_` sent right after pasting it,
 and Remove link → send → reopen. Channel and
-Home previews remain display-only as described above. The backend-free browser
-check is in
-`apps/web/src/lib/core/component/LexicalMarkdown/component/core/browser-test/README.md`.
+Home previews remain display-only as described above.
 
 ## Block formatting
 
@@ -140,17 +168,12 @@ within a quote, then type after the paste and save the message; every pasted
 paragraph must still have the quote styling.
 Selections across adjacent quoted paragraphs preserve quoting too. A selection
 that includes unquoted paragraphs keeps the normal paste behavior.
-The backend-free quote check is documented in the Markdown browser-test README
-linked above.
 
 ## Query document ownership
 
 Switch between Home and Channels repeatedly, including after backgrounding the
 native app. Conversation queries must remain reusable: their operation names and
-serialized GraphQL documents must stay consistent. The backend-free desktop and
-iPhone WebKit regression is
-`bunx playwright test --config src/lib/urql-solid/browser-test/playwright.config.ts`
-from `apps/web`.
+serialized GraphQL documents must stay consistent.
 
 Data and loading state publish together, so automatic pagination observes the
 new page cursor before deciding whether to request another page.
@@ -169,7 +192,7 @@ that leaving without sending creates nothing, that the other person's list gains
 the DM only after the send, and that reloading a `pending-dm-` URL opens the
 Chat list on desktop and closes the pane on touch. Agent teammates are the
 exception: they write first, so their DM is created when it opens (see Agent
-teammates in [settings.md](settings.md#agent-teammates)). Their DMs live in
+teammates in [settings.md](settings.md#agent-teammates)). Owned teammates' DMs are listed in
 the Agents view (see [ai-chat.md](ai-chat.md)), not in Chat's lists: with
 `enable-agent-teammates` on, **Direct messages** and the recent feed leave out
 a DM with one of the team's agent teammates, on desktop and phone, and a DM
@@ -190,9 +213,10 @@ owners and admins the head edits in place: the face (and the DM header's
 avatar) opens the creator's portrait editor, whose Save stores it as the
 teammate's picture; the name renames it (Enter or leaving the field saves,
 Escape puts it back); the role line turns into a field the same way. A ⋯ in
-the head's top corner holds **Remove agent**, with the Members confirmation;
-the sidebar goes and the DM stays, read only. Everyone else sees them read
-only, with no ⋯. On a wide desktop
+the head's top corner holds **Rename**, **Change role**, **Change voice**,
+**Clone brain** and (in a separated destructive group) **Remove agent**, with
+the Members confirmation; the sidebar goes and the DM stays, read only.
+Everyone else sees them read only, with no ⋯. On a wide desktop
 pane it docks at the right like the left sidebar, resized by dragging the
 divider; in a narrow pane it starts hidden, and the header's button opens it
 over the conversation without a scrim, a click beside it closing it; on touch
@@ -563,9 +587,6 @@ document card. Posting an email card never shares the thread with the channel,
 and links in messages still unfurl only on hover. On a phone the cards are
 full width with one main action and a `More actions` sheet for the rest.
 
-To exercise them without a backend: `bunx playwright test --config
-src/features/agent-cards/browser-test/playwright.config.ts` from `apps/web`.
-
 ## Inline image actions
 
 An image attached to a channel message renders inline. So does a document
@@ -627,22 +648,45 @@ a request: the person asks the agent to manage their account, or the agent asks 
 manage the person's. Either way a card appears
 in the DM (`<m-account-manager-request>{"id":"<grant>"}</...>`).
 
+- A grant reaches only its scopes: Read mail, Send mail, Documents, Tasks,
+  Channels, Calendar, Databases (`mail_read` … `databases`). A request that
+  names none asks for everything but Send mail, which is what a person's own
+  ask sends. The card's second line lists them ("Asks for: …" while pending,
+  "Can use: …" once active).
 - The side that didn't ask gets **Approve** and **Decline**. Approve opens a
-  confirmation stating the access it gives. The side that asked gets **Withdraw**.
-- Approval posts a second card with a one-time link to
-  `/app/account-manager/<grant>`. **Reveal token** on either surface works once,
-  only for the manager, and shows the token in a dialog.
-- Requests and unclaimed approvals expire after 7 days. Revoke active access from
-  Settings → Account Managers.
-- Messages the manager sends with the token show the managed account as sender,
+  confirmation with a checkbox per scope, pre-checked with the requested ones:
+  the person may approve any non-empty set; a manager approving a person's
+  request sees them disabled. The side that asked gets **Withdraw**.
+- Approval makes the access active at once (no token is issued or shown) and
+  posts a second card linking to `/app/account-manager/<grant>`. The agent acts
+  for the person with its own API key plus an `x-macro-account-manager-grant`
+  header. A grant left `approved` from before this change reads "Approved.
+  Waiting for <agent> to start" and offers no action.
+- Requests expire after 7 days. Active access lasts 30 days from approval and
+  stops after a week unused; the person renews it (Settings → Account Managers,
+  or **Renew** on the card). Settings → Account Managers lists each grant's
+  scopes, with **Edit access** (the same checklist, `PATCH
+  /account-managers/{id}/scopes`) and **Revoke**, and also lists **Past
+  access** (each ended grant: how it ended, by whom, when; `GET
+  /account-managers/history`) and, per grant, an **Activity** list of the
+  requests the manager made (`GET /account-managers/{grant}/activity`). Both
+  page with **Load more**.
+- While a manager is active, the sidebar rail (above Settings) shows the
+  agent's avatar, and the phone settings sheet a "Managed by <agent>" pill
+  under the account; both open Settings → Account Managers.
+- Team admins and owners get **Account managers** in Team → General: an
+  **Allow account managers** switch (`PUT /account-managers/team`; turning it
+  off asks first and ends every grant on the team) and the team's managed
+  accounts.
+- Messages the manager sends for the person show the managed account as sender,
   with a `from <agent>` line (`triggered_by`).
 - In a DM with an agent teammate there is no button and no card: the teammate
   sidebar's Access pane has one **Account manager** row instead, read from
   `GET /account-managers/with/{agent}` (the newest grant between the two):
   "Doesn't manage your account" with **Ask** (confirming the access it
-  gives), **Withdraw** on the person's own request, **Approve** (confirmed)
-  and **Decline** on the agent's, and **Revoke** (confirmed) once approved or
-  active.
+  gives), **Withdraw** on the person's own request, **Approve** (the scope
+  checklist) and **Decline** on the agent's, and **Revoke** (confirmed) once
+  approved or active. A line under the status lists the grant's scopes.
 
 ## Agent request cards
 
@@ -1029,9 +1073,9 @@ show no Merge button. Merged and closed PRs show no Merge button. Expanded sessi
 collapse control. The card never expands in place.
 
 Built-in provider agents are offered before account setup, each within its own
-rollout: `@cursor` requires the `enable-cursor-agents` flag (local override:
-`VITE_ENABLE_CURSOR_AGENTS`), and `@codex` requires `enable-codex-agents` (local override:
-`VITE_ENABLE_CODEX_AGENTS`). Outside a rollout the entry is absent from
+rollout: `@cursor` requires the `enable-cursor-agents` flag, and `@codex`
+requires `enable-codex-agents` (locally, both in the stack's flagPig
+dashboard). Outside a rollout the entry is absent from
 the mention menu and from task agent assignees, even when that bot is already a
 channel participant. Custom agents keep their channel visibility rules
 regardless of which harness they use.
@@ -1184,7 +1228,17 @@ on `SearchbarInput`, `channelMembersTyped`: a word of each name, or the
 address, starting with what is typed, at most eight), and `From <member>` for
 a word of three letters or more that starts a member's name. Enter on an active row writes it; otherwise Enter submits, then steps to
 the next match (Shift+Enter the previous one), the arrows step when no row is
-shown, and Escape hides the rows first and then closes the bar. Closing it
+shown, and Escape hides the rows first and then closes the bar. Only a new
+search's first results and those steps move the list to a match and flash it:
+results that change under the same search (another page, a refetch, the same
+matches derived again when a live update changes the channel directory, or no
+results for a moment) keep the current match, found again by message id (or
+the one now at its place once it leaves the list), without scrolling
+(`createFindBarController`). At the last loaded match, Enter waits for the
+next page and advances once; repeated Enter presses while it loads do not
+skip matches. Both directions wrap only once all pages are loaded. Changing
+the search, stepping backward, or closing the bar cancels a waiting advance.
+Closing it
 (Escape, its close button, `Cmd+F` again) gives the focus back to what had it
 when the bar opened, or to where the person was when they last went back into
 the field (`Cmd+F`, a click or a tap). An editor takes it back through its
@@ -1268,6 +1322,11 @@ On touch devices a round **Jump to latest** button sits bottom-right above the
 composer whenever the list is away from the bottom, in either scroll direction;
 tapping it smooth-scrolls to latest and keeps the keyboard open.
 The jump waits for that page to reach the rendered list.
+While a phone prompt such as **Update your time zone?** shows above the
+composer, the list ends above the prompt and the button sits above it, so the
+latest message scrolls clear of the prompt and both take a tap. When the
+virtual keyboard is open and covers the prompt, both sit just above the
+composer instead.
 A newer message navigation cancels a pending jump to latest. Scrolling manually
 or choosing another destination also cancels the initial target's delayed fallback.
 A touch tap leaves pending navigation intact; a vertical finger drag cancels it.
@@ -1296,9 +1355,6 @@ Visibility is conservative: moving a partly off-window pane without crossing
 either observer's visibility threshold can leave a now-visible reply unread
 until the next intersection update or an explicit mark-read action.
 
-The backend-free regression uses the real message read marker and channel
-virtualizer on desktop, phone, and tablet:
-`bunx playwright test --config src/features/notifications/browser-test/playwright.config.ts`.
 Check the last channel message with a long collapsed unread thread: at the bottom,
 the inline dot and accent border should be visible without a downward chip. With
 another unread thread above, an upward chip should remain and count only that offscreen thread.
@@ -1399,8 +1455,8 @@ notifications along with the other notifications for that thread.
 
 ## Marking notifications done in the channel gutter
 
-Desktop only, behind `enable-channel-notification-gutter`, which is on in
-local development (`VITE_ENABLE_CHANNEL_NOTIFICATION_GUTTER` overrides it).
+Desktop only, behind `enable-channel-notification-gutter` (locally, set in the
+stack's flagPig dashboard).
 Open a channel in a pane at least 1400px wide, so the list docks in the
 gutter, with unread notifications from another account: new top-level
 messages, a thread reply, and a mention. Then narrow the pane to see the
@@ -1503,8 +1559,9 @@ server-confirmed conversation; a stale positive row cannot undo a fresh denial o
 deletion. Contradictory cache membership triggers a bounded server confirmation.
 An initially empty cache result waits for that confirmation before declaring the
 channel unavailable. Unavailable routes still recover from invite notifications
-and reconnect without mounting a message view first. A route without cached channel metadata shows **Loading conversation**
-until its channel arrives. On mobile, opening from the Recent conversation list
+and reconnect without mounting a message view first. A route without cached
+channel metadata shows a loading skeleton in the centered message column with a
+compact composer placeholder. On mobile, opening from the Recent conversation list
 also navigates immediately: a slow or failed notification lookup must not prevent
 messages and the composer from loading. Full-edge notification hydration runs
 only after navigation is accepted; failure leaves unread state unchanged and
@@ -1537,9 +1594,8 @@ Re-selecting the open conversation refreshes its read state and jumps to latest.
 ### Sidebar redesign rollout
 
 `enable-chat-sidebar-sections` gates the desktop sidebar and touch section tabs,
-not channel or direct-message creation. It defaults on in development; deployed
-builds defer to PostHog. Set `VITE_ENABLE_CHAT_SIDEBAR_SECTIONS=true` or `false`
-locally. Both layouts wait for the flag result. When off, desktop restores
+not channel or direct-message creation. Deployed builds follow PostHog; locally,
+set it in the stack's flagPig dashboard. Both layouts wait for the flag result. When off, desktop restores
 **All**, **Recent**, and **Threads** (the latter still requires
 `enable-channel-threads-preview`); phone restores its original Recent feed and
 wrapping pins. Saved desktop tabs survive switching the flag on and off.
@@ -1586,8 +1642,8 @@ New. All contains optional Favorites and independently paginated Team channels,
 Channels, and DMs. Channels lists joined public and private channels. Each group
 collapses and sorts independently; open groups split the available height.
 
-`enable-channel-threads-preview` adds a **Threads** tab. It is on in development;
-`VITE_ENABLE_CHANNEL_THREADS_PREVIEW` overrides it locally. **All threads** clears
+`enable-channel-threads-preview` adds a **Threads** tab (locally, set in the
+stack's flagPig dashboard). **All threads** clears
 the channel filter, while the Conversations section lists channels and DMs with
 threads the user participates in. Scrolling loads more. Selecting a conversation
 filters the thread view instead of opening that conversation. On desktop, Threads
@@ -1646,6 +1702,22 @@ than two items offer a resize grip, bounded by content and pane height. Favorite
 and Direct messages default to four rows. Focus a resize grip and use Up/Down to
 resize by 20px (100px with Shift), or double-click to restore the default. Heights
 remain personal and survive turning the flag off and back on.
+
+For a viewer on a team, **Direct messages** holds two collapsible groups,
+**Team** then **External**, in place of one list. Team lists DMs with people on
+the viewer's team roster; External lists everyone else's, people without a Macro
+account included, but only once someone has written in them. Both groups list
+every joined DM, not only loaded pages. A DM moves between groups when the
+cached team roster refreshes after a team change. Each group keeps its own
+collapse state, Sort, and Display choices (it starts from the section's), unread
+count, and **Mark all as read**; a collapsed group keeps its unread rows. Its
+menu mutes the group's own conversations rather than storing a section
+setting, since notification settings are stored only per section. The
+section's own actions still cover every DM. Empty Team shows a
+"Message a teammate" hint; empty External is hidden. A viewer on no team, or
+before the roster loads, sees one list as before. Group conversations stay in
+**All channels**; favorited DMs also show in Favorites. Focus a group heading
+and press Enter, `h`, or `l` to collapse or expand it.
 
 Search covers channels and DMs regardless of section
 placement. It lists **Not joined** channels first, then **Recent** when empty or
@@ -1749,7 +1821,7 @@ Failed saves roll back and show an error toast.
 ### Sections
 
 Sections reuse channel labels. The existing `enable-channel-tags` flag controls
-section management; `VITE_ENABLE_CHANNEL_TAGS=true` enables it locally.
+section management; locally, turn it on in the stack's flagPig dashboard.
 Turning the flag off hides section controls and stops label reads without
 deleting saved labels. Channel and direct-message creation remain independent of
 the label service and its feature flag.
@@ -1890,7 +1962,9 @@ the shared list renderer owns that exclusion so ringing pins retain their Join
 and Decline actions. Other tabs retain their pinned members. The shared `PillTabs`
 control sits below Favorites and above the conversation list, scrolls horizontally,
 and reveals the selected section. Favorites and pills scroll with the list. People
-and funnel icons match desktop.
+and funnel icons match desktop. For a viewer on a team, the DMs tab lists the
+desktop's **Team** and **External** groups under plain headings, with the same
+membership and Team hint; the headings don't collapse.
 
 Search uses the existing dock Search; Chat has no separate search button or
 in-list search field. Opening conversations retains latest-message navigation,
@@ -2027,7 +2101,7 @@ and full notification edge load before the split opens with the same top-level
 read policy. Selecting another channel while that request is pending must cancel
 the pending open; failed lookups must not open a split or mark anything seen.
 
-With unified notifications on, the app-shell Chat badge lights for an unseen
+The app-shell Chat badge lights for an unseen
 top-level message or a mention, thread mentions included: what can make a channel
 unread in the sidebar or show a mention count on its row. A thread reply, a
 reaction, a ping or an invite leaves it dark (see
@@ -2036,12 +2110,7 @@ thread you are part of: the badge stays dark and Notifications lists the reply a
 unread. Then have them mention you in that thread: the badge lights and the
 channel's row shows **1**, under **Unread only** too.
 
-With unified notifications off, the badge uses `ChannelUnreadPresence`: only
-channel IDs and at most one unread top-level message/mention ID/state per channel, with a
-500-channel candidate bound and no history, message previews, or metadata. It
-excludes replies, thread mentions, and reactions, matching the channel-row badges.
-It shares the channel lists' refreshes after notification patches, mark-read, and
-reconnect. Merely rendering that badge, subscribing to realtime notifications,
+Merely rendering that badge, subscribing to realtime notifications,
 or applying local read/done overrides must not start the full `SoupNotifications`
 feed. Check this with document-mention notifications disabled too (the production
 default): mention cleanup must wait until a real data/status reader activates the
@@ -2078,10 +2147,7 @@ channel you are not viewing: the row shows **1** without a reload, and opening t
 channel clears it. Then mention yourself in a thread reply, open the channel
 without the thread, and the count should stay.
 
-A backend-free cache regression runs on desktop and phone viewports:
-`bunx playwright test --config src/lib/queries/channel/browser-test/playwright.config.ts`.
-It uses the production normalized exchange, query adapter, and detail state with a
-controlled transport. Confirm a channel, type a draft, then fail a refresh with an
+Confirm a channel, type a draft, then fail a refresh with an
 uncoded GraphQL error: the draft stays, and the background retry recovers without
 a manual refresh. Deliver repeated empty
 cache projections: the composer must remain mounted. A fresh server absence must

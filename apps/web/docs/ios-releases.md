@@ -191,6 +191,25 @@ termination/WebContent eviction and ordinary icon resume, as well as auth
 failures, account switching, and rapid successive taps. Confirm the app stays
 visible in the app switcher and under Control Center and Notification Center.
 
+### Task dependency recipe compatibility
+
+The optional cache `taskDependencyRecipe` argument adds reciprocal optimistic
+replay without changing the mutation request. Older native hosts ignore the
+argument and use the server's task-state response for settlement-time repair;
+reciprocal links and Blocked state update after confirmation instead of optimistically.
+Keep the durable source envelope at version 3: its decoder ignores additive fields,
+so rollback can still read queued commands. This change does not raise the native
+floor or require a native release; use `skip-ios-update` for the compatible change.
+
+### Email Trash restore snapshot compatibility
+
+The optional `emailTrashRestore` field on the cache enqueue result is additive.
+Older native hosts omit it, so newer web bundles keep the existing pre-Trash
+read and server-confirmation fallback. Older web bundles ignore the extra field
+from newer native hosts. The mutation request and durable queue format are
+unchanged. This does not raise the native floor or require an App Store release;
+use `skip-ios-update` for this compatible change.
+
 ### CRM cache command compatibility
 
 New bundles use `current_authority` and `transition_authority` to observe and
@@ -205,10 +224,53 @@ rollback, with one known limitation: queue inspection removes copied optimistic
 data from legacy queued `SaveEmailDraft` entries for every caller. Authored
 command variables remain, but an older bundle may lose its optimistic draft
 display or recovery data. The minimum native build only protects the reverse
-combination. Older bundles
-do not acquire CRM cache retirement by upgrading native code alone. Keep CRM
-access changes disabled until all access consumers are upgraded, as described
-in [CRM email privacy](../../../docs/CRM_EMAIL_PRIVACY.md#member-access).
+combination. Older bundles do not acquire CRM cache retirement by upgrading native
+code alone. The account-change-style denial clear keeps this command contract:
+new web bundles work with installed binaries, which retain selective retirement
+until a store release includes the shared engine change. Web workers receive the
+full clear with the bundle. See [CRM email privacy](../../../docs/CRM_EMAIL_PRIVACY.md#member-access).
+
+### CRM visibility revision compatibility
+
+The optional `visibilityRevision` field on `CacheAuthority` and the opt-in
+`includeVisibilityRevision` argument on `graphql_cache_current_authority` and
+`graphql_cache_transition_authority` preserve OTA compatibility in both
+directions:
+
+- Older web bundles validate `CacheAuthority` with a strict 5-field schema and
+  omit `includeVisibilityRevision`, so newer native hosts strip
+  `visibilityRevision` from those replies and from cross-window
+  `graphql-cache://authority-changed` broadcasts.
+- Newer web bundles pass `includeVisibilityRevision: true` and accept a missing
+  `visibilityRevision`: older installed binaries ignore the extra Tauri command
+  argument and keep downloaded rows until their next full clear or store
+  upgrade. Binaries that still clear on a higher revision in the same team
+  reload their cache-backed views once per change until they update; current hosts and
+  browser WASM workers record it and keep their rows, which Soup deletions
+  prune.
+
+This does not raise `min-native-build.json` or require an App Store or Google
+Play release; use `skip-ios-update` and `skip-android-update` for this
+compatible change.
+
+### People ranking policy 9 compatibility
+
+People policy 9 adds optional `affinityProfile`, `matchLocalPart` and
+`excludeAutomated` fields to the cache's people search, and optional
+`macroFrecencyMs` and `emailFrecencyMs` facts to its context updates. Installed
+iOS, Android and desktop apps compile policy 5 to 8, whose request structs
+deny unknown fields, so one of these fields would fail the whole call. The web
+bundle sends them only to a host that has answered a search with policy 9 or
+later (`searchWithHostPolicy` in `src/lib/queries/contacts/directory.ts`; the
+context publisher probes first, `host-policy.ts`), so older hosts keep their
+current ranking until a store release ships the new cache. A newer host reads an older
+bundle's requests unchanged; that bundle reads people from the server instead,
+as after every policy bump. `readByNativeHost`
+(`src/lib/graphql-cache/people/test-support.ts`) freezes the policy 5 to 8
+request contracts, and the directory and context publisher tests fail if an
+older host is sent a request it cannot read. The cache wasm version is not
+bumped. This does not raise the native floor or require an App Store release;
+use `skip-ios-update` for this compatible change.
 
 ## What counts as native code
 
@@ -344,6 +406,11 @@ ios-release --config prd -- just ios-release` covers them), and
 version for release; `publish` releases only the committed version + build,
 so a held version whose build number was moved by a hand release must be
 released from App Store Connect.
+
+To check the signed release build without uploading it, run the `iOS App Store
+Release` workflow by hand (`workflow_dispatch`) from any branch: its
+`build-only` job runs `just ios-release --no-bump --no-upload` and keeps the
+IPA as a workflow artifact.
 
 `just ios-build` and `just ios-release` export frontend traces and logs to the
 production OTLP proxy

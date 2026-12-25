@@ -19,10 +19,12 @@ use {
 
 use super::PgProjectRepo;
 use folder_core::models::{
-    CreateProjectArgs, EditProjectArgs, ProjectItemKind, ProjectTree, ProjectTreeFolder,
-    ProjectTreeItem, UploadFolderRepoArgs,
+    CreateProjectArgs, EditProjectArgs, ProjectError, ProjectItemKind, ProjectTree,
+    ProjectTreeFolder, ProjectTreeItem, UploadFolderRepoArgs,
 };
 use folder_core::ports::ProjectRepo;
+
+mod nesting;
 
 #[derive(Clone)]
 pub(super) struct NoBots;
@@ -297,7 +299,7 @@ async fn preview_preserves_found_and_missing_input_entries(
     let repo = test_repo(pool);
     let missing = "10000000-0000-0000-0000-000000000099".to_owned();
     let previews = repo
-        .batch_get_project_preview(&[CHILD_ID.to_owned(), missing.clone()])
+        .batch_get_project_preview(&[CHILD_ID.to_owned(), missing.clone()], None)
         .await?;
 
     match &previews[0] {
@@ -310,6 +312,38 @@ async fn preview_preserves_found_and_missing_input_entries(
     match &previews[1] {
         ProjectPreviewV2::DoesNotExist(project) => assert_eq!(project.id, missing),
         ProjectPreviewV2::Found(_) => panic!("missing project should not be found"),
+    }
+    Ok(())
+}
+
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(path = "../../fixtures", scripts("projects_test_data"))
+)]
+async fn trashed_project_previews_only_for_its_owner(pool: Pool<Postgres>) -> anyhow::Result<()> {
+    let repo = test_repo(pool);
+    let trashed = "10000000-0000-0000-0000-000000000004".to_owned();
+    let ids = [trashed.clone(), CHILD_ID.to_owned()];
+    let Owner::User(owner_id) = project_owner() else {
+        panic!("the fixture's projects belong to a user");
+    };
+    let other = MacroUserIdStr::try_from("macro|preview-other@example.com")?;
+
+    for viewer in [None, Some(other)] {
+        let previews = repo.batch_get_project_preview(&ids, viewer.clone()).await?;
+        assert!(
+            matches!(&previews[0], ProjectPreviewV2::DoesNotExist(project) if project.id == trashed),
+            "{viewer:?} must not see the trashed project"
+        );
+        assert!(matches!(&previews[1], ProjectPreviewV2::Found(project) if project.id == CHILD_ID));
+    }
+
+    let previews = repo.batch_get_project_preview(&ids, Some(owner_id)).await?;
+    match &previews[0] {
+        ProjectPreviewV2::Found(project) => {
+            assert_eq!(project.path, vec!["Root", "Deleted child"]);
+        }
+        ProjectPreviewV2::DoesNotExist(_) => panic!("the owner still sees its trashed project"),
     }
     Ok(())
 }
@@ -704,16 +738,22 @@ async fn edit_supports_parent_flags_and_sharing(pool: Pool<Postgres>) -> anyhow:
 )]
 async fn recursive_detection_and_soft_delete_output(pool: Pool<Postgres>) -> anyhow::Result<()> {
     let repo = test_repo(pool.clone());
-    assert!(repo.is_project_recursively_nested(ROOT_ID, ROOT_ID).await?);
-    assert!(
-        repo.is_project_recursively_nested(ROOT_ID, CHILD_ID)
-            .await?
-    );
-    assert!(
-        !repo
-            .is_project_recursively_nested(CHILD_ID, "10000000-0000-0000-0000-000000000005")
-            .await?
-    );
+    let move_root_under = |parent: &str| EditProjectArgs {
+        project_id: ROOT_ID.to_owned(),
+        name: None,
+        update_parent: true,
+        parent_id: Some(parent.to_owned()),
+        share_permission: None,
+        team_share: None,
+    };
+    assert!(matches!(
+        repo.edit_project(move_root_under(ROOT_ID)).await,
+        Err(ProjectError::RecursiveNesting)
+    ));
+    assert!(matches!(
+        repo.edit_project(move_root_under(CHILD_ID)).await,
+        Err(ProjectError::RecursiveNesting)
+    ));
 
     let result = repo.soft_delete_project(ROOT_ID).await?;
     assert_eq!(result.project_ids.len(), 3);
@@ -1274,3 +1314,117 @@ async fn a_scoped_session_cant_file_a_folder_in_a_shared_one(
     assert_eq!(created.parent_id.as_deref(), Some(OWNER_ONLY_ID));
     Ok(())
 }
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn soft_delete_detaches_nested_project_backing_folder_and_rename_syncs_initiative(
+    pool: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let owner_id = project_owner().principal_id();
+    let owner_email = owner_id.trim_start_matches("macro|");
+    let owner_mu_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        r#"INSERT INTO macro_user (id, username, email, stripe_customer_id) VALUES ($1, $2, $3, $2) ON CONFLICT DO NOTHING"#,
+    )
+    .bind(owner_mu_id)
+    .bind(&owner_id)
+    .bind(owner_email)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO "User" (id, email, macro_user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"#,
+    )
+    .bind(&owner_id)
+    .bind(owner_email)
+    .bind(owner_mu_id)
+    .execute(&pool)
+    .await?;
+
+    let repo = test_repo(pool.clone());
+    let parent = repo
+        .create_project(CreateProjectArgs {
+            owner: project_owner(),
+            name: "Clients".to_owned(),
+            parent_id: None,
+            share_permission: SharePermissionV2::new_project_share_permission(None),
+            updated_at: None,
+        })
+        .await?;
+    let backing = repo
+        .create_project(CreateProjectArgs {
+            owner: project_owner(),
+            name: "Client Portal".to_owned(),
+            parent_id: Some(parent.id.clone()),
+            share_permission: SharePermissionV2::new_project_share_permission(None),
+            updated_at: None,
+        })
+        .await?;
+
+    let initiative_id = uuid::Uuid::now_v7();
+    let sp_id: String = sqlx::query_scalar(
+        r#"INSERT INTO "SharePermission" ("createdAt", "updatedAt") VALUES (NOW(), NOW()) RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO initiative (id, name, owner_user_id, share_permission_id) VALUES ($1, $2, $3, $4)"#,
+    )
+    .bind(initiative_id)
+    .bind("Client Portal")
+    .bind(project_owner().principal_id())
+    .bind(&sp_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(r#"UPDATE "Project" SET initiative_id = $1 WHERE id = $2"#)
+        .bind(initiative_id)
+        .bind(&backing.id)
+        .execute(&pool)
+        .await?;
+
+    // Renaming the backing folder syncs `initiative.name`.
+    let renamed = repo
+        .edit_project(EditProjectArgs {
+            project_id: backing.id.clone(),
+            name: Some("Client Portal v2".to_owned()),
+            update_parent: false,
+            parent_id: None,
+            share_permission: None,
+            team_share: None,
+        })
+        .await?;
+    assert_eq!(renamed.initiative_id, Some(initiative_id));
+    let init_name: String = sqlx::query_scalar("SELECT name FROM initiative WHERE id = $1")
+        .bind(initiative_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(init_name, "Client Portal v2");
+
+    // Folder tree for duplication skips nested project backing folders.
+    let tree = repo.get_project_tree(&parent.id, 100).await?;
+    assert!(tree.folders.is_empty());
+
+    // Soft-deleting the parent folder detaches the nested project backing folder to root
+    // instead of trashing it.
+    let deleted = repo.soft_delete_project(&parent.id).await?;
+    assert_eq!(deleted.project_ids, vec![parent.id.clone()]);
+    assert_eq!(deleted.detached_initiative_folders.len(), 1);
+    assert_eq!(deleted.detached_initiative_folders[0].folder_id, backing.id);
+    assert_eq!(
+        deleted.detached_initiative_folders[0].previous_parent_id,
+        parent.id
+    );
+    assert_eq!(
+        deleted.detached_initiative_folders[0].initiative_id,
+        initiative_id
+    );
+
+    let reloaded = repo
+        .get_basic_project(&backing.id)
+        .await?
+        .expect("backing folder still exists");
+    assert_eq!(reloaded.deleted_at, None);
+    assert_eq!(reloaded.parent_id, None);
+    assert_eq!(reloaded.initiative_id, Some(initiative_id));
+    Ok(())
+}
+
+mod cycles;

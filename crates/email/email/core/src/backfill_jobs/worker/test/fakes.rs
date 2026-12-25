@@ -29,6 +29,9 @@ pub(super) struct State {
     pub faults: HashSet<&'static str>,
     pub job: Option<BackfillJob>,
     pub link: Option<Link>,
+    pub owner_links: Option<Vec<Uuid>>,
+    pub orphaned_shared_links: Vec<(Uuid, i64)>,
+    pub depopulated_links: Vec<Uuid>,
     pub team: Option<Uuid>,
     pub consent: bool,
     pub policy_page: Option<EmailPolicyHistoryPage>,
@@ -44,6 +47,7 @@ pub(super) struct State {
     pub sent_contacts: Vec<CrmContactRecipient>,
     pub received_contacts: Vec<CrmContactRecipient>,
     pub sent: Vec<(BackfillPubsubMessage, Option<(i32, u32)>)>,
+    pub crm_requests: Vec<(Uuid, Vec<PopulateCrmContactPayload>)>,
     pub connections: Vec<Vec<MacroUserIdStr<'static>>>,
 }
 impl Default for State {
@@ -55,6 +59,9 @@ impl Default for State {
             faults: HashSet::new(),
             job: Some(job()),
             link: Some(link()),
+            owner_links: None,
+            orphaned_shared_links: vec![],
+            depopulated_links: vec![],
             team: Some(TEAM),
             consent: true,
             policy_page: None,
@@ -70,6 +77,7 @@ impl Default for State {
             sent_contacts: vec![],
             received_contacts: vec![],
             sent: vec![],
+            crm_requests: vec![],
             connections: vec![],
         }
     }
@@ -277,6 +285,19 @@ impl BackfillRepository for Fake {
         self.call("link_by_email")?;
         Ok(self.0.lock().unwrap().link.clone())
     }
+    async fn link_ids_for_owner(&self, owner: &str, email: &str) -> Result<Vec<Uuid>, Error> {
+        let owner_links = self.0.lock().unwrap().owner_links.clone();
+        if let Some(ids) = owner_links {
+            assert_eq!(owner, "macro|owner@example.com");
+            self.call("link_ids_for_owner")?;
+            return Ok(ids);
+        }
+        Ok(self
+            .link_by_email(owner, email)
+            .await?
+            .map(|l| vec![l.id])
+            .unwrap_or_default())
+    }
     async fn attachment_document(&self, id: Uuid, _: Uuid) -> Result<Option<String>, Error> {
         assert_eq!(id, LINK);
         self.call("document")?;
@@ -483,6 +504,29 @@ impl BackfillQueue for Fake {
         ));
         Ok(())
     }
+    async fn request_crm_population(
+        &self,
+        link: Uuid,
+        contacts: Vec<PopulateCrmContactPayload>,
+    ) -> Result<(), Error> {
+        self.call("request_crm")?;
+        self.0.lock().unwrap().crm_requests.push((link, contacts));
+        Ok(())
+    }
+    async fn enqueue_crm_policy_page(&self, page: PopulateCrmPolicyPayload) -> Result<(), Error> {
+        self.call("enqueue_policy_page")?;
+        self.0.lock().unwrap().policy_requests.push(page);
+        Ok(())
+    }
+    async fn enqueue_crm_contacts(
+        &self,
+        link: Uuid,
+        contacts: Vec<PopulateCrmContactPayload>,
+    ) -> Result<(), Error> {
+        self.call("queue_crm_after_commit")?;
+        self.0.lock().unwrap().crm_requests.push((link, contacts));
+        Ok(())
+    }
 }
 impl MacroEventBroker for Fake {
     fn send_event<E: MacroEvent + ?Sized>(
@@ -495,7 +539,6 @@ impl MacroEventBroker for Fake {
     }
 }
 impl BackfillEffects for Fake {
-    type Permit = Self;
     async fn delete_job_progress(&self, id: Uuid) {
         assert_eq!(id, JOB);
         let _ = self.call("delete_job_progress");
@@ -526,12 +569,6 @@ impl BackfillEffects for Fake {
         self.0.lock().unwrap().connections.push(recipients);
         Ok(())
     }
-    async fn acquire_crm(&self, team: Uuid) -> anyhow::Result<Option<Self>> {
-        assert_eq!(team, TEAM);
-        self.call("acquire")
-            .map_err(ConnectionSourceError::into_original)?;
-        Ok(self.0.lock().unwrap().slot.then(|| self.clone()))
-    }
     async fn notify_failed(&self, link: &Link) {
         assert_eq!(link.id, LINK);
         let _ = self.call("notify");
@@ -549,6 +586,15 @@ impl BackfillWritePermit for Fake {
     }
 }
 impl BackfillCrm for Fake {
+    async fn populate_contact_without_hints(
+        &self,
+        _: &Uuid,
+        _: &Link,
+        _: &PopulateCrmContactPayload,
+    ) -> Result<(), CrmError> {
+        unreachable!("backfill forwards populations without running them")
+    }
+
     async fn policy_history_page(
         &self,
         payload: &PopulateCrmPolicyPayload,
@@ -623,7 +669,33 @@ impl BackfillCrm for Fake {
     }
     async fn depopulate_link_in_team(&self, team: &Uuid, link: &Uuid) -> Result<(), CrmError> {
         assert_eq!(*team, TEAM);
-        assert_eq!(*link, LINK);
+        if self.0.lock().unwrap().owner_links.is_none()
+            && self.0.lock().unwrap().orphaned_shared_links.is_empty()
+        {
+            assert_eq!(*link, LINK);
+        }
+        self.0.lock().unwrap().depopulated_links.push(*link);
+        self.crm_call("depopulate_link")
+    }
+    async fn revoke_orphaned_shared_inboxes_in_team(
+        &self,
+        team: &Uuid,
+    ) -> Result<Vec<(Uuid, i64)>, CrmError> {
+        assert_eq!(*team, TEAM);
+        let links = self.0.lock().unwrap().orphaned_shared_links.clone();
+        if !links.is_empty() {
+            self.crm_call("revoke_orphaned_shared")?;
+        }
+        Ok(links)
+    }
+    async fn depopulate_orphaned_link_in_team(
+        &self,
+        team: &Uuid,
+        link: &Uuid,
+        _token: i64,
+    ) -> Result<(), CrmError> {
+        assert_eq!(*team, TEAM);
+        self.0.lock().unwrap().depopulated_links.push(*link);
         self.crm_call("depopulate_link")
     }
 }

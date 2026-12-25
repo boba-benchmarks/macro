@@ -290,6 +290,18 @@ keep the same rules as this package's code.
   environment (`behavior/context/children.ts`), never this process's. Only
   the agent's own process can read one; in a script's process `get` refuses.
   A hosted agent's credentials are its enrollment's and can't be `set`.
+- **Managing a Macro account holds no token**
+  (`capabilities/account-manager/`): once a person approves, Macro lets the
+  agent's own account act for theirs through the grant. Only the agent's own
+  process acts so: `managedMacro` proxies SDK requests through
+  `/local/account-manager/as/<person>/<service>`, which sends the agent's own
+  key and `x-macro-account-manager-grant`. The relay and that proxy drop any
+  grant header a script sends (the grant id is no secret), so a script's own
+  calls always act as the agent. Readiness is what Macro says, cached in
+  memory (`person → grantId`) and forgotten when a 401 is confirmed as the
+  grant ending. At startup the process deletes the tokens directory runtimes
+  before delegation kept (`state/run/account-manager/tokens`); `hiding()` in
+  `behavior/context/startup.ts` still overlays `state/run/account-manager`.
 - **What the agent sees or records is masked** (`behavior/redaction`:
   known token shapes and long random strings): browser snapshots, script
   results, other tools' output (not a file's content, which may be written

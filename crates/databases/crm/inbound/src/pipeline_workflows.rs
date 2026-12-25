@@ -7,6 +7,7 @@
 //! through its own access boundary.
 
 pub mod models;
+mod view_sort;
 
 use std::sync::Arc;
 
@@ -237,6 +238,12 @@ pub async fn record_entries<
     State(state): State<PipelineWorkflowRouterState<Workflows, Transfer, Authorization>>,
     Json(request): Json<RecordEntriesRequest>,
 ) -> Result<Json<Vec<PipelineEntries>>, WorkflowHttpError> {
+    if request.record_ids.len() > MAX_SCANNED_ROWS {
+        return Err(WorkflowError::Invalid(format!(
+            "Look up at most {MAX_SCANNED_ROWS} records at a time."
+        ))
+        .into());
+    }
     let found = state
         .workflows
         .record_entries(&viewer(&auth), &request.record_ids)
@@ -459,6 +466,7 @@ pub async fn edit<
     agent_attribution::context::refuse_sharing(request.sharing.is_some())
         .map_err(|refused| WorkflowError::Forbidden(refused.to_string()))?;
     let edit = PipelineEdit {
+        view_sort: request.view_sort.as_ref().map(Into::into),
         name: request.name,
         sharing: request.sharing,
         add_fields: request.add_fields.iter().map(Into::into).collect(),

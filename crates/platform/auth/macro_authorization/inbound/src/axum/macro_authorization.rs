@@ -86,7 +86,12 @@ where
             return authorize_internal_request::<S, Svc>(parts, state, convention).await;
         }
         CredentialKind::UserApiKey => {
-            let user = authorize_user_api_key_request::<S, Svc>(parts, state).await?;
+            let user = authorize_user_api_key_request::<S, Svc>(
+                parts,
+                state,
+                credential.account_manager_grant,
+            )
+            .await?;
             return Ok(Some(MacroAuthorization::User(user)));
         }
         CredentialKind::Bot => {
@@ -101,7 +106,11 @@ where
                 .ok_or_else(|| rejection("unauthorized"))?;
             return Ok(Some(MacroAuthorization::Harness(harness)));
         }
-        CredentialKind::MalformedAuthorization => return Err(rejection("unauthorized")),
+        // A session cookie the service can't read is a credential that
+        // fails, never a signed-out request.
+        CredentialKind::MalformedAuthorization | CredentialKind::UnreadableCookie => {
+            return Err(rejection("unauthorized"));
+        }
         CredentialKind::UserToken { token, source } => Some(UserToken {
             token,
             explicit: source != TokenSource::Cookie,

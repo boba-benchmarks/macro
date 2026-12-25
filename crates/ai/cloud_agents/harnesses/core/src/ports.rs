@@ -15,7 +15,7 @@ use super::account_logins::{
     HarnessAccountLogin,
 };
 use super::models::{
-    ApprovePairingRequest, ClaimOutcome, ClaimPairingRequest, CreateHostedPairing,
+    ApprovePairingRequest, CallerPresence, ClaimOutcome, ClaimPairingRequest, CreateHostedHarness,
     CreatePairingRequest, CreatedPairing, Harness, HarnessAccess, HarnessAgent, HarnessOwner,
     HarnessPermission, HarnessResident, HarnessSession, HostedPairing, PairingClaimFacts,
     PairingDetails, PairingStatus, PatchHarnessRequest, SetHarnessTeamAccessRequest,
@@ -147,6 +147,14 @@ pub trait HarnessRepo: Send + Sync + 'static {
         pairing: NewPairing,
         harness: NewHarness,
     ) -> impl Future<Output = Result<HostedPairingUpsert, Self::Err>> + Send;
+
+    /// Create a computer's harness with no pairing, or return the live one,
+    /// atomically. Keyed by `harness.computer_id`, under the same lock as
+    /// [`Self::upsert_hosted_pairing`].
+    fn upsert_hosted_harness(
+        &self,
+        harness: NewHarness,
+    ) -> impl Future<Output = Result<HarnessId, Self::Err>> + Send;
 
     /// The live harness running on a computer.
     fn computer_harness(
@@ -337,10 +345,13 @@ pub trait HarnessService: Send + Sync + 'static {
         caller: MacroUserIdStr<'static>,
     ) -> impl Future<Output = Result<Vec<Harness>, HarnessError>> + Send;
 
-    /// Change a harness the caller may manage.
+    /// Change a harness the caller may manage. Turning its permission bypass
+    /// on also takes its owner ([`HarnessError::BypassOwnerOnly`]) in the
+    /// app ([`HarnessError::BypassNeedsPersonInApp`]).
     fn patch_harness(
         &self,
         caller: MacroUserIdStr<'static>,
+        presence: CallerPresence,
         harness_id: HarnessId,
         req: PatchHarnessRequest,
     ) -> impl Future<Output = Result<Harness, HarnessError>> + Send;
@@ -411,8 +422,19 @@ pub trait HarnessService: Send + Sync + 'static {
     /// pairing for the same harness id.
     fn create_hosted_pairing(
         &self,
-        req: CreateHostedPairing,
+        req: CreateHostedHarness,
     ) -> impl Future<Output = Result<HostedPairing, HarnessError>> + Send;
+
+    /// Register an agent teammate's computer's team harness, with no
+    /// pairing: its guest daemon enrolls with its own claim
+    /// (`hosted_runtimes`' guest claim), never a harness credential.
+    ///
+    /// Trusted in-process callers only, like [`Self::create_hosted_pairing`].
+    /// Idempotent per computer: a retry returns the live harness.
+    fn create_hosted_harness(
+        &self,
+        req: CreateHostedHarness,
+    ) -> impl Future<Output = Result<HarnessId, HarnessError>> + Send;
 
     /// Trusted control-plane lookup of the exact hosted pairing claim. Presence
     /// is insufficient: a claim may commit before the daemon connects.
@@ -536,6 +558,18 @@ pub enum HarnessError {
         "This machine is a Macro computer, which belongs to its team. Manage it from Macro computers instead."
     )]
     ComputerHarness,
+    /// Only the machine's own owner may turn its permission bypass on; a
+    /// team owner may only turn it off.
+    #[error(
+        "Only this machine's owner can turn on \"Don't ask before acting\". Ask them to turn it on in Macro, under Settings, Machines."
+    )]
+    BypassOwnerOnly,
+    /// Turning a machine's permission bypass on takes its owner in the Macro
+    /// app, never a program or an API key.
+    #[error(
+        "Only the machine's owner, signed in to the Macro app, can turn on \"Don't ask before acting\": an agent's program, an API key or the SDK cannot. Ask the owner to turn it on in Macro, under Settings."
+    )]
+    BypassNeedsPersonInApp,
     /// Repository error.
     #[error(transparent)]
     Repo(#[from] anyhow::Error),

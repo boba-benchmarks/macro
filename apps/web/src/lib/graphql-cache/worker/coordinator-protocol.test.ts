@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { INITIAL_CACHE_REVISION } from '../protocol';
+import {
+  INITIAL_CACHE_REVISION,
+  type SearchCacheArgs,
+  validateCacheSearchArgs,
+} from '../protocol';
 import {
   CACHE_COORDINATOR_PROTOCOL_VERSION,
   CACHE_STORAGE_VERSION,
@@ -23,6 +27,47 @@ import {
   validatePageToEngineEnvelope,
   validateTabToCoordinatorEnvelope,
 } from './coordinator-protocol';
+
+describe('authored task recipe protocol', () => {
+  const request = {
+    id: 1,
+    kind: 'enqueue-optimistic-mutation',
+    uuid: '00000000-0000-4000-8000-000000000001',
+    query: 'mutation SetTaskProperty { setTaskProperty { property { id } } }',
+    data: {},
+    createdAtMs: 0,
+    owner: 'runner',
+    nowMs: 0,
+    leaseExpiresAtMs: 100,
+  };
+
+  it.each([
+    undefined,
+    { taskId: 'task', change: { kind: 'dependsOn', targetIds: ['blocker'] } },
+    { taskId: 'task', change: { kind: 'blocking', targetIds: ['dependent'] } },
+    { taskId: 'task', change: { kind: 'status', optionIds: [] } },
+    {
+      taskId: 'task',
+      change: { kind: 'status', optionIds: [], futureField: [] },
+    },
+  ])(
+    'routes optional authored task recipes without changing the enqueue contract',
+    (taskDependencyRecipe) => {
+      expect(isCacheRequest({ ...request, taskDependencyRecipe })).toBe(true);
+    }
+  );
+
+  it.each([
+    null,
+    { taskId: 'task', change: { kind: 'dependsOn', targetIds: [1] } },
+    { taskId: 'task', change: { kind: 'unknown', targetIds: [] } },
+  ])(
+    'rejects malformed task recipes at the coordinator boundary',
+    (taskDependencyRecipe) => {
+      expect(isCacheRequest({ ...request, taskDependencyRecipe })).toBe(false);
+    }
+  );
+});
 
 it('validates guarded hydration without stripping or weakening its scope', () => {
   const request = {
@@ -666,6 +711,27 @@ describe('coordinator runtime protocol', () => {
     ).toBe(true);
   });
 
+  it('passes every field a page may send in a search request', () => {
+    // Required: a field added to the request fails to compile here until the
+    // coordinator's check is shown to accept it.
+    const every: Required<SearchCacheArgs> = {
+      profile: 'quick-access-v1',
+      buckets: ['channel'],
+      query: 'acme',
+      tokenMatch: 'unbrokenRun',
+      cursor: { timestampMs: 1, recordKey: 'GraphqlSoupChannel:one' },
+      limit: 20,
+      nowMs: 123,
+    };
+    expect(
+      isCacheRequest({
+        id: 2,
+        kind: 'search',
+        request: validateCacheSearchArgs(every),
+      })
+    ).toBe(true);
+  });
+
   it('enforces search and record-key bounds at coordinator ingress', () => {
     const validSearch = {
       profile: 'quick-access-v1',
@@ -683,6 +749,13 @@ describe('coordinator runtime protocol', () => {
     );
     expect(acceptsSearch({ ...validSearch, buckets: ['Invalid'] })).toBe(false);
     expect(acceptsSearch({ ...validSearch, nowMs: -1 })).toBe(false);
+    expect(acceptsSearch({ ...validSearch, tokenMatch: 'unbrokenRun' })).toBe(
+      true
+    );
+    expect(acceptsSearch({ ...validSearch, tokenMatch: 'subsequence' })).toBe(
+      true
+    );
+    expect(acceptsSearch({ ...validSearch, tokenMatch: 'prefix' })).toBe(false);
     expect(
       acceptsSearch({
         ...validSearch,

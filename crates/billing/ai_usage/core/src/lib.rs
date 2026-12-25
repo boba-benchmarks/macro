@@ -11,6 +11,7 @@
 //! [`FinancialUsage`] capability. [`financial`] defines immutable provider evidence,
 //! exact public usage/customer money, and fail-closed capability selection.
 
+pub mod call_diagnostics;
 pub mod counting;
 pub mod financial;
 pub mod financial_service;
@@ -20,12 +21,19 @@ pub mod tracking;
 pub mod usage_change;
 pub use usage_change::UsageChange;
 
+pub use call_diagnostics::{
+    CallDiagnostics, DerivedCacheMiss, PromptCacheDiagnosis, PromptCacheOutcome, ProviderCacheMiss,
+    ServiceTier,
+};
 pub use counting::{AiUsageEnforcement, NON_BILLABLE_AI_FEATURES, is_billable_feature};
 pub use ports::{
-    AiFeature, CompletionUsage, FeatureUsage, FinancialFuture, FinancialRateResolver,
-    FinancialUsage, InvocationFunding, ModelPricing, NoOpUsageRecorder, Price, Result,
-    RoutineUsage, SYSTEM_USER_ID, Usage, UsageAmount, UsageApiParams, UsageContext, UsageError,
-    UsageEvent, UsageRecorder, UsageRepo, UsageService, UsageSummary, normalize_model_id,
+    AiFeature, CompletionUsage, DEFAULT_LEDGER_LIMIT, FeatureUsage, FinancialFuture,
+    FinancialRateResolver, FinancialUsage, InvocationFunding, LEDGER_MAX_CREATED_AT,
+    LEDGER_MIN_CREATED_AT, MAX_LEDGER_LIMIT, ModelPricing, NoOpUsageRecorder, Price, Result,
+    RoutineUsage, SYSTEM_USER_ID, Usage, UsageAmount, UsageApiParams, UsageContext,
+    UsageEntityType, UsageError, UsageEvent, UsageLedgerCursor, UsageLedgerEntry, UsageLedgerPage,
+    UsageLedgerParams, UsageRecorder, UsageRepo, UsageService, UsageSummary,
+    is_valid_ledger_timestamp, normalize_model_id,
 };
 pub use service::UsageServiceImpl;
 

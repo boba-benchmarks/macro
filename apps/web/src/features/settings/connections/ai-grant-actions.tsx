@@ -1,3 +1,4 @@
+import { t } from '@app/lib/i18n';
 import type { JSX } from 'solid-js';
 import { match } from 'ts-pattern';
 import { ConnectAction } from '../integration-ui';
@@ -11,6 +12,20 @@ export function AiGrantActions(props: {
   status: CapabilityStatus;
   /** Whether a connection is held, which a `not-connected` one may be. */
   held?: boolean;
+  /** False when the catalog offers no way to connect: no Connect. */
+  connectable?: boolean;
+  /**
+   * False when connecting a held connection again goes nowhere: no
+   * Reconnect or Grant access, which could only fail.
+   */
+  reconnectable?: boolean;
+  /** A connected app that needs more access: offer to grant it. */
+  needsMoreAccess?: boolean;
+  /**
+   * The catalog asks for a new connection (a nudge): offer to reconnect,
+   * which also grants any missing access.
+   */
+  reconnectOffered?: boolean;
   onConnect: () => void;
   onReconnect: () => void;
   onEnable: () => void;
@@ -21,6 +36,9 @@ export function AiGrantActions(props: {
   updatePending?: boolean;
   removePending?: boolean;
 }): JSX.Element {
+  const canReconnect = () => props.reconnectable !== false;
+  const reconnectItems = (): ConnectionMenuItem[] =>
+    canReconnect() ? [reconnectItem()] : [];
   const reconnectItem = (): ConnectionMenuItem => ({
     label: 'Reconnect',
     onSelect: props.onReconnect,
@@ -35,17 +53,40 @@ export function AiGrantActions(props: {
     icon: 'disconnect',
   });
 
+  const connectedPrimary = (): JSX.Element | undefined => {
+    if (!canReconnect()) return undefined;
+    if (props.reconnectOffered)
+      return (
+        <ConnectAction
+          label={t('settingsIntegrations.reconnect')}
+          onClick={props.onReconnect}
+          disabled={props.authPending || props.connectBusy}
+        />
+      );
+    if (props.needsMoreAccess)
+      return (
+        <ConnectAction
+          label="Grant access"
+          onClick={props.onReconnect}
+          disabled={props.authPending || props.connectBusy}
+        />
+      );
+    return undefined;
+  };
+
   return (
     <>
       {match(props.status)
         .with('not-connected', () => (
           <ConnectionRowActions
             primary={
-              <ConnectAction
-                label="Connect"
-                onClick={props.onConnect}
-                loading={props.connectBusy}
-              />
+              props.connectable === false ? undefined : (
+                <ConnectAction
+                  label="Connect"
+                  onClick={props.onConnect}
+                  loading={props.connectBusy}
+                />
+              )
             }
             items={props.held ? [disconnectItem()] : []}
           />
@@ -53,17 +94,20 @@ export function AiGrantActions(props: {
         .with('action-required', () => (
           <ConnectionRowActions
             primary={
-              <ConnectAction
-                label="Reconnect"
-                onClick={props.onReconnect}
-                disabled={props.authPending || props.connectBusy}
-              />
+              canReconnect() ? (
+                <ConnectAction
+                  label="Reconnect"
+                  onClick={props.onReconnect}
+                  disabled={props.authPending || props.connectBusy}
+                />
+              ) : undefined
             }
-            items={[reconnectItem(), disconnectItem()]}
+            items={[...reconnectItems(), disconnectItem()]}
           />
         ))
         .with('connected', () => (
           <ConnectionRowActions
+            primary={connectedPrimary()}
             items={[
               {
                 label: 'Disable',
@@ -71,7 +115,7 @@ export function AiGrantActions(props: {
                 disabled: props.updatePending,
                 icon: 'disable',
               },
-              reconnectItem(),
+              ...reconnectItems(),
               disconnectItem(),
             ]}
           />
@@ -86,7 +130,7 @@ export function AiGrantActions(props: {
                 disabled={props.updatePending}
               />
             }
-            items={[reconnectItem(), disconnectItem()]}
+            items={[...reconnectItems(), disconnectItem()]}
           />
         ))
         .exhaustive()}

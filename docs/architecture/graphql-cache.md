@@ -7,7 +7,7 @@ Normalized GraphQL cache with disk-backed persistence for urql. Design doc:
 
 | Crate | Purpose |
 |---|---|
-| `cache-core` | Pure engine: normalize/denormalize, LRU hot tier, dependency index, durable ordered optimistic-mutation queue, async `Storage` trait |
+| `cache-core` | Pure engine: normalize/denormalize, LRU hot tier (bounded by record count and by an estimate of the heap its decoded records hold, 32 MiB by default; native hosts empty it on an iOS memory warning or suspension), dependency index, durable ordered optimistic-mutation queue, async `Storage` trait |
 | `cache-schema` | Schema metadata derived from the GraphQL SDL (`cache_core::meta`); kept apart so `cache-wasm`'s build script can build the tables without the engine |
 | `cache-turso` | `Storage` over Turso core — browser WASM and Tauri native hosts |
 | `turso-opfs` | Browser OPFS `IO`/`File` adapter for the dedicated Turso engine worker |
@@ -264,7 +264,7 @@ document the request sent for its operation, its status and counts) and the
 lanes' saved state, read once when it begins (a row that does not decode is
 treated as absent). It applies frames only to the cache it began against (its
 `RunBasis`): `clear`, an account reset, `external_reset` or a permission
-transition that retires records renews the engine's reset epoch, any
+transition that clears records renews the engine's reset epoch, any
 permission transition the authority generation, and the run's next frame fails as `SyncStreamError::Superseded`, which hosts
 report as `aborted`. A sync page never switches the account: a page for
 another account than the bound one supersedes the run, and a page for an
@@ -295,8 +295,7 @@ host runs the pass again and fetches them whole; calendar lanes that complete
 commit their coverage with the lowest per-link watermark. Lane state and
 members live in `sync_lanes` / `sync_members` (storage schema 14). `clear`,
 `reset_with_records`, format migration, a schema change that drops any type's
-records, and a retiring permission transition (its marker is written with
-`put_batch_forgetting_sync`) drop them, so the next run fetches every lane
+records, and a clearing permission transition (`clear_keeping_queue`) drop them, so the next run fetches every lane
 whole; deleting records drops their member rows in the same transaction.
 
 Stream failures carry a class (`SyncStreamFailureClass`: `decode`,
@@ -458,12 +457,15 @@ entity-only optimism and retain that recovery query for eventual commit/replay.
 ## Streaming text search
 
 Text search streams each `(profile, bucket)` through
-`search_documents_browse_idx`, and the adapter drops rows in which some query
-token is not an ordered byte subsequence of `search_text` before decoding the
-rest. A token whose characters occur in order also has its UTF-8 bytes in order,
-so this keeps every row the core accepts. It replaces a SQL `LIKE '%a%b%c%'`
-prefilter that Turso evaluated several times slower per token; contact search,
-which must avoid decoding records, keeps its bound LIKE. Searching documents does not
+`search_documents_browse_idx`, and the adapter drops rows no token can match
+before decoding the rest. A request's `tokenMatch` says how a token must occur:
+by default its characters in order (`subsequence`), tested on bytes, since a
+token whose characters occur in order also has its UTF-8 bytes in order; or,
+for Cmd+K and the phone's search, whole or run across words from a word's start
+(`unbrokenRun`), tested with the core's own `SearchQuery::matches`. Either way
+the prefilter keeps every row the core accepts. It replaces a SQL
+`LIKE '%a%b%c%'` prefilter that Turso evaluated several times slower per token;
+contact search, which must avoid decoding records, keeps that bound LIKE. Searching documents does not
 read cached email buckets. Empty bucket selection still means every profile bucket.
 The index includes `search_text` and `source_hash` after its existing browse keys,
 so filtering and result reads use an index-only scan without table lookups.
@@ -516,7 +518,12 @@ Projection version 6 indexes viewer-scoped `GraphqlContact` names/emails (includ
 the visible local-part fallback) into
 `person`, not public profiles. Search responses expose `projectionVersion` so
 contact consumers can detect older native engines. The derived-index rebuild
-preserves normalized data, mutations, and storage generation.
+preserves normalized data, mutations, and storage generation. Version 7 adds a
+`GraphqlSoupChannel`'s `outsideMembers` to its channel text (each member's
+name, address local part and domain, never the whole address), so a channel is
+found by its customers. The domain carries `TOP_LEVEL_MARK` before its last
+label, where no typed word starts. A search page's `scannedRows` counts the
+stored rows the search read, matching or not.
 
 Hydration omits contact page and exact-lookup wrappers from the viewer while
 retaining normalized contacts. Foreground contact variants share Soup's bounded
@@ -857,8 +864,8 @@ COMMIT, which opens whole.
   layers, a schema adoption (it can retire queued layers), the queue reset
   and the salvage import. So do the records the engine
   trusts after a crash (`Storage::put_batch_durable`): the permission marker
-  and the storage generation, including the marker a retirement writes as it
-  forgets the sync lanes (`put_batch_forgetting_sync`). A failed flush leaves the write's outcome
+  and the storage generation, including the atomic authority clear (`clear_keeping_queue`), which
+  retires queued overlays and clears records and sync lanes together. A failed flush leaves the write's outcome
   unknown, and the cache needs a physical reset
   (`TransactionOutcomeUncertain`).
 - Cache writes hold data the server sends again. After a request that can
@@ -896,6 +903,12 @@ Datadog spans for `service:web-app resource_name:graphql_cache.slow_request`:
 - `cache.outcome`, `cache.error_code`: `success`/`none`, or the error class.
 - `cache.proof_ms`: on a write, how long proving its unchanged live views took.
 - `cache.proof_failed`: set when that proof failed, so every live view read again.
+- `cache.write.prepare_ms`, `cache.write.slices`, `cache.write.longest_slice_ms`,
+  `cache.write.commit_ms`, `cache.write.reads_between_ms`: on a hydrate or network
+  write run in slices, its prepare, the slices before its commit (projection
+  passes and the stage) and the longest of them, its commit, and the time spent
+  answering reads between them (part of `duration_ms`). A read between slices
+  waits for at most the longest slice.
 
 A stall shows as one request with a long `duration_ms` and the requests behind
 it with long `queue_wait_ms`.
@@ -934,3 +947,44 @@ updated atomically with fenced deferral; absent metadata starts at zero for
 existing queued writes. Commit, rollback, replacement, and clear remove it.
 The storage schema/database identity and the all-attempt backoff counter stay
 unchanged. Failed mutations are not retained in a DLQ.
+
+## CRM access denial
+
+The web app asks the owner to clear nothing when CRM access is denied or the
+team changes: the CRM reads `/crm/member-access` as an ordinary query and shows
+no access where it is used, as for a revoked document. CRM data already cached
+stays until it is read again, when the server refuses it.
+
+The owner keeps the earlier denial clear for a bundle that still asks for it (an
+older desktop bundle on a newer binary, until it updates): a proven denial or
+change away from a known team clears all cached content in one
+`Durability::Durable` transaction with the new authority marker. It reuses the
+schema-reset clearing machinery: records, derived tables and sync lanes go;
+identity metadata and queued commands stay. Queued overlays retire without
+requiring their normalized payloads to decode. Readable identity and recovery
+fields survive malformed copied fields in the known source envelope. Unreadable
+source text becomes an empty overlay, so a corrupted copy cannot leave the cache
+half-closed.
+The request, retry state and authored recovery metadata remain dispatchable.
+
+A higher visibility revision for a member still allowed clears nothing: the
+owner records it and keeps the generation, and the records a teammate made
+private leave through their own Soup deletions, as an unshared document does
+(`docs/CRM_EMAIL_PRIVACY.md`). A reported deletion (`Engine::delete_reported_keys`)
+fences its records from sync runs in the same step, as an invalidation does, so
+a page read before it can't write them back; a lane's own pruning doesn't. Older
+native binaries still clear on it until a store update.
+
+The owner publishes the committed authority to every window. A window with a
+prior authority snapshot announces a storage reset that preserves the queue, restarting backfill and
+other reset listeners without interrupting claimed writes. Page-side session
+and response-generation fences remain. The page's cache session
+(`graphql-cache/cache-session.ts`) holds the signed-in account and the owner.
+An account change retires everything; any other new owner generation for the
+same account is adopted as it is, and responses stamped with the one before
+stay current. The session binds the owner to the signed-in account on each login
+and new host (`cache.session.bind`), and again on focus or reconnect after a
+failed bind or while the owner holds another account. A host that was paused
+serves again with the generation it had. The session adopts it only for the account
+that was signed in when it paused, signed in again; for any other account it is
+never taken back.

@@ -15,7 +15,7 @@ const [view, setView] = createSignal<DatabaseViewState>({
   api={api}
   tableId={tableId}
   view={view()}
-  capabilities={{ editRows: canEdit, editColumns: canEditSchema }}
+  capabilities={{ editRows: canEdit, addRows: canEdit, editColumns: canEditSchema }}
 >
   <DatabaseRecords
     view={view()}
@@ -52,6 +52,11 @@ resource within the query cache. Authentication and resource authorization belon
 to the host's API/service; UI capabilities only determine which controls appear.
 
 ## Host capabilities
+
+`addRows` says whether someone who edits rows may also start them: off, the
+table has no blank row, a board's lanes no add or New, a timeline no create,
+and rows no Duplicate, while existing rows stay editable. A host turns it off
+when its service refuses new rows that it accepts edits to.
 
 `onComposeRecord` lets a host collect required fields for board and timeline
 creation. It receives the selected lane/group and date-range values before any
@@ -103,8 +108,4 @@ paths share row-op construction and the schema controller. The app keeps its
 sharing, navigation, Forms integration and concrete network clients in
 `features/block-database/`.
 
-The API-only browser fixture is in
-`../block-database/browser-test/api.tsx`. It exercises pagination, row edits,
-column creation, permission changes and board rendering without app providers
-beyond the query client. The CRM feature uses `createPipelineApi` and the same provider/controller; its
-browser fixture is `../crm/browser-test/editor.tsx`.
+The CRM feature uses `createPipelineApi` and the same provider and controller.

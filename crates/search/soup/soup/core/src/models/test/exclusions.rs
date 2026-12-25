@@ -536,7 +536,7 @@ fn crm_company_search_reaches_the_listing_request() {
         )
         .expect("a company leg");
         assert_eq!(built.search.as_deref(), Some("acme"));
-        assert_eq!(built.hidden, Some(true));
+        assert_eq!(built.hidden, CrmCompanyHiddenFilter::HiddenOnly);
         assert_eq!(built.company_ids, [id(5)]);
 
         // One listing takes one text, and an `Or` over a search is no id list.
@@ -546,5 +546,174 @@ fn crm_company_search_reaches_the_listing_request() {
         ] {
             assert!(build(tree, follow_up).is_none(), "follow_up={follow_up}");
         }
+    }
+}
+
+#[test]
+fn exact_company_id_lookups_include_hidden_while_lists_and_search_stay_visible_only() {
+    let build = |ast: Option<EntityFilterAst>, follow_up: bool| {
+        request(ast, follow_up)
+            .build_crm_company_request(&Some(team_receipt()))
+            .expect("a company leg")
+    };
+    let build_name =
+        |ast: Option<EntityFilterAst>, direction: SoupSortDirection, follow_up: bool| {
+            let sort = DynamicSort::name(direction);
+            let cursor = if follow_up {
+                SoupQuery::Property(Query::Cursor(CursorWithValAndFilter {
+                    id: id(2),
+                    limit: 50,
+                    val: CursorVal {
+                        sort_type: sort,
+                        last_val: sort.position(
+                            None,
+                            Some("acme"),
+                            chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                        ),
+                    },
+                    filter: ast,
+                }))
+            } else {
+                SoupQuery::Property(Query::Sort(sort, ast))
+            };
+            SoupRequest {
+                cursor,
+                ..request(None, false)
+            }
+            .build_crm_company_request(&Some(team_receipt()))
+            .expect("name-sorted company leg")
+        };
+    let with_company = |tree: Expr<CrmCompanyLiteral>| EntityFilterAst {
+        crm_company_filter: Some(Arc::new(tree)),
+        ..EntityFilterAst::default()
+    };
+
+    // Single-company and batched exact-ID reads resolve archived rows for
+    // authorized callers across first pages, cursor continuations, and Name
+    // sorts (matching `contact_ids_only`).
+    for tree in [
+        Expr::val(CrmCompanyLiteral::Id(id(10))),
+        Expr::or(
+            Expr::val(CrmCompanyLiteral::Id(id(10))),
+            Expr::val(CrmCompanyLiteral::Id(id(11))),
+        ),
+    ] {
+        for follow_up in [false, true] {
+            let built = build(Some(with_company(tree.clone())), follow_up);
+            assert_eq!(
+                built.hidden,
+                CrmCompanyHiddenFilter::IncludeHidden,
+                "simple exact-id follow_up={follow_up}"
+            );
+            for direction in [SoupSortDirection::Asc, SoupSortDirection::Desc] {
+                let built_name = build_name(Some(with_company(tree.clone())), direction, follow_up);
+                assert_eq!(
+                    built_name.hidden,
+                    CrmCompanyHiddenFilter::IncludeHidden,
+                    "name exact-id direction={direction:?} follow_up={follow_up}"
+                );
+            }
+        }
+    }
+
+    // Browse lists, saved lists (explicit hidden=false), searches, favorites,
+    // associations, and property filters stay visible-only across timestamp
+    // and Name sorts, on both initial pages and cursor continuations.
+    let single = Expr::val(CrmCompanyLiteral::Id(id(10)));
+    for ast in [
+        None,
+        Some(EntityFilterAst::default()),
+        Some(with_company(Expr::val(CrmCompanyLiteral::Hidden(false)))),
+        Some(with_company(Expr::and(
+            Expr::or(
+                Expr::val(CrmCompanyLiteral::Id(id(10))),
+                Expr::val(CrmCompanyLiteral::Id(id(11))),
+            ),
+            Expr::val(CrmCompanyLiteral::Hidden(false)),
+        ))),
+        Some(with_company(Expr::val(CrmCompanyLiteral::Search(
+            "acme".to_owned(),
+        )))),
+        Some(with_company(Expr::and(
+            single.clone(),
+            Expr::val(CrmCompanyLiteral::Search("acme".to_owned())),
+        ))),
+        Some(EntityFilterAst {
+            crm_company_filter: Some(Arc::new(single.clone())),
+            favorites_only: Some(true),
+            ..EntityFilterAst::default()
+        }),
+        Some(EntityFilterAst {
+            crm_company_filter: Some(Arc::new(single.clone())),
+            crm_association: Some(CrmAssociation::Company(id(10))),
+            ..EntityFilterAst::default()
+        }),
+        Some(EntityFilterAst {
+            crm_company_filter: Some(Arc::new(single.clone())),
+            properties_filter: Some(Arc::new(Expr::is_not(Expr::val(PropertiesLiteral {
+                property_definition_id: id(99),
+                entity_type: None,
+                value: item_filters::ast::properties::PropertyMatchValue::SelectOption(id(100)),
+            })))),
+            ..EntityFilterAst::default()
+        }),
+    ] {
+        for follow_up in [false, true] {
+            let built = build(ast.clone(), follow_up);
+            assert_eq!(
+                built.hidden,
+                CrmCompanyHiddenFilter::VisibleOnly,
+                "simple list/search stayed visible-only: follow_up={follow_up} {ast:?}"
+            );
+            let built_name = build_name(ast.clone(), SoupSortDirection::Asc, follow_up);
+            assert_eq!(
+                built_name.hidden,
+                CrmCompanyHiddenFilter::VisibleOnly,
+                "name list/search stayed visible-only: follow_up={follow_up} {ast:?}"
+            );
+        }
+    }
+
+    // Oversized exact-id batches (> MAX_EXACT_ID_INCLUDE_HIDDEN) stay visible-only
+    // so the >500 SQL branch keeps the `crm_companies_team_hidden_id_idx` path.
+    fn balanced_or(ids: &[Uuid]) -> Expr<CrmCompanyLiteral> {
+        match ids {
+            [only] => Expr::val(CrmCompanyLiteral::Id(*only)),
+            many => {
+                let (left, right) = many.split_at(many.len() / 2);
+                Expr::or(balanced_or(left), balanced_or(right))
+            }
+        }
+    }
+    let oversized: Vec<Uuid> = (1..=crm_core::companies_repo::MAX_EXACT_ID_INCLUDE_HIDDEN + 1)
+        .map(|n| id(n as u128))
+        .collect();
+    for follow_up in [false, true] {
+        let built_oversized = build(Some(with_company(balanced_or(&oversized))), follow_up);
+        assert_eq!(built_oversized.hidden, CrmCompanyHiddenFilter::VisibleOnly);
+        let built_oversized_name = build_name(
+            Some(with_company(balanced_or(&oversized))),
+            SoupSortDirection::Asc,
+            follow_up,
+        );
+        assert_eq!(
+            built_oversized_name.hidden,
+            CrmCompanyHiddenFilter::VisibleOnly
+        );
+    }
+
+    // Explicit hidden=true requests archived companies only.
+    for follow_up in [false, true] {
+        let archived = build(
+            Some(with_company(Expr::val(CrmCompanyLiteral::Hidden(true)))),
+            follow_up,
+        );
+        assert_eq!(archived.hidden, CrmCompanyHiddenFilter::HiddenOnly);
+        let archived_name = build_name(
+            Some(with_company(Expr::val(CrmCompanyLiteral::Hidden(true)))),
+            SoupSortDirection::Asc,
+            follow_up,
+        );
+        assert_eq!(archived_name.hidden, CrmCompanyHiddenFilter::HiddenOnly);
     }
 }

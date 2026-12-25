@@ -17,6 +17,7 @@ import PhoneIcon from '@icon/system/regular/phone-call.svg';
 import QuestionIcon from '@icon/system/regular/question.svg';
 import SmileyIcon from '@icon/system/regular/smiley.svg';
 import AgentIcon from '@icon/system/regular/sparkle.svg';
+import UserGearIcon from '@icon/system/regular/user-gear.svg';
 import UserPlusIcon from '@icon/system/regular/user-plus.svg';
 import WarningIcon from '@icon/system/regular/warning.svg';
 import type { NotificationStack } from '@notifications';
@@ -79,7 +80,11 @@ export function getNotificationIcon(
     .with('call_started', () => PhoneIcon)
     .with('reminder', () => BellIcon)
     .with('calendar_event_reminder', () => CalendarBlankIcon)
-    .with('calendar_event_join_request', () => UserPlusIcon)
+    .with(
+      'calendar_event_join_request',
+      'team_member_joined',
+      () => UserPlusIcon
+    )
     .with('password_access_requested', () => KeyIcon)
     .with('inbox_reauth_required', () => EnvelopeIcon)
     .with('crm_email_sharing_changed', () => EnvelopeIcon)
@@ -90,6 +95,7 @@ export function getNotificationIcon(
     .with('agent_sign_in_expiry', () => HardDrivesIcon)
     .with('computer_setup', () => HardDrivesIcon)
     .with('ping', () => BellIcon)
+    .with('account_manager_notice', () => UserGearIcon)
     .exhaustive(() => BellIcon);
 }
 

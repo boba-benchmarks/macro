@@ -122,8 +122,7 @@ const safely =
 export interface SubscribeOptions<P extends EventPattern> {
   /**
    * Event names to receive: exact names, family wildcards such as
-   * `'document.*'`, or `'*'`. Wildcards need the `public-event-stream` beta;
-   * without it they match nothing.
+   * `'document.*'`, or `'*'`.
    */
   events: readonly P[];
   /** Only events about these items (any handles: channels, documents, ...). */
@@ -273,6 +272,7 @@ function hydrate(
  * Obtain via `macro.events` — do not construct directly.
  *
  * @mcp-exclude Registers live event handlers and listeners; MCP calls carry JSON only.
+ * @agent-exclude Live event handlers outlive an agent's program, which reads what it needs instead.
  */
 export class MacroEvents {
   private readonly handlers = new Map<EventName, Set<AnyHandler>>();
@@ -297,7 +297,6 @@ export class MacroEvents {
   /**
    * Read live events with `for await`, resuming after restarts from a saved
    * `stream.cursor` (the last event id; replay covers at most two minutes).
-   * Beta: wildcards and preview families need the `public-event-stream` flag.
    *
    * The stream reconnects by itself (with backoff, replaying after its last
    * event) and never yields one `event_id` twice. Events of one item arrive
@@ -344,8 +343,7 @@ export class MacroEvents {
 
   /**
    * The events this credential can receive, with their entity types, who
-   * receives them and their rollout stage. Beta: needs the
-   * `public-event-stream` flag (404 without it).
+   * receives them and their rollout stage.
    *
    * @beta
    * @readonly

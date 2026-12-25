@@ -13,6 +13,8 @@ import type { EntityType } from '@service-properties/generated/schemas/entityTyp
 import { DEFAULT_ITEM_TYPE, type ItemType } from '@service-storage/client';
 import type { FileType } from '@service-storage/generated/schemas/fileType';
 import {
+  type ItemPreviewCompanyCachedIdentityFragment,
+  ItemPreviewCompanyCachedIdentityFragmentDoc,
   type ItemPreviewDetailsFieldsFragment,
   ItemPreviewDocument,
   type ItemPreviewFieldsFragment,
@@ -50,6 +52,9 @@ import { createLivePreviewBatcher } from './live-batcher';
 import type { ItemEntity, PreviewItem } from './types';
 
 const previewSelection = selectRecords(ItemPreviewFieldsFragmentDoc);
+const companyIdentitySelection = selectRecords(
+  ItemPreviewCompanyCachedIdentityFragmentDoc
+);
 
 const GRAPHQL_PREVIEW_CREATION_GRACE_MS = 10_000;
 const recentlyCreatedPreviews = new Map<string, number>();
@@ -60,6 +65,7 @@ const GRAPHQL_TYPENAMES = {
   channel: 'GraphqlSoupChannel',
   chat: 'GraphqlSoupChat',
   crm_company: 'GraphqlSoupCrmCompany',
+  database_row: 'GraphqlSoupDatabaseRow',
   document: 'GraphqlSoupDocument',
   email: 'GraphqlSoupEmailThread',
   initiative: 'GraphqlSoupInitiative',
@@ -88,6 +94,8 @@ function graphqlEntityType(type: GraphqlPreviewType): EntityType {
       return 'CALL_RECORD';
     case 'crm_company':
       return 'COMPANY';
+    case 'database_row':
+      return 'DATABASE_ROW';
     case 'initiative':
       return 'INITIATIVE';
   }
@@ -161,7 +169,10 @@ function documentSubType(
 }
 
 export function graphqlRecordToPreview(
-  record: ItemPreviewFieldsFragment | ItemPreviewDetailsFieldsFragment
+  record:
+    | ItemPreviewFieldsFragment
+    | ItemPreviewDetailsFieldsFragment
+    | ItemPreviewCompanyCachedIdentityFragment
 ): PreviewItem | undefined {
   switch (record.__typename) {
     case 'GraphqlSoupDocument':
@@ -178,6 +189,7 @@ export function graphqlRecordToPreview(
         ...('properties' in record
           ? {
               documentMetadata: {
+                isBlocked: record.taskDependencies?.isBlocked,
                 properties: mapGraphqlProperties(record.properties).flatMap(
                   (property) => {
                     try {
@@ -273,6 +285,23 @@ export function graphqlRecordToPreview(
         name: name || 'Unknown Call',
       };
     }
+    case 'GraphqlSoupDatabaseRow': {
+      if (!record.databaseId || !record.tableId) return undefined;
+      const rawName = record.displayName ?? '';
+      return {
+        id: record.id,
+        type: 'database_row',
+        access: 'access',
+        loading: false,
+        rawName,
+        name: rawName || 'Untitled row',
+        databaseId: record.databaseId,
+        tableId: record.tableId,
+        tableName: record.tableName,
+        databaseName: record.databaseName,
+        appearance: readEntityAppearance(record.databaseAppearance),
+      };
+    }
     case 'GraphqlSoupCrmCompany': {
       const name =
         record.displayName ??
@@ -286,6 +315,9 @@ export function graphqlRecordToPreview(
         loading: false,
         rawName: name,
         name,
+        iconUrl: 'iconUrl' in record ? record.iconUrl : undefined,
+        customLogoFileId:
+          'customLogoFileId' in record ? record.customLogoFileId : undefined,
       };
     }
     default:
@@ -308,15 +340,51 @@ function previewFromQuery(
   return record ? graphqlRecordToPreview(record) : undefined;
 }
 
+/** One full read, plus one bounded read for incomplete company identities. */
+export async function readCachedGraphqlPreviewsFromHost(
+  host: Pick<CacheHost, 'readRecordsByKeys'>,
+  items: ItemEntity[]
+): Promise<Map<string, PreviewItem>> {
+  const keys = items.flatMap((item) => {
+    const key = normalizedRecordKey(item);
+    return key ? [key] : [];
+  });
+  const previews = new Map<string, PreviewItem>();
+  if (!keys.length) return previews;
+  const result = await readRecordsByKeys(host, previewSelection, keys);
+  for (const { recordKey, record } of result.records) {
+    const preview = graphqlRecordToPreview(record);
+    if (preview) previews.set(recordKey, preview);
+  }
+  const missingCompanies = keys.filter(
+    (key) => key.startsWith('GraphqlSoupCrmCompany:') && !previews.has(key)
+  );
+  if (missingCompanies.length) {
+    try {
+      const identities = await readRecordsByKeys(
+        host,
+        companyIdentitySelection,
+        missingCompanies
+      );
+      for (const { recordKey, record } of identities.records) {
+        const preview = graphqlRecordToPreview(record);
+        if (preview) previews.set(recordKey, preview);
+      }
+    } catch {
+      // A disconnected cache must not discard already complete previews.
+    }
+  }
+  return previews;
+}
+
 export async function readCachedGraphqlItemPreviewFromHost(
   host: Pick<CacheHost, 'readRecordsByKeys'>,
   item: ItemEntity
 ): Promise<PreviewItem | undefined> {
   const recordKey = normalizedRecordKey(item);
   if (!recordKey) return undefined;
-  const result = await readRecordsByKeys(host, previewSelection, [recordKey]);
-  const record = result.records[0]?.record;
-  return record ? graphqlRecordToPreview(record) : undefined;
+  const previews = await readCachedGraphqlPreviewsFromHost(host, [item]);
+  return previews.get(recordKey);
 }
 
 export async function readCachedGraphqlItemPreview(
@@ -445,6 +513,10 @@ export async function setGraphqlPreviewName(
     .with('initiative', () => ({
       ...base,
       __typename: 'GraphqlSoupInitiative' as const,
+    }))
+    .with('database_row', () => ({
+      ...base,
+      __typename: 'GraphqlSoupDatabaseRow' as const,
     }))
     .exhaustive(() => null);
   if (!record) return;
@@ -589,20 +661,10 @@ function startPreviewBatch(
       disposed = true;
     });
     if (host) {
-      // One keyed read for the entire batch. Minimal cached titles can render
-      // while the richer selection loads, without spawning child queries.
-      void readRecordsByKeys(
-        host,
-        previewSelection,
-        items.map((item) => normalizedRecordKey(item)!)
-      )
-        .then(({ records }) => {
+      // Read cached titles together while the richer online selection loads.
+      void readCachedGraphqlPreviewsFromHost(host, items)
+        .then((previews) => {
           if (disposed || !cacheSessionGeneration.isCurrent(generation)) return;
-          const previews = new Map<string, PreviewItem>();
-          for (const { recordKey, record } of records) {
-            const preview = graphqlRecordToPreview(record);
-            if (preview) previews.set(recordKey, preview);
-          }
           setCached(previews);
         })
         .catch(() => undefined);
@@ -709,13 +771,15 @@ export function createGraphqlItemPreviewQuery(
     const data = result()?.data;
     return data ? previewFromQuery(data, item()) : undefined;
   });
-  // The server stops answering for a company merged into another; only the
-  // REST preview names the company that stays, so a cached title of the
-  // merged one must not stand in once the server has answered without it.
+  // The server stops answering for a company merged into another (only the
+  // REST preview names the company that stays) and for a database row whose
+  // access was revoked or whose record/database was deleted; a stale cached
+  // preview must not stand in once the server has answered without it.
   const answeredWithout = () => {
     const query = result();
+    const type = normalizedItemType(item());
     return (
-      normalizedItemType(item()) === 'crm_company' &&
+      (type === 'crm_company' || type === 'database_row') &&
       !!query?.isFetched &&
       !query.isFetching &&
       !query.stale &&

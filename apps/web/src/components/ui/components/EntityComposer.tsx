@@ -1,14 +1,25 @@
+import { t } from '@app/lib/i18n';
 import ArrowsOutIcon from '@icon/system/regular/arrows-out.svg';
 import XIcon from '@icon/system/regular/x.svg';
-import { type JSX, splitProps } from 'solid-js';
+import { type ComponentProps, type JSX, splitProps } from 'solid-js';
 import { cn } from '../utils/classname';
 import { Button, type ButtonProps } from './Button';
+import { LayerScope } from './Layer';
 
 type SlotProps = JSX.HTMLAttributes<HTMLDivElement>;
+type ScopeDepth = ComponentProps<typeof LayerScope>['depth'];
 
-/** Task and project composer layout; the split/popover host supplies the surface. */
-function Root(props: SlotProps) {
-  const [local, rest] = splitProps(props, ['class']);
+/**
+ * Task and project composer layout; the split/popover host supplies the
+ * surface. `depth` sets the Layer depth that nested layers in the composer
+ * (menus, popovers, hover cards, nested Layers) measure from. A host whose
+ * depth doesn't match what it paints (a popover split's depth-0 Panel, a
+ * dialog opened from a menu) passes `depth={1}`, a split panel's depth, so its
+ * menus are the standard depth 2. It adds no data-depth marker (`LayerScope`),
+ * so nothing in the composer changes colour. Omit it to inherit.
+ */
+function Root(props: SlotProps & { depth?: ScopeDepth }) {
+  const [local, rest] = splitProps(props, ['class', 'children', 'depth']);
   return (
     <div
       {...rest}
@@ -16,7 +27,13 @@ function Root(props: SlotProps) {
         'portal-scope flex flex-col relative h-full max-h-full min-h-0 p-4 gap-4',
         local.class
       )}
-    />
+    >
+      {local.depth === undefined ? (
+        local.children
+      ) : (
+        <LayerScope depth={local.depth}>{local.children}</LayerScope>
+      )}
+    </div>
   );
 }
 
@@ -38,8 +55,8 @@ function Expand(props: HeaderActionProps) {
       variant="ghost"
       size="icon-md"
       tabIndex={-1}
-      aria-label="Continue editing in split"
-      tooltip="Continue editing in split"
+      aria-label={t('common.continueInSplit')}
+      tooltip={t('common.continueInSplit')}
     >
       <ArrowsOutIcon class="size-4 shrink-0 pointer-events-none" />
     </Button>
@@ -54,8 +71,8 @@ function Close(props: HeaderActionProps) {
       variant="ghost"
       size="icon-md"
       tabIndex={-1}
-      aria-label="Close"
-      tooltip="Close"
+      aria-label={t('common.close')}
+      tooltip={t('common.close')}
     >
       <XIcon class="size-4 shrink-0 pointer-events-none" />
     </Button>

@@ -1,6 +1,8 @@
 import { t } from '@app/lib/i18n';
 import { toast } from '@core/component/Toast/Toast';
+import { connectFailureMessage } from '@core/connectors/connect-failure';
 import { fireAndForget } from '@core/util/fireAndForget';
+import { appConnectorKey } from '@queries/connectors';
 import { ResultAsync } from 'neverthrow';
 import { createSignal } from 'solid-js';
 import { match } from 'ts-pattern';
@@ -44,10 +46,19 @@ export function ImportJobsTrayView() {
     const name = SOURCE_NAMES[job.source];
     const outcome = await ResultAsync.fromPromise(
       context.reconnect(job.source),
-      () => ({ kind: 'connect-failed' as const })
+      (error) => ({ kind: 'connect-failed' as const, error })
     );
     if (outcome.isErr()) {
-      toast.failure(t('importJobs.reconnectFailed', { source: name }));
+      toast.failure(
+        connectFailureMessage(
+          {
+            error: outcome.error.error,
+            key: appConnectorKey(job.source),
+            name,
+          },
+          t('importJobs.reconnectFailed', { source: name })
+        )
+      );
       return;
     }
     match(outcome.value)

@@ -28,7 +28,9 @@ Failed, deferred, throttled and slow (over 5 s) Outlook spans are always
 indexed, with their whole trace; successes are sampled.
 
 Re-importing folders whose first import was cut short has its own runbook:
-[Outlook folder re-import](outlook-folder-reimport.md).
+[Outlook folder re-import](outlook-folder-reimport.md). So does settling mail
+deleted for good that was stored before Recoverable Items were read:
+[Outlook unlisted mail recheck](outlook-unlisted-mail-recheck.md).
 
 Each mailbox's Graph subscription is renewed every 12 hours. An upkeep run
 that fails waits 30 s, doubling with each failed run in a row: up to 30
@@ -37,16 +39,26 @@ after a refusal (a 403 or 404 `ExtensionError` on `POST /subscriptions`, any
 other 4xx), which Graph repeats until something changes for the mailbox.
 Throttling and token failures keep their own delays and are not counted. The
 snapshot's `watch_failures` counts the failed runs; while it is above zero the
-mailbox may get no change notifications and syncs by polling alone (each
-folder about every 2 minutes). A run that works, a reconnect or a lifecycle
-event resets it.
+mailbox may get no change notifications and syncs by polling alone (its Inbox
+about every 2 minutes, see below for the other folders). A run that works, a
+reconnect or a lifecycle event resets it.
 
-A finished folder is polled again 10 minutes after its last poll while its
-mailbox has a working subscription (one of the mailbox's current generation,
-registered with Graph, not expired, with no failed renewal since), and 2
-minutes after otherwise; a change notification or a `missed` lifecycle event
-makes it due at once either way. Each finished folder's enumerate span records
-the interval it scheduled in `@outlook.poll_interval_seconds` (600 or 120).
+A finished folder is polled again after an interval set by its role and by
+whether its mailbox has a working subscription (one of the mailbox's current
+generation, registered with Graph, not expired, with no failed renewal since):
+
+| Folder | Subscribed | Not subscribed |
+| --- | --- | --- |
+| Inbox, or a folder the catalog does not list | 10 minutes | 2 minutes |
+| Sent Items, Drafts, Archive, Deleted Items, Junk Email | 1 hour | 30 minutes |
+| Folders the owner made | 6 hours | 4 hours |
+
+Most folders are the owner's own, so polling them as often as the Inbox kept
+the line of due polls longer than the interval itself. A `missed` lifecycle
+event, or a change notification that queued no message read, makes every
+folder due at once. IMAP folders keep the 2-minute poll. Each finished folder's
+enumerate span records the interval it scheduled in
+`@outlook.poll_interval_seconds`.
 Every folder of every mailbox waits in one claim line for the sync loops, so a
 due folder, notified or not, is read `@outlook.due_ms` after it came due.
 
@@ -132,6 +144,14 @@ attachments failed; one that had not gone out is not sent.
 A message Graph answers 404 for is settled as gone (`@outlook.outcome:absent`).
 Live work is read twice more first, 30 and 60 s apart
 (`@outlook.defer_reason:location_unsettled`); import work settles at once.
+Mail deleted for good still reads, from a folder under Recoverable Items that
+no listing shows. Discovery reads those folders
+(`@outlook.recoverable_folders`) and keeps their ids on the catalog's stream
+row (`recoverable_folder_ids`); a message read in one is settled as gone
+(`@outlook.outcome:deleted_for_good`). A failed read
+(`@outlook.recoverable_error`) keeps the ids the last one found, and the
+catalog commits all the same. Both follow `enable-outlook-recoverable-items`;
+off, such mail is stored as archived, as before.
 Deleted Items can list entries Graph never serves as messages, so its stored
 messages can stay below its `@outlook.provider_item_count`: every import
 settles those entries this way and never stores them.
@@ -168,12 +188,14 @@ folder's import round ends. Its enumerate spans read `@outlook.stream_kind:mail_
 
 ## Reading notified messages
 
-A Graph change notification makes every folder of its mailbox due, and a
-folder waits its turn behind every other mailbox's due folders before it is
-read. With the PostHog flag `enable-outlook-notified-message-reads` on, the
-webhook also queues the message the notification names as live work, which
-the sync loops read before any import work, so new mail is stored on the next
-message read. Folder polls stay as the fallback for missed notifications.
+Without notified reads, a Graph change notification makes every folder of its
+mailbox due, and a folder waits its turn behind every other mailbox's due
+folders before it is read. With the PostHog flag
+`enable-outlook-notified-message-reads` on, the webhook instead queues the
+message the notification names as live work, which the sync loops read before
+any import work, so new mail is stored on the next message read, and wakes no
+folder. A notification that queued no read still wakes every folder. Folder
+polls stay as the fallback for missed notifications.
 
 - The flag is evaluated by the email-service API for the service context
   `outlook-mailbox-sync`. Turn it on for dev with a release condition on the
@@ -182,13 +204,21 @@ message read. Folder polls stay as the fallback for missed notifications.
   seconds). Turn it off in PostHog; the API reads it every minute
   (`feature_flag.refresh` spans), and rows already queued are read as
   usual.
-- Nothing is queued for a mailbox whose folders are still importing, or that
-  already has 50 live messages due; its folder pages list the rest.
+- Nothing is queued for a mailbox that already has 50 live messages due; its
+  folder pages list the rest (`@outlook.messages_skipped` on the notify span).
+- A mailbox still importing queues the message too, so an import never delays
+  new mail in a folder that has finished its round. A live read of a message
+  not stored yet, in a folder still in its import round and received before
+  that round's live pass window (its start minus five minutes), stores it as
+  import work, as the round would, with no new-mail notification
+  (`@outlook.read_as_import:true` on its reconcile span). New mail in an
+  importing folder is still new mail.
 - Watch: `outlook.subscription.notify` spans count `@outlook.messages_queued`;
   `outlook.sync.reconcile` spans with `@outlook.from_notification:true` carry
   `@outlook.notification_lag_ms`, notification to stored. `@outlook.outcome:unsynced`
   marks a notified message in a folder the catalog does not list, settled
-  without storing it.
+  without storing it; the read makes the catalog due, so a folder made since
+  the last discovery is listed and imported with the message.
 
 ## Stalled mailbox
 
@@ -257,8 +287,9 @@ needs a few more failures to alert.
   failure, including another refresh of the same grant in flight (each
   replica refreshes once for its own cache, so a new grant's first seconds
   see a few); no status means the request never got an answer.
-- Check authentication-service: errors on
-  `GET /auth/internal/microsoft_access_token`, its recent deploys, and
+- Check authentication-service: errors on the gRPC
+  `ProviderTokens.GetMicrosoftAccessToken` (`rpc.server` spans with
+  `rpc.service:authentication_service.v1.ProviderTokens`), its recent deploys, and
   Microsoft's token endpoint (refresh failures in its logs).
 - Levers: roll back or fix authentication-service. Each failure defers its
   sync work for 30 seconds.

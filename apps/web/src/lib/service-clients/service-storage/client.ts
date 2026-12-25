@@ -29,14 +29,24 @@ import { type SafeFetchInit, statusError } from '@core/util/safeFetch';
 import type { IDocumentStorageServiceFile } from '@filesystem/file';
 import type { SerializedEditorState } from 'lexical';
 import { err, ok, type Result } from 'neverthrow';
+import { createArtifactsClient } from './artifacts';
 import { createChannelLabelsClient } from './channel-labels';
-import { crmValidationError } from './crm-errors';
+import {
+  type CrmContactPhonesErrorCode,
+  type CrmRecordVisibilityErrorCode,
+  crmContactPhonesRefusal,
+  crmRecordVisibilityRefusal,
+  crmValidationError,
+} from './crm-errors';
 import { fetchDatabaseOps } from './databases';
 import type { AccessiblePipeline as PipelineResponse } from './generated/schemas/accessiblePipeline';
 import type { AccessLevel } from './generated/schemas/accessLevel';
+import type { AccountManagerActivity } from './generated/schemas/accountManagerActivity';
 import type { AccountManagerDecision } from './generated/schemas/accountManagerDecision';
 import type { AccountManagerGrant } from './generated/schemas/accountManagerGrant';
+import type { AccountManagerHistory } from './generated/schemas/accountManagerHistory';
 import type { AccountManagerPair } from './generated/schemas/accountManagerPair';
+import type { AccountManagerScope } from './generated/schemas/accountManagerScope';
 import type { AccountManagersList } from './generated/schemas/accountManagersList';
 import type { AddParticipantsRequest } from './generated/schemas/addParticipantsRequest';
 import type { AddPinRequest } from './generated/schemas/addPinRequest';
@@ -60,7 +70,6 @@ import type { ChannelAccessRequest } from './generated/schemas/channelAccessRequ
 import type { ChannelAccessRequestState } from './generated/schemas/channelAccessRequestState';
 import type { ChannelJoinCodeResponse } from './generated/schemas/channelJoinCodeResponse';
 import { ChannelType } from './generated/schemas/channelType';
-import type { ClaimedAccountManagerToken } from './generated/schemas/claimedAccountManagerToken';
 import type { ClaudeMode } from './generated/schemas/claudeMode';
 import {
   type CloudStorageItemType,
@@ -98,6 +107,7 @@ import type { CrmContactDetailResponse } from './generated/schemas/crmContactDet
 import type { CrmContactResponse } from './generated/schemas/crmContactResponse';
 import type { CrmPreviews } from './generated/schemas/crmPreviews';
 import type { CrmPreviewsRequest } from './generated/schemas/crmPreviewsRequest';
+import type { CrmRecordVisibilityResponse } from './generated/schemas/crmRecordVisibilityResponse';
 import type { CrmStagesResponse } from './generated/schemas/crmStagesResponse';
 import type { CrmTeamSettingsResponse } from './generated/schemas/crmTeamSettingsResponse';
 import type { DeleteEntityMentionResponse } from './generated/schemas/deleteEntityMentionResponse';
@@ -136,8 +146,7 @@ import type { GithubPullRequestChangesResponse } from './generated/schemas/githu
 import type { GithubPullRequestFacets } from './generated/schemas/githubPullRequestFacets';
 import type { GithubPullRequestsResponse } from './generated/schemas/githubPullRequestsResponse';
 import type { GithubPullRequestTasksResponse } from './generated/schemas/githubPullRequestTasksResponse';
-import type { HarnessComputerId } from './generated/schemas/harnessComputerId';
-import type { HarnessTeamAgentUserId } from './generated/schemas/harnessTeamAgentUserId';
+import type { Harness as GeneratedHarness } from './generated/schemas/harness';
 import type { ImportPage } from './generated/schemas/importPage';
 import type { ImportProgress } from './generated/schemas/importProgress';
 import type { Item } from './generated/schemas/item';
@@ -170,6 +179,10 @@ import type { SetContactCompanyRequest } from './generated/schemas/setContactCom
 import type { SetContactEmailRequest } from './generated/schemas/setContactEmailRequest';
 import type { SetContactLinkedinRequest } from './generated/schemas/setContactLinkedinRequest';
 import type { SetContactNameRequest } from './generated/schemas/setContactNameRequest';
+import type { SetContactPhonesRequest } from './generated/schemas/setContactPhonesRequest';
+import type { SetContactRoleRequest } from './generated/schemas/setContactRoleRequest';
+import type { SetCrmRecordVisibilityRequest } from './generated/schemas/setCrmRecordVisibilityRequest';
+import type { SetTeamAccountManagersBody } from './generated/schemas/setTeamAccountManagersBody';
 import type { SharePermissionV2 } from './generated/schemas/sharePermissionV2';
 import type { SkillDescriptionBody } from './generated/schemas/skillDescriptionBody';
 import type { SlackCompleteRequest } from './generated/schemas/slackCompleteRequest';
@@ -181,6 +194,7 @@ import type { StorageRowsQuery } from './generated/schemas/storageRowsQuery';
 import type { StoredGithubPullRequest } from './generated/schemas/storedGithubPullRequest';
 import type { SyncServiceVersionID } from './generated/schemas/syncServiceVersionID';
 import type { TableDetail } from './generated/schemas/tableDetail';
+import type { TeamAccountManagers } from './generated/schemas/teamAccountManagers';
 import type { TeamAvailability } from './generated/schemas/teamAvailability';
 import type { TeamAvailabilityRequest } from './generated/schemas/teamAvailabilityRequest';
 import type { TeamOutOfOfficeResponse } from './generated/schemas/teamOutOfOfficeResponse';
@@ -195,7 +209,7 @@ import type { UserPinsResponse } from './generated/schemas/userPinsResponse';
 import type { UserViewsResponse } from './generated/schemas/userViewsResponse';
 import type { View } from './generated/schemas/view';
 import type { ViewsResponse } from './generated/schemas/viewsResponse';
-import { saveDocumentHandlerResponse } from './generated/zod';
+import { SaveDocumentHandlerResponse } from './generated/zod';
 import type { ItemType } from './itemType';
 
 export type { HistoryItemType, ItemType } from './itemType';
@@ -230,6 +244,8 @@ function normalizeLocationResponseV3(response: LocationResponseV3) {
 const MINUTES_BEFORE_PRESIGNED_EXPIRES = 14;
 
 const dssHost = SERVER_HOSTS['document-storage-service'];
+
+const CRM_RECORD_PATHS = { company: 'companies', contact: 'contacts' } as const;
 const syncServiceWorkerHost = SYNC_SERVICE_HOSTS.worker;
 const syncOrigin =
   import.meta.env.MODE === 'development'
@@ -340,6 +356,19 @@ async function contactEditErrorHandler(response: Response) {
   return statusError(response.status);
 }
 
+async function recordVisibilityErrorHandler(response: Response) {
+  return (
+    (await crmRecordVisibilityRefusal(response)) ?? statusError(response.status)
+  );
+}
+
+async function contactPhonesErrorHandler(response: Response) {
+  return (
+    (await crmContactPhonesRefusal(response)) ??
+    contactEditErrorHandler(response)
+  );
+}
+
 export async function getDocumentPermissionToken(
   documentId: string
 ): Promise<string> {
@@ -429,9 +458,9 @@ export type Harness = {
   connected: boolean;
   last_connected_at: string | null;
   /** Set when this is a team's Macro computer. */
-  computer_id?: HarnessComputerId;
+  computer_id?: GeneratedHarness['computer_id'];
   /** Set when that computer is an agent teammate's, which runs only its agent. */
-  team_agent_user_id?: HarnessTeamAgentUserId;
+  team_agent_user_id?: GeneratedHarness['team_agent_user_id'];
   /** How Claude Code on a Macro computer is paid for. */
   claude_mode?: ClaudeMode;
 };
@@ -521,9 +550,21 @@ export const DOCUMENT_NAME_TOO_LONG_CODE = 'DOCUMENT_NAME_TOO_LONG' as const;
 
 type SlackImportJobArgs = { jobId: JobId; signal?: AbortSignal };
 
+/** `?cursor=&limit=` for a history or activity page; empty for the defaults. */
+function pageQuery(args: { cursor?: string; limit?: number }) {
+  const params = new URLSearchParams();
+  if (args.cursor) params.set('cursor', args.cursor);
+  if (args.limit !== undefined) params.set('limit', String(args.limit));
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
 export const storageServiceClient = {
   listCrmPipelines: () =>
     dssFetch<PipelineResponse[]>('/crm/pipelines', { method: 'GET' }),
+  /** The caller's own trashed pipelines, most recently trashed first. */
+  listTrashedCrmPipelines: () =>
+    dssFetch<PipelineResponse[]>('/crm/pipelines/trash', { method: 'GET' }),
   getCrmPipeline: (id: string) =>
     dssFetch<PipelineResponse>(`/crm/pipelines/${id}`, { method: 'GET' }),
   getCrmPipelineStageRequirements: (id: string) =>
@@ -593,10 +634,10 @@ export const storageServiceClient = {
       method: 'PATCH',
       body: JSON.stringify(request),
     }),
-  trashCrmPipeline: (id: string) =>
+  trashCrmPipeline: (id: string, trashed: boolean) =>
     dssFetch(`/crm/pipelines/${id}/trash`, {
       method: 'PUT',
-      body: JSON.stringify({ trashed: true }),
+      body: JSON.stringify({ trashed }),
     }),
   /** Macro Databases — see `./databases.ts`. */
   databases: databasesClient,
@@ -699,14 +740,15 @@ export const storageServiceClient = {
 
   async getTeamAvailability(
     body: TeamAvailabilityRequest,
-    signal?: AbortSignal
+    options?: Pick<FetchWithTokenInit, 'signal' | 'trace'>
   ) {
     return await dssFetch<TeamAvailability>(
       '/calendar-events/team/availability',
       {
         method: 'POST',
         body: JSON.stringify(body),
-        signal,
+        signal: options?.signal,
+        trace: options?.trace,
       }
     );
   },
@@ -989,16 +1031,66 @@ export const storageServiceClient = {
   async respondToAccountManagerRequest(args: {
     id: string;
     decision: AccountManagerDecision;
+    scopes?: AccountManagerScope[];
   }) {
     return await dssFetch<AccountManagerGrant>(
       `/account-managers/${encodeURIComponent(args.id)}/response`,
-      { method: 'POST', body: JSON.stringify({ decision: args.decision }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision: args.decision, scopes: args.scopes }),
+      }
     );
   },
 
-  async claimAccountManagerToken(args: { id: string }) {
-    return await dssFetch<ClaimedAccountManagerToken>(
-      `/account-managers/${encodeURIComponent(args.id)}/token`,
+  async setAccountManagerScopes(args: {
+    id: string;
+    scopes: AccountManagerScope[];
+  }) {
+    return await dssFetch<AccountManagerGrant>(
+      `/account-managers/${encodeURIComponent(args.id)}/scopes`,
+      { method: 'PATCH', body: JSON.stringify({ scopes: args.scopes }) }
+    );
+  },
+
+  /** A page of every grant event on the caller's account, newest first. */
+  async listAccountManagerHistory(args: { cursor?: string; limit?: number }) {
+    return await dssFetch<AccountManagerHistory>(
+      `/account-managers/history${pageQuery(args)}`,
+      { method: 'GET' }
+    );
+  },
+
+  /** A page of the requests one grant's credential made, newest first. */
+  async listAccountManagerActivity(args: {
+    id: string;
+    cursor?: string;
+    limit?: number;
+  }) {
+    return await dssFetch<AccountManagerActivity>(
+      `/account-managers/${encodeURIComponent(args.id)}/activity${pageQuery(args)}`,
+      { method: 'GET' }
+    );
+  },
+
+  /** Team admins only: the team's account manager switch and its members' grants. */
+  async getTeamAccountManagers() {
+    return await dssFetch<TeamAccountManagers>(`/account-managers/team`, {
+      method: 'GET',
+    });
+  },
+
+  /** Team admins only. Turning it off ends every grant on the team's members. */
+  async setTeamAccountManagers(args: SetTeamAccountManagersBody) {
+    return await dssFetch<TeamAccountManagers>(`/account-managers/team`, {
+      method: 'PUT',
+      body: JSON.stringify(args),
+    });
+  },
+
+  /** Extend a manager's access for another 30 days; needs the person's own session. */
+  async renewAccountManagerGrant(args: { id: string }) {
+    return await dssFetch<AccountManagerGrant>(
+      `/account-managers/${encodeURIComponent(args.id)}/renewal`,
       { method: 'POST' }
     );
   },
@@ -1018,11 +1110,16 @@ export const storageServiceClient = {
     ).map((result) => result.keys);
   },
 
-  async createUserApiKey(args: { name: string }) {
+  async createUserApiKey(args: { name: string; expiresAt?: string | null }) {
     return (
       await dssFetch<CreatedUserApiKey>(`/user-api-keys`, {
         method: 'POST',
-        body: JSON.stringify({ name: args.name }),
+        body: JSON.stringify({
+          name: args.name,
+          ...(args.expiresAt !== undefined
+            ? { expiresAt: args.expiresAt }
+            : {}),
+        }),
       })
     ).map((result) => result);
   },
@@ -2237,7 +2334,7 @@ export const storageServiceClient = {
     const { data } = result.value;
 
     const metadata =
-      saveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
+      SaveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
         data.documentMetadata
       );
     if (!metadata.success) {
@@ -2267,7 +2364,7 @@ export const storageServiceClient = {
     const { data } = result.value;
 
     const metadata =
-      saveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
+      SaveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
         data.documentMetadata
       );
     if (!metadata.success) {
@@ -2508,7 +2605,7 @@ export const storageServiceClient = {
     const { data } = result.value;
 
     const metadata =
-      saveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
+      SaveDocumentHandlerResponse.shape.data.shape.documentMetadata.safeParse(
         data.documentMetadata
       );
     if (!metadata.success) {
@@ -2713,6 +2810,7 @@ export const storageServiceClient = {
     },
   },
 
+  artifacts: createArtifactsClient(dssFetch),
   channelLabels: createChannelLabelsClient(dssFetch, '/channel-labels'),
   channelSections: createChannelLabelsClient(dssFetch, '/channel-sections'),
   reminders: {
@@ -2836,6 +2934,41 @@ export const storageServiceClient = {
       { method: 'GET', signal }
     );
   },
+  async getCrmRecordVisibility({
+    kind,
+    id,
+    signal,
+  }: {
+    kind: 'company' | 'contact';
+    id: string;
+    signal?: AbortSignal;
+  }) {
+    return await fetchWithToken<
+      CrmRecordVisibilityResponse,
+      CrmRecordVisibilityErrorCode
+    >(`${dssHost}/crm/${CRM_RECORD_PATHS[kind]}/${id}/visibility`, {
+      method: 'GET',
+      signal,
+      errorResponseHandler: recordVisibilityErrorHandler,
+    });
+  },
+  async setCrmRecordVisibility({
+    kind,
+    id,
+    ...body
+  }: {
+    kind: 'company' | 'contact';
+    id: string;
+  } & SetCrmRecordVisibilityRequest) {
+    return await fetchWithToken<
+      CrmRecordVisibilityResponse,
+      CrmRecordVisibilityErrorCode
+    >(`${dssHost}/crm/${CRM_RECORD_PATHS[kind]}/${id}/visibility`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+      errorResponseHandler: recordVisibilityErrorHandler,
+    });
+  },
   async getContactByEmail({
     email,
     signal,
@@ -2867,6 +3000,19 @@ export const storageServiceClient = {
       body: JSON.stringify(body),
     });
   },
+  async setContactPhones({
+    contactId,
+    ...body
+  }: { contactId: string } & SetContactPhonesRequest) {
+    return await fetchWithToken<
+      CrmContactResponse,
+      'BAD_REQUEST' | CrmContactPhonesErrorCode
+    >(`${dssHost}/crm/contacts/${contactId}/phones`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+      errorResponseHandler: contactPhonesErrorHandler,
+    });
+  },
   async setContactLinkedin({
     contactId,
     ...body
@@ -2883,6 +3029,25 @@ export const storageServiceClient = {
   async removeContactLinkedin({ contactId }: { contactId: string }) {
     return await fetchWithToken<CrmContactResponse, 'BAD_REQUEST'>(
       `${dssHost}/crm/contacts/${contactId}/linkedin`,
+      { method: 'DELETE', errorResponseHandler: contactEditErrorHandler }
+    );
+  },
+  async setContactRole({
+    contactId,
+    ...body
+  }: { contactId: string } & SetContactRoleRequest) {
+    return await fetchWithToken<CrmContactResponse, 'BAD_REQUEST'>(
+      `${dssHost}/crm/contacts/${contactId}/role`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+        errorResponseHandler: contactEditErrorHandler,
+      }
+    );
+  },
+  async removeContactRole({ contactId }: { contactId: string }) {
+    return await fetchWithToken<CrmContactResponse, 'BAD_REQUEST'>(
+      `${dssHost}/crm/contacts/${contactId}/role`,
       { method: 'DELETE', errorResponseHandler: contactEditErrorHandler }
     );
   },
@@ -2954,6 +3119,7 @@ export const storageServiceClient = {
     return await dssFetch(`/crm/contacts/${contactId}/hidden`, {
       method: 'PUT',
       body: JSON.stringify({ hidden }),
+      keepalive: true,
     });
   },
   async setCompanyHidden({
@@ -2963,10 +3129,12 @@ export const storageServiceClient = {
     companyId: string;
     hidden: boolean;
   }) {
+    // Archive and restore finish even when the page reloads or closes.
     return await dssFetch(`/crm/companies/${companyId}/hidden`, {
       method: 'PUT',
       body: JSON.stringify({ hidden }),
       errorResponseHandler: crmValidationError,
+      keepalive: true,
     });
   },
   async setEmailSync({

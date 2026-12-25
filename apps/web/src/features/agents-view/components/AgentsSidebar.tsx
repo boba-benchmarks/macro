@@ -8,7 +8,6 @@ import {
   useViewControlHotkeys,
   ViewSidebar,
 } from '@app/components/view-shell';
-import { CreateMenuItem } from '@app/components/view-shell/CreateMenuItem';
 import { ViewCreateButton } from '@app/components/view-shell/ViewCreateButton';
 import { toEntityActionListState } from '@app/features/next-soup/actions';
 import { SidebarRoutineSuggestions } from '@app/features/routine-suggestions/routine-suggestions';
@@ -105,7 +104,7 @@ function Row(props: {
   focused: boolean;
   onOpen: (event: MouseEvent) => void;
 }) {
-  const title = () => props.conversation.name || 'Untitled chat';
+  const title = () => props.conversation.name || t('agentsView.untitledChat');
   return (
     <Show
       when={props.conversation.type === 'agent_session' && props.conversation}
@@ -266,7 +265,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
           event.target.closest('button, a[href]')
         ),
       createMetadata: (intent) => ({ newSplit: intent === 'alternate' }),
-      alternateDescription: 'Open in new split',
+      alternateDescription: t('nav.openInNewSplit'),
     },
   });
   const total = () => conversations().length + archived().length;
@@ -337,7 +336,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
     scopeId: panel.splitHotkeyScope,
     enabled: panel.isPanelActive,
     search: {
-      description: 'Search agent chats',
+      description: () => t('agentsView.searchAgentChats'),
       condition: () => props.activePage !== 'routines',
       run: () => {
         openSearch();
@@ -351,16 +350,16 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
       <ViewSidebar.Root
         reorderId="agents"
         ref={sidebar}
-        aria-label="Agents navigation"
+        aria-label={t('agentsView.navigation')}
       >
         <ViewSidebar.Header
-          searchLabel="Search conversations"
+          searchLabel={t('agentsView.searchConversations')}
           searchOpen={searchOpen() || props.search.trim().length > 0}
           onSearchOpenChange={(open) => (open ? openSearch() : closeSearch())}
           search={() => (
             <ViewSidebar.Search
               ref={(element) => (searchInput = element)}
-              label="Search conversations"
+              label={t('agentsView.searchConversations')}
               value={props.search}
               onValueChange={props.onSearchChange}
               focusResults={() => listRoot?.focus({ preventScroll: true })}
@@ -370,7 +369,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
         >
           <div class="flex min-w-0 items-center gap-1">
             <ViewSidebar.CloseButton />
-            <ViewSidebar.Title>Agents</ViewSidebar.Title>
+            <ViewSidebar.Title>{t('agentsView.title')}</ViewSidebar.Title>
           </div>
         </ViewSidebar.Header>
 
@@ -387,7 +386,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
         <ViewSidebar.Content
           ref={listRoot}
           role="group"
-          aria-label="Conversations"
+          aria-label={t('agentsView.conversations')}
           tabIndex={isTouchDevice() ? undefined : -1}
           aria-activedescendant={focusedRowId()}
           class="gap-2 overflow-hidden pt-2 outline-none"
@@ -399,7 +398,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
               label={t('viewMenus.agentViews')}
               headerless
             >
-              <ViewSidebar.Nav aria-label="Agent tools">
+              <ViewSidebar.Nav aria-label={t('agentsView.agentTools')}>
                 <ViewSidebar.Item
                   active={props.activePage === 'agents'}
                   onClick={() => props.onOpenPage('agents')}
@@ -408,7 +407,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
                   <ViewSidebar.Icon>
                     <AgentIcon />
                   </ViewSidebar.Icon>
-                  <span>Agents</span>
+                  <span>{t('agentsView.agents')}</span>
                 </ViewSidebar.Item>
                 <ViewSidebar.Item
                   active={props.activePage === 'routines'}
@@ -417,7 +416,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
                   <ViewSidebar.Icon>
                     <RoutineIcon />
                   </ViewSidebar.Icon>
-                  <span>Routines</span>
+                  <span>{t('agentsView.routines')}</span>
                 </ViewSidebar.Item>
                 <ViewSidebar.Item
                   active={props.activePage === 'connections'}
@@ -426,7 +425,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
                   <ViewSidebar.Icon>
                     <PlugIcon />
                   </ViewSidebar.Icon>
-                  <span>Connections</span>
+                  <span>{t('agentsView.connections')}</span>
                 </ViewSidebar.Item>
               </ViewSidebar.Nav>
             </ViewSidebar.Section>
@@ -434,7 +433,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
           <Show when={agentUpdates().enabled && openPullRequests().length > 0}>
             <CollapsibleSection.Root
               sectionId="open-pull-requests"
-              sectionLabel="Open PRs"
+              sectionLabel={t('agentsView.openPrs')}
               open={openPullRequestsOpen()}
               onOpenChange={setOpenPullRequestsOpen}
               class={cn(
@@ -444,7 +443,9 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
             >
               <CollapsibleSection.Header>
                 <CollapsibleSection.Trigger>
-                  <span class="min-w-0 truncate">Open PRs</span>
+                  <span class="min-w-0 truncate">
+                    {t('agentsView.openPrs')}
+                  </span>
                   <span class="text-ink-extra-muted tabular-nums">
                     {openPullRequests().length}
                   </span>
@@ -454,7 +455,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
               <CollapsibleSection.Content class="flex min-h-0 flex-col">
                 <ViewSidebar.Nav
                   class="min-h-0 shrink overflow-auto"
-                  aria-label="Open pull requests"
+                  aria-label={t('agentsView.openPullRequests')}
                 >
                   {rows('pull-request', openPullRequests)}
                 </ViewSidebar.Nav>
@@ -463,7 +464,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
           </Show>
           <CollapsibleSection.Root
             sectionId="conversations"
-            sectionLabel="Conversations"
+            sectionLabel={t('agentsView.conversations')}
             open={conversationsOpen()}
             onOpenChange={setConversationsOpen}
             class={cn(
@@ -473,7 +474,9 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
           >
             <CollapsibleSection.Header>
               <CollapsibleSection.Trigger class="flex-1">
-                <span class="min-w-0 truncate">Conversations</span>
+                <span class="min-w-0 truncate">
+                  {t('agentsView.conversations')}
+                </span>
                 <CollapsibleSection.Indicator />
               </CollapsibleSection.Trigger>
               <ConversationListControls
@@ -487,7 +490,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
               />
               <Show when={isTouchDevice()}>
                 <CollapsibleSection.Action
-                  aria-label="Search conversations"
+                  aria-label={t('agentsView.searchConversations')}
                   aria-pressed={searchOpen()}
                   class={cn(searchOpen() && 'bg-active text-ink')}
                   onClick={() => (searchOpen() ? closeSearch() : openSearch())}
@@ -500,8 +503,8 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
               <Show when={isTouchDevice() && searchOpen()}>
                 <SearchBar
                   ref={searchInput}
-                  placeholder="Search conversations"
-                  label="Search conversations"
+                  placeholder={t('agentsView.searchConversations')}
+                  label={t('agentsView.searchConversations')}
                   value={props.search}
                   onValueChange={props.onSearchChange}
                   onEscape={() => {
@@ -512,7 +515,7 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
               </Show>
               <ViewSidebar.Nav
                 class="min-h-0 flex-1 shrink overflow-auto"
-                aria-label="Recent conversations"
+                aria-label={t('agentsView.recentConversations')}
                 aria-busy={props.loading || props.loadingNextPage}
                 onScroll={loadMoreNearEnd}
               >
@@ -541,21 +544,25 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
                 <Show when={props.error}>
                   <ViewSidebar.Item onClick={props.onRetry}>
                     <ViewSidebar.Icon />
-                    <span class="truncate">Retry loading</span>
+                    <span class="truncate">{t('agentsView.retryLoading')}</span>
                   </ViewSidebar.Item>
                 </Show>
                 <Show when={!props.loading && !props.error && total() === 0}>
                   <p class="px-(--sidebar-item-inset) py-2 text-xs text-ink-muted">
                     {props.search.trim()
-                      ? `No results for "${props.search.trim()}"`
+                      ? t('agentsView.noResults', {
+                          query: props.search.trim(),
+                        })
                       : filtering()
-                        ? 'No conversations match these filters.'
-                        : 'No conversations yet.'}
+                        ? t('agentsView.noFilterMatches')
+                        : t('agentsView.noConversations')}
                   </p>
                   <Show when={filtering()}>
                     <ViewSidebar.Item onClick={props.onClearFilters}>
                       <ViewSidebar.Icon />
-                      <span class="truncate">Clear filters</span>
+                      <span class="truncate">
+                        {t('agentsView.clearFilters')}
+                      </span>
                     </ViewSidebar.Item>
                   </Show>
                 </Show>
@@ -568,11 +575,11 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
           <Show when={archived().length}>
             <CollapsibleSection.Root
               sectionId="archived"
-              sectionLabel="Archived"
+              sectionLabel={t('agentsView.archived')}
               open={archivedOpen()}
               onOpenChange={setArchivedOpen}
               as="section"
-              aria-label="Archived conversations"
+              aria-label={t('agentsView.archivedConversations')}
               class={cn(
                 'mt-auto flex min-h-0 flex-col border-t border-edge-muted pt-2',
                 archivedOpen() ? 'basis-1/4' : 'shrink-0'
@@ -580,7 +587,9 @@ export function AgentsSidebar(props: AgentsSidebarProps) {
             >
               <CollapsibleSection.Header>
                 <CollapsibleSection.Trigger>
-                  <span class="min-w-0 truncate">Archived</span>
+                  <span class="min-w-0 truncate">
+                    {t('agentsView.archived')}
+                  </span>
                   <CollapsibleSection.Indicator />
                 </CollapsibleSection.Trigger>
               </CollapsibleSection.Header>
@@ -614,10 +623,10 @@ export function AgentCreateMenu(props: {
         as={ViewCreateButton}
         presentation="sidebar"
         menu
-        aria-label="New conversation or agent"
+        aria-label={t('agentsView.newConversationOrAgent')}
       />
       <Dropdown.Content
-        class="w-80 max-w-[calc(100vw-2rem)]"
+        class="min-w-[max(12rem,var(--kb-popper-anchor-width))] max-w-[min(22rem,calc(100vw-2rem))]"
         onCloseAutoFocus={(event) => {
           if (!chosen) return;
           event.preventDefault();
@@ -626,38 +635,44 @@ export function AgentCreateMenu(props: {
         }}
       >
         <Dropdown.Group>
-          <CreateMenuItem
-            icon={AgentIcon}
-            title={t('create.conversationLabel')}
-            description={t('create.guideConversation')}
+          <Dropdown.Item
             onSelect={() => {
               chosen = props.onConversation;
             }}
-          />
-          <CreateMenuItem
-            icon={AgentIcon}
-            title={t('create.workAgentLabel')}
-            description={t('create.guideWorkAgent')}
+          >
+            <AgentIcon class="size-4 shrink-0" aria-hidden="true" />
+            <Dropdown.ItemLabel>
+              {t('create.conversationLabel')}
+            </Dropdown.ItemLabel>
+          </Dropdown.Item>
+          <Dropdown.Item
             onSelect={() => {
               chosen = () => props.onCreate('agent');
             }}
-          />
-          <CreateMenuItem
-            icon={CodeIcon}
-            title={t('create.codingAgentLabel')}
-            description={t('create.guideCodingAgent')}
+          >
+            <AgentIcon class="size-4 shrink-0" aria-hidden="true" />
+            <Dropdown.ItemLabel>
+              {t('create.workAgentLabel')}
+            </Dropdown.ItemLabel>
+          </Dropdown.Item>
+          <Dropdown.Item
             onSelect={() => {
               chosen = () => props.onCreate('coder');
             }}
-          />
-          <CreateMenuItem
-            icon={RoutineIcon}
-            title={t('create.routineLabel')}
-            description={t('create.guideRoutine')}
+          >
+            <CodeIcon class="size-4 shrink-0" aria-hidden="true" />
+            <Dropdown.ItemLabel>
+              {t('create.codingAgentLabel')}
+            </Dropdown.ItemLabel>
+          </Dropdown.Item>
+          <Dropdown.Item
             onSelect={() => {
               chosen = props.onRoutine;
             }}
-          />
+          >
+            <RoutineIcon class="size-4 shrink-0" aria-hidden="true" />
+            <Dropdown.ItemLabel>{t('create.routineLabel')}</Dropdown.ItemLabel>
+          </Dropdown.Item>
         </Dropdown.Group>
       </Dropdown.Content>
     </Dropdown>

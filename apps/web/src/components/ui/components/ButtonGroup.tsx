@@ -1,6 +1,7 @@
 import {
   type ComponentProps,
   createContext,
+  type JSX,
   splitProps,
   useContext,
   type ValidComponent,
@@ -25,6 +26,19 @@ type ButtonGroupContextValue = {
 
 const ButtonGroupContext = createContext<ButtonGroupContextValue>();
 export const useButtonGroupContext = () => useContext(ButtonGroupContext);
+
+/**
+ * Ends the group for its children. Context follows the component tree through
+ * a portal, so a panel opened from a segment would otherwise frame its inputs
+ * as segments of that group.
+ */
+export function ButtonGroupBoundary(props: { children: JSX.Element }) {
+  return (
+    <ButtonGroupContext.Provider value={undefined}>
+      {props.children}
+    </ButtonGroupContext.Provider>
+  );
+}
 
 export type ButtonGroupProps = Omit<ComponentProps<'div'>, 'size'> & {
   /** Softer secondary frame by default; primary is solid neutral and accent is explicit. */
@@ -84,7 +98,16 @@ export function ButtonGroup(props: ButtonGroupProps) {
         )}
         role="group"
       >
-        <div class="flex min-w-0 flex-1 items-stretch justify-center overflow-hidden rounded-[inherit] [flex-direction:inherit]">
+        {/* Outer segments inherit the group's radius so inset focus outlines follow
+            rounded ends; forward only each wrapper div's own outer ends. */}
+        <div
+          class={cn(
+            'flex min-w-0 flex-1 items-stretch justify-center overflow-hidden rounded-[inherit] [flex-direction:inherit]',
+            orientation() === 'horizontal'
+              ? '[&>div:not([role=separator],[data-slot=input-group]):nth-child(1_of_:not([hidden],.hidden))]:rounded-l-[inherit] [&>div:not([role=separator],[data-slot=input-group]):nth-last-child(1_of_:not([hidden],.hidden))]:rounded-r-[inherit]'
+              : '[&>div:not([role=separator],[data-slot=input-group]):nth-child(1_of_:not([hidden],.hidden))]:rounded-t-[inherit] [&>div:not([role=separator],[data-slot=input-group]):nth-last-child(1_of_:not([hidden],.hidden))]:rounded-b-[inherit]'
+          )}
+        >
           {local.children}
         </div>
       </div>
@@ -114,9 +137,12 @@ function GroupButton<T extends ValidComponent = 'button'>(
       finish={group ? 'flat' : local.finish}
       class={cn(
         group && 'self-stretch rounded-none border-0 shadow-none',
-        group?.orientation === 'horizontal' && 'h-auto touch:min-h-0',
+        // Ignore hidden tooltip/dropdown markers when picking the outer segments.
+        group?.orientation === 'horizontal' &&
+          'h-auto touch:min-h-0 [&:nth-child(1_of_:not([hidden],.hidden))]:rounded-l-[inherit] [&:nth-last-child(1_of_:not([hidden],.hidden))]:rounded-r-[inherit]',
         group && variant() === group.variant && 'bg-transparent',
-        group?.orientation === 'vertical' && 'w-full',
+        group?.orientation === 'vertical' &&
+          'w-full [&:nth-child(1_of_:not([hidden],.hidden))]:rounded-t-[inherit] [&:nth-last-child(1_of_:not([hidden],.hidden))]:rounded-b-[inherit]',
         local.class
       )}
     />

@@ -1,4 +1,5 @@
 import { useFlow, usePending } from '@app/observability/flow';
+import { createCompanyLogoCompletions } from '../state/company-logo-completions';
 /**
  * The Solid face of {@link AgentSession}: the shared session for whatever id
  * the block currently shows, as a reconciled ordered store of folded messages
@@ -12,9 +13,11 @@ import { useFlow, usePending } from '@app/observability/flow';
 import {
   AgentSession,
   AgentSessionAccessDenied,
+  AgentSessionNotFound,
   type AgentSessionRecord,
   type IssueResult,
 } from '@core/agent-session/AgentSession';
+import { createdRecently } from '@core/agent-session/recently-created';
 import {
   forgetRecentlyViewed,
   isRecentlyViewed,
@@ -66,6 +69,8 @@ export type AgentSessionHandle = {
   loadFailed: Accessor<boolean>;
   /** The load failed because the viewer is not a participant (401/403). */
   accessDenied: Accessor<boolean>;
+  /** The load failed because the session no longer exists (404). */
+  notFound: Accessor<boolean>;
   /** Re-runs a failed load. */
   retry: () => void;
   /**
@@ -197,12 +202,36 @@ export function createAgentSession(
     }
   };
 
+  const observeCompanyLogos = createCompanyLogoCompletions((call) => {
+    fireAndForget(
+      import('@core/component/AI/component/tool/handler').then(
+        ({ triggerToolCall }) =>
+          triggerToolCall({
+            tool_id: call.id,
+            name: 'SetCompanyLogo',
+            json: { companyId: call.companyId },
+            chat_id: call.sessionId,
+            message_id: call.messageId,
+            part_index: call.partIndex,
+            type: 'response',
+          })
+      ),
+      'company-logo-completion'
+    );
+  });
+
   const applyEvents = (events: FoldedStreamEvent[]) =>
     batch(() => {
       for (const event of events) {
-        if (event.kind === 'replace') replace(event.messages);
-        else if (event.kind === 'metadata') setMetadata(event.metadata);
-        else upsert(event.message);
+        if (event.kind === 'replace') {
+          const id = sessionId();
+          if (id) observeCompanyLogos.snapshot(id, event.messages);
+          replace(event.messages);
+        } else if (event.kind === 'metadata') setMetadata(event.metadata);
+        else {
+          observeCompanyLogos.message(event.message);
+          upsert(event.message);
+        }
       }
     });
 
@@ -211,6 +240,7 @@ export function createAgentSession(
   const live = createMemo(() => {
     const id = sessionId();
     if (!id) return undefined;
+    if (createdRecently(id)) observeCompanyLogos.beginLive(id);
     const session = loadSpan.run(() => AgentSession.acquire(id));
     const unsubscribe = session.subscribe(applyEvents);
     onCleanup(() => {
@@ -249,6 +279,7 @@ export function createAgentSession(
     batch(() => {
       setBot(record.bot);
       setMetadata(snapshot.metadata);
+      observeCompanyLogos.snapshot(session.id, snapshot.messages);
       replace(snapshot.messages);
     });
     session.rendered(kind, snapshot.messages);
@@ -377,8 +408,8 @@ export function createAgentSession(
 
   /**
    * The row of a session held open since an earlier view, read again. A
-   * refusal ends the reopen as a denied load would have; a newer rename or
-   * update wins over this read.
+   * refusal or a session that is gone ends the reopen as that load would
+   * have; a newer rename or update wins over this read.
    */
   async function revalidateRow(session: AgentSession): Promise<void> {
     const run = ++updateRefresh;
@@ -389,6 +420,10 @@ export function createAgentSession(
       if (row.error === 'denied') {
         forgetRecentlyViewed(session.id);
         setSettleFailure(new AgentSessionAccessDenied(session.id));
+      }
+      if (row.error === 'missing') {
+        forgetRecentlyViewed(session.id);
+        setSettleFailure(new AgentSessionNotFound(session.id));
       }
       return;
     }
@@ -417,6 +452,7 @@ export function createAgentSession(
     messages: () => list,
     loadFailed: () => failure() !== undefined,
     accessDenied: () => failure() instanceof AgentSessionAccessDenied,
+    notFound: () => failure() instanceof AgentSessionNotFound,
     retry: () => fireAndForget(refetch(), 'agent-session'),
     issue: (action) => {
       const current = live();

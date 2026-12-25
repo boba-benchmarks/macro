@@ -9,6 +9,7 @@ import { createSignal, Show } from 'solid-js';
 import { ChangesReadyCard } from '../components/ChangesReadyCard';
 import { ChangesToggleButton } from '../components/ChangesToggleButton';
 import { ReviewNotesChip } from '../components/ReviewNotesChip';
+import { viewPullRequest } from '../context/changes-context';
 import { useOptionalChanges } from '../context/changes-controller';
 
 export function ChangesToggle() {
@@ -28,18 +29,13 @@ export function ChangesToggle() {
   );
 }
 
-/** Shown while the pane is closed and a changeset with files is waiting. */
+/** Shown while the pane is closed and an open PR's changeset is waiting. */
 export function ChangesHandoff() {
   const controller = useOptionalChanges();
   if (!controller) return null;
-  const { available, layout, model, review, context } = controller;
-  const visible = () =>
-    available() &&
-    !layout.changesVisible() &&
-    model.files().length > 0 &&
-    !controller.handoffDismissed();
+  const { layout, model, review, context } = controller;
   return (
-    <Show when={visible()}>
+    <Show when={controller.handoffVisible()}>
       <ChangesReadyCard
         fileCount={model.files().length}
         additions={controller.changeCounts()?.additions ?? 0}
@@ -50,10 +46,7 @@ export function ChangesHandoff() {
           layout.open();
           if (first) review.activate(first.path);
         }}
-        onViewPullRequest={() => {
-          const url = context.host.pullRequestUrl();
-          if (url) context.host.openExternal(url);
-        }}
+        onViewPullRequest={(event) => viewPullRequest(context.host, event)}
         onDismiss={controller.dismissHandoff}
       />
     </Show>

@@ -439,6 +439,26 @@ function mapGraphqlNotificationMetadata(
           },
         }) satisfies NotifEventMember<'inbox_reauth_required'>
     )
+    .with({ __typename: 'GraphqlTeamMemberJoinedMetadata' }, (metadata) => {
+      const joinMethod = match(metadata.teamMemberJoinedJoinMethod)
+        .with('INVITE_ACCEPTED', () => 'inviteAccepted' as const)
+        .with('DOMAIN_AUTO_JOIN', () => 'domainAutoJoin' as const)
+        .with('INVITE_LINK', () => 'inviteLink' as const)
+        .with('TEAM_AGENT', () => 'teamAgent' as const)
+        .exhaustive(() => undefined);
+      if (!joinMethod) return unexpectedNotificationMetadata();
+
+      return {
+        tag: 'team_member_joined',
+        content: {
+          teamId: metadata.teamMemberJoinedTeamId,
+          teamName: metadata.teamMemberJoinedTeamName,
+          memberId: metadata.teamMemberJoinedMemberId,
+          memberName: metadata.teamMemberJoinedMemberName,
+          joinMethod,
+        },
+      } satisfies NotifEventMember<'team_member_joined'>;
+    })
     .with(
       { __typename: 'GraphqlCrmEmailSharingChangedMetadata' },
       (metadata) => {
@@ -497,6 +517,23 @@ function mapGraphqlNotificationMetadata(
             expiresAt: metadata.agentSignInExpiryExpiresAt,
           },
         }) satisfies NotifEventMember<'agent_sign_in_expiry'>
+    )
+    .with(
+      { __typename: 'GraphqlAccountManagerNoticeMetadata' },
+      (metadata) =>
+        ({
+          tag: 'account_manager_notice',
+          content: {
+            grantId: metadata.accountManagerNoticeGrantId,
+            stage: match(metadata.accountManagerNoticeStage)
+              .with('APPROVED', () => 'approved' as const)
+              .with('CLAIMED', () => 'claimed' as const)
+              .with('FIRST_USED', () => 'first_used' as const)
+              // A stage this build doesn't know still says the agent has access.
+              .exhaustive(() => 'claimed' as const),
+            managerName: metadata.accountManagerNoticeManagerName ?? null,
+          },
+        }) satisfies NotifEventMember<'account_manager_notice'>
     )
     .with(
       { __typename: 'GraphqlComputerSetupMetadata' },

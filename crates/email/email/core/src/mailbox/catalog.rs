@@ -20,12 +20,22 @@ pub struct InboxCatalogFacts {
     pub calendar_disabled: bool,
     pub has_calendar_data: bool,
     pub mailbox_unavailable: bool,
+    /// Disconnected, with its background deletion still running.
+    pub removing: bool,
+    /// Owned by a promoted shared mailbox, which everyone reaches through a
+    /// delegation edge.
+    pub promoted_shared: bool,
+    /// Someone besides the reader holds a delegation edge to the inbox.
+    pub delegated_to_others: bool,
 }
 pub struct InboxCatalogEntry {
     pub facts: InboxCatalogFacts,
     pub access: InboxAccess,
     pub sync_status: EmailSyncStatus,
     pub needs_calendar_permission: bool,
+    /// Whether the reader removing the inbox would disconnect it for everyone,
+    /// as [`super::lifecycle`] decides when the removal runs.
+    pub removal_disconnects: bool,
 }
 pub trait InboxCatalogRepository: Send + Sync + 'static {
     fn accessible_details(
@@ -65,12 +75,14 @@ impl<R: InboxCatalogRepository> InboxCatalogService<R> {
             .into_iter()
             .map(|facts| {
                 let mut sync_status = EmailSyncStatus::derive(
+                    facts.removing,
                     facts.link.is_sync_active,
                     facts.link.needs_reauth,
                     facts.mailbox_unavailable,
                     facts.latest_backfill_status,
                 );
-                if facts.mailbox_issue.is_some()
+                if !facts.removing
+                    && facts.mailbox_issue.is_some()
                     && facts.link.is_sync_active
                     && !facts.link.needs_reauth
                 {
@@ -82,6 +94,11 @@ impl<R: InboxCatalogRepository> InboxCatalogService<R> {
                     InboxAccess::Delegated
                 };
                 InboxCatalogEntry {
+                    removal_disconnects: super::lifecycle::removal_disconnects(
+                        access == InboxAccess::Own,
+                        facts.promoted_shared,
+                        facts.delegated_to_others,
+                    ),
                     needs_calendar_permission: calendar_permission_required(
                         facts.link.provider,
                         &facts.granted_scopes,

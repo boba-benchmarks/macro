@@ -82,7 +82,17 @@ when Gmail has no signature. Outlook inboxes offer Rich text and HTML editing
 without a Gmail import action. The import action uses the inbox's provider,
 not its email domain. Unsaved drafts
 survive switching settings pages. On phones, the signature preview, replies/forwards
-toggle, and clear action are available; editing and import remain desktop-only.
+toggle, and clear action are available; editing and import remain desktop-only,
+which the section says once in its description instead of under each address.
+A Gmail inbox's send-as aliases are listed under it, indented, after one line
+saying an alias without a signature uses the inbox's, each with the same
+editor, **Save signature** and **Clear signature**; **Import from Gmail** and
+**Add to replies & forwards** stay on the inbox row and cover its aliases.
+Import also saves each verified alias's Gmail signature into that alias. An
+alias without its own signature sends the inbox's, and clearing an alias's
+signature returns it to the inbox's. In the composer, the signature preview
+follows **From**: changing it swaps the preview without touching the message,
+and a reply defaults to the alias the message was sent to.
 Accounts list each inbox as its own row, followed by **Connect another Google
 Workspace account** and **Connect an Outlook account**; Integrations shows the
 same rows. Outlook appears only once `/link/email/providers` offers it to the
@@ -106,6 +116,10 @@ editing resumes without a conversion prompt.
 With Gmail and Outlook inboxes connected, confirm only Gmail offers import
 (including Gmail accounts on a custom domain), while both support HTML and Rich
 text editing. Empty Outlook signatures must not suggest Gmail import.
+On a Gmail inbox with two send-as aliases, save a signature for one only. In a
+new message, switch **From** between the inbox, that alias and the other one:
+the preview shows the alias's signature only for that alias, the typed message
+stays, and the sent email carries the previewed signature.
 Gmail keeps images pasted into its signature editor from a message as
 `mail.google.com` URLs only that mailbox's session can load; import reads them
 from the inbox's own mailbox (the message, or for sent mail its thread) through
@@ -116,10 +130,7 @@ Type an unsaved Rich text draft and clear it, both with and without an existing
 saved signature. Reopen settings and confirm the editor stays empty and the
 composer no longer includes a signature. A delayed clear must preserve a newer
 draft, even if its text matches the old draft. HTML with `!important` styles must
-still ask before conversion to Rich text. The backend-free browser suite uses
-the real form, Quill, settings mutations, account-list remounts, query cache,
-and composer preview with fixture services:
-`bunx playwright test --config src/features/settings/browser-test/signatures/playwright.config.ts`.
+still ask before conversion to Rich text.
 Trace signature actions under `email.signature.save`, `email.signature.clear`,
 or `email.signature.import`; the REST write and `email.settings.refresh` run
 under that action, including the account catalog's durable refresh.
@@ -142,10 +153,15 @@ subject and date, and the selection checkbox always shown instead of the dot).
 Below the tabs, an inert sample of two made-up rows (one unread, one read)
 shows the chosen style, drawn by the real Mail row; screen readers get a short
 description instead. The choice saves immediately and applies to every open
-Mail list. Phones always show Minimalist rows, so the section and its search
-entry are absent there. The backend-free desktop, tablet and phone
-regression, which also covers the sample (`?view=settings` in the fixture), is
-`bunx playwright test --config src/features/email-view/browser-test/playwright.config.ts row-styles.browser.e2e.ts`.
+Mail list. Phones always show Minimalist rows, so the Row style row and its
+search entry are absent there.
+
+### Email thread order
+
+**Settings → Email → Display options → Thread order** picks the order an open
+thread lists its messages in on this device, on desktop and phone: **Oldest
+first** (the default) or **Recent first**. It saves immediately and applies to
+every open thread; see [thread order](email.md#thread-order).
 
 ### Mark email as read when opened
 
@@ -229,11 +245,29 @@ off; its own choice is kept for when recording comes back on. A failed save
 puts the switch back and shows a toast. See
 [call recording settings](calls.md#call-recording-settings) and
 [recording consent](calls.md#recording-consent) for what each choice does to
-a call. The backend-free desktop/phone regression, light and dark, also covers
-a participant joining (the consent notice's Join and Disconnect, the Recording pill, and
-no notice or pill when the call doesn't ask or isn't recorded):
-`bunx playwright test --config src/features/call-settings/browser-test/playwright.config.ts`
-(`CALL_SETTINGS_SCREENSHOT_DIR` saves its screenshots).
+a call.
+
+### Task statuses
+
+`/app/settings/tasks`, below the completion switches, behind the
+`enable-custom-task-statuses` flag. The team's card comes first, then
+**Yours**; a member who isn't a team owner or admin sees the team card
+read-only under "Only team admins can edit these statuses". Each card lists
+Backlog, Unstarted, Started, Completed and Canceled. Until a catalog's first
+saved edit of a built-in status, its card shows the built-ins themselves; that
+save gives the catalog its own copies, which the card shows from then on, and
+other catalogs keep the built-ins. The plus beside a
+category adds a status named in place (off, with a tooltip, at 50 custom
+statuses); clicking a name renames it; the glyph opens a color menu (category
+color plus twelve); the trash archives it, and is disabled for the last
+Unstarted or Completed status ("This category needs a status"). Drag a row's
+handle, or press the up or down arrow on it, to reorder within its category;
+only an unsaved status changes category. Changed rows carry a dot, and the
+card's Cancel and Save footer appears once it has changes. Leaving Settings or
+switching tabs with unsaved changes asks "Save task status changes?" with Keep
+editing, Discard and Save. Archived statuses stay on the tasks that hold them
+and leave every picker. Phones show the same cards with handles and delete
+always visible.
 
 ### Team membership
 
@@ -310,6 +344,12 @@ last sent, for owners and admins, who can **Resend**, copy the invite link,
 or cancel it. Resend unlocks an hour after the last email, the email's rate
 limit; re-inviting the address from **Invite** follows the same rule.
 
+**Team → General** keeps each row's control beside its label while both fit;
+in a narrower pane the control moves onto its own line under the label, as in
+every settings row. **Default link sharing** shows its three options side by
+side on a settings page at least 720px wide, and as a dropdown below that,
+phones included.
+
 #### Agent teammates
 
 **Team → Members** has **+ Invite Human** (the people invite dialog) and,
@@ -323,13 +363,16 @@ people invite dialog. **Invite Agent** and **Invite agents** open the agent
 creator (`features/agent-creator`) as a DM with the agent being invited, in
 the Agents view in the pane they were pressed in: a channel under a
 temporary `agent-draft-` id kept only in that tab's memory while the creator
-is open (leaving it without Add, the row's X, or a reload ends it). The DM's header shows the agent's face and name as they
+is open (dismissing it via **Close** (`X`), **Cancel**, Escape, clicking
+outside its card, the sidebar row's X, leaving without Add, or a reload ends
+it). The DM's header shows the agent's face and name as they
 are typed (**New agent** until named), the Agents sidebar shows the same row
 at the top of its **Agents** section, and the teammate sidebar sits beside it from the start with the face, role
 and "Not added yet". Where the conversation will be, the agent's face and
 name sit over one compact card: a step list (**Name**, **Face**, **Role**,
-**Personality**, **Confirm**), the current step, and "Pay as it works",
-"Step n of 5", **Back**, **Next** / **Add agent**. The card is as tall as
+**Personality**, **Confirm**) with a **Close** (`X`) button, the current step,
+and "Pay as it works", "Step n of 5", **Cancel** / **Back**, **Next** / **Add
+agent**. The card is as tall as
 its tallest step on every step, so the footer stays put; shorter steps sit at
 the top.
 
@@ -476,11 +519,8 @@ Settings → Runtimes, or teammates' machines; its computer setup offers no
 **Chat with <agent>** or **Add another agent**; and the API refuses saving an agent or
 opening a session on it (409). The DM banner still reads it
 from the full `/harnesses` list. On phones the creator is a page under the
-header (the floating New button stands down while it shows), the confirmations are sheets and rows stay touch rows. Backend-free
-check (the creator, the new agent's DM setup panel, Members row,
-notifications, and the DM banner):
-`bunx playwright test --config src/features/settings/browser-test/team-agents/playwright.config.ts`
-from `apps/web` (desktop 1440 and phone 390).
+header (the floating New button stands down while it shows), the confirmations
+are sheets and rows stay touch rows.
 
 Under **Team → Members** (**Invite settings**), owners/admins can turn
 **Auto-join on domain** off and can restrict invitations to admins with
@@ -541,7 +581,9 @@ pills. Above 720px, **Hide navigation** beside the title collapses the sidebar;
 of the page, with no collapse control and no section pills. Below 720px the
 sidebar becomes an overlay that starts closed; narrow touch panes switch
 sections from pills at the top, led by **Show navigation**. `Cmd .` also
-toggles navigation. Escape closes a
+toggles navigation. Choosing a section or search result closes the narrow
+navigation overlay so the selected page is ready to use; docked navigation
+stays open. Escape closes a
 settings split that shares the layout, or steps back to the previous view when
 it is the only split (Home when there is none). Leave settings by picking any
 other rail item; there is no separate back or fullscreen control.
@@ -652,10 +694,7 @@ over-the-air bundle: **Check for updates**, **Retry**, **Download**,
 **Download anyway** (off Wi-Fi), **Update** or **Reload**. In the desktop app
 it is **Desktop app update** (above), shown only on release builds. The PostHog
 flag `disable-auto-update-ui` hides **Bundle date** and the mobile **Updates**
-section. Check the page over mocked native commands at desktop and phone
-widths with
-`bunx playwright test --config src/features/settings/browser-test/native-app/playwright.config.ts`
-from `apps/web`.
+section.
 
 The sidebar rail's **Downloads** button (a plain download glyph drawn like Help
 and Settings, unlike the update button's accent badge) opens this page; Shift-click
@@ -665,8 +704,12 @@ desktop app, which is already installed and keeps the page in Settings only.
 Search checks individual setting titles and keywords, tolerates common typos,
 and shows the parent page below each control result. Selecting a result opens
 that page, scrolls to its section or row, and briefly highlights it. Each
-built-in integration is a result that highlights its Integrations row. Try
-`singature`, `email digest`, `calendar color`, `granola`, or `cursor`. Arrow Down from search
+built-in integration is a result that highlights its Integrations row. Every
+row of Settings → Calendar is a result, found by its English words in any
+interface language, its row carrying an English `target` because its label is
+translated; its time zone rows and Team sharing are listed only while their flags
+are on. Try `singature`, `email digest`, `calendar color`, `time zone`, `busy`,
+`granola`, or `cursor`. Arrow Down from search
 focuses the first result; Tab moves through controls normally. Escape in the
 search field clears the query. Clearing search restores the grouped navigation. Keyboard shortcuts are listed
 by category with the action on the left and keys on the right; expand **Keyboard
@@ -961,7 +1004,7 @@ keys (up/down buttons on touch), delete (confirmed with `Delete`), `Add stage`, 
 confirmed change to the next stage's delete, `Reset to defaults` or `Customize`),
 editable by the role set as `edit_stages_role`; its edits change no existing pipeline and no company)
 
-`Agents` unifies agent definitions and runtime configuration in one page, also used by the Agents workspace. Its `Agents` section lists team and private agents. `New agent` / `Edit <name>` open full-page forms grouped
+`Agents` unifies agent definitions and runtime configuration in one page, also used by the Agents workspace. Its first section, **Defaults** (behind `enable-conversation-defaults`; settings search finds it), has a Chat and a Code row, each with the composer's unified selector, so a row's default is either a model (Suggested, Recent or the agent's own models) or an agent: picking saves at once (`Default updated`), the row says where the agent runs (`Runs on <runtime>`) or why the default can't start, and **Reset** clears it. An unsaved row shows what a fresh account starts on and says new conversations use the last agent. See [AI chat](ai-chat.md) for how composers use it. Its `Agents` section lists team and private agents. `New agent` / `Edit <name>` open full-page forms grouped
 Profile, Behavior, Runtime, Connections, Channels, Share. Connections is a radio pair:
 `Use my connected apps` (default; the agent gets whatever the person running it has
 connected) or `Specific apps`, which reveals a `Search connectors` box over the whole
@@ -974,6 +1017,27 @@ saving; each teammate connects their own account. An agent session that calls a 
 but unconnected app gets a tool result saying so, and the agent's reply renders a
 `Connect <app>` chip that opens Agents → Connections for that app. The same page
 is also available as Settings → Integrations.
+
+The app catalog is the server's: one entry per integration, the same for
+every user, each with the server's `availability` (`available` or
+`unavailable`) and `notices`; the web decides nothing about sources or flags.
+An integration nothing serves is left out of it, unless the user holds a
+connection to it (then it is listed `unavailable`).
+Servers added by URL stay. Settings → Integrations shows the Slack, Linear,
+Notion and Granola rows only once connected, and lists the rest from that
+catalog. Each catalog
+and connected connector row carries the provider's own name and logo, and a
+provider of several products (Google: Drive, Docs, Sheets; Microsoft: its
+Microsoft 365 servers) lists them, from the connector's MCP servers, as the row's second
+line and in the agent connections picker (connecting changes none of them, nor
+the importer's name); catalog search finds an app by a product too ("drive",
+"google drive", "gdrive"), and badges
+for what it offers (`mcp`, `api`, or both, so "Notion API" reads `api`); GitHub and
+servers added by URL keep `mcp`. Connecting opens
+the connector's consent page in a tab, which returns to
+`/app/connectors/callback`: the page finishes the connection, says
+**Connected** (or that it wasn't made, with **Back to Integrations**), and the
+waiting app picks it up.
 
 Reference captures from an isolated browser fixture: [native waiting dialog](media/pipedream/native-waiting.png)
 and [browser return page](media/pipedream/browser-return.png). The fixture uses
@@ -992,29 +1056,42 @@ available in all channels should refresh there without reloading the channel.
 
 Settings → Integrations is one searchable list
 styled like the Drive and Tasks lists, spanning nearly the full settings page
-width. Rows are separated by faint dividers and have Name (icon, name, an
-`mcp` or `native` badge, and a smaller, fainter second line on what it does in
-Macro or which accounts are connected), Category (tag pills like email tags; several per row, e.g. Email,
-Calendar), Status, and the row's actions. There is one row per integration; custom MCP
+width. Rows are separated by faint dividers and have Name (icon, name,
+`native`, `mcp`, `api` or `mcp` and `api` badges, and a smaller, fainter second line on what it does in
+Macro or which accounts are connected), Provider, Status, and the row's actions. There is one row per integration; custom MCP
 servers come first, then integrations in use (connected, off, or needing
 attention), then the rest, then the app catalog. The columns follow the list's
-width, so the name keeps room in a split: below an 860px list Category hides;
-below 640px Status hides too and its dot moves beside the name. A name's badges
+width, so the name keeps room in a split: below a 640px list Provider and
+Status hide, and their pill and dot move beside the name. A name's badges
 wrap under it whenever the name would otherwise show less than 6rem, or less
 than its whole width when it is shorter.
 
-While the PostHog flag `pipedream-outage-banner` is on (off by default
-everywhere; `VITE_PIPEDREAM_OUTAGE_BANNER=true` forces it locally), the page
-opens with a warning notice above the search, `role="status"`, that cannot be
-dismissed: "We're experiencing an outage with our third party integrations".
+When a connection the user holds carries an `outage` notice (its source is
+degraded), the page opens with a warning notice above the search,
+`role="status"`, showing the server's copy (or a default line about an
+upstream issue with third party AI connections); it can't be dismissed there.
 The same notice tops the Agents workspace's main pane (new conversation, agent
 roster, routines), every agent session (in Agents, a split, or a Home preview)
-and Home's new-chat pane, each with a **Dismiss** button; dismissing any of them
-hides all of them, in every open tab. The dismissal is kept in
-localStorage (`macro:integrations-outage:dismissed`) under the outage id: the
-flag's payload when it is a non-empty string, else the flag key. It is cleared
-once the flag loads off or with another id, so the next outage shows again.
-Turning the flag off in PostHog removes both without a deploy.
+and Home's new-chat pane, each with a **Dismiss** button. Dismissing hides every
+dismissible copy in every open tab until the copy changes (localStorage
+`macro:integrations-outage:dismissed`, keyed by the copy).
+
+Connections held through a retired setup (Pipedream) are not listed anywhere.
+Instead Integrations shows one collapsed card (`GET /connectors/previous`),
+**You need to reauthenticate N apps**, its chevron on the right. Expanded, each
+app that can be connected again has one **Reauthenticate** button (the normal
+connect, in place); Gmail, Google Calendar and Outlook share one row with
+**Open Settings → Email**, left out when that provider's mail already syncs;
+apps Macro no longer offers follow, muted, as "No longer available in Macro".
+**Dismiss** (expanded only, confirmed) deletes every old connection, so the card
+never returns. An app leaves once it is connected again (its old connection is
+deleted), and the card goes once nothing is left to do. The apps that can be
+reauthenticated are also named in a second notice on Agents, sessions and Home
+("Reauthenticate apps from your previous setup in Settings → Integrations: …"),
+dismissible everywhere until the set of apps changes
+(`macro:connections-reconnect:dismissed`). A listed connection that can't be
+made again (nothing serves its app) is greyed as **Unavailable**, with only
+**Disconnect**.
 
 - **Gmail** and **Outlook**: one row each; connected accounts appear as the
   description. **Connect** (or **Add account** with multi-inbox) starts that
@@ -1033,19 +1110,33 @@ Turning the flag off in PostHog removes both without a deploy.
   Hermes; opens Machines within Integrations and follows the Machines
   availability gate; Back returns to Integrations).
 - Installed catalog apps and custom MCP servers, with their More menus.
-- The catalog: every app not yet held, tagged with its directory categories.
+- The catalog: every app not yet held. An app Nango or Composio serves that
+  Macro ships no icon for shows the logo that source lists, through the image
+  proxy.
   Apps Macro can import from show **Import** beside **Connect**; a held app
   shows **Import** only when the server says its connection can be imported
   from (`importAvailable`).
 
-The search filters every row by name, description and category and also searches
-the catalog. **Add custom** sits beside it. Gmail, Google Calendar and Google
+The search filters every row by name and description and also searches
+the catalog on the server, which finds an app by name, slug, any of its products,
+the app and product together, or the product after the app's initial (`drive`,
+`google drive`, `gdrive`, `docs` and `sheets` all find Google). **Add custom** sits beside it. Gmail, Google Calendar and Google
 Sheets are hidden from the catalog because Macro syncs email and calendars
 natively. LinkedIn never appears in the catalog or its search: the backend
 hides it. Scrolling toward the end loads the next catalog page; a failed page
 keeps loaded apps and offers Retry.
 Every row's status is the server's (`GET /connectors`); the page computes
-none and never says which provider holds a connection. Connect asks the server
+none. Who serves a connection or catalog app is the server's too (`source`:
+`macro`, `nango`, `pipedream`, `composio`, `custom`; every
+connection and catalog entry carries one). The list shows it in a **Provider**
+column (beside the name on narrow screens) as a plain pill: **Macro** for
+everything Macro runs (its own integrations and Macro Connect), the third
+party's name (**Nango**, **Pipedream**, **Composio**), or **Custom** for a
+server the user added by URL (Macro's built-in vendor servers read **Macro**). Hovering it explains it; a first **Connect** to a
+third-party app first shows a **Connect <app>** dialog ("Managed by a third
+party (…)") with **Continue**, and a featured app's page reads **Served by
+<provider>** with that notice inline (a custom server's says the user added
+it). Connect asks the server
 how (`POST /connectors/{key}/connect`) and follows its answer: a consent page
 in a new tab (system browser on native) or the embedded connect dialog, then
 `POST /connectors/{key}/complete` records it. A server added by URL is listed
@@ -1060,12 +1151,18 @@ otherwise. An app with a row of its own
 (Granola) is listed once, in that row. A held connection that no longer
 counts (for example one through a provider the user is not on) reads
 **Not connected** with **Connect**.
+A featured row (GitHub, Slack, Linear, Notion, Granola) the user does not
+hold follows its catalog entry like a catalog row: its Provider is the
+entry's, an outage notice shows under it with Connect kept, and an
+unavailable entry greys it with **Unavailable** (or **Temporarily
+unavailable** when an outage notice says why) and no Connect. A featured app
+the catalog has no entry for also reads **Unavailable**, with no provider and
+no Connect.
 Connecting GitHub anywhere (its row, the chat connect card, the import
 dialog, the GitHub AI provider page) asks the server like any app. When
 GitHub's connection is the GitHub account link (the same GitHub App), the
 server answers with `/app/connect/github`, which starts the link and returns
-to Integrations; someone on Macro Connect gets Connect's consent page instead,
-and a linked account then reads Not connected. A link needing reauthorization
+to Integrations. A link needing reauthorization
 reads as such, with **Reconnect** and, in its menu, **Disconnect** (needed to
 link a different account); disconnecting GitHub (`DELETE /connectors/app/github`)
 unlinks the account.
@@ -1147,7 +1244,7 @@ New macrod sessions use the agent's saved model before sending the first prompt.
 Changing that default applies to new sessions; existing sessions keep their selected model.
 If the runtime rejects the saved model, the prompt fails instead of using a different model.
 
-The `Machines` section shows built-in Macro, Cursor, and Codex configuration (under `Built-in machines`), followed by paired macrod machines. Codex's card appears only within the agents and Codex rollouts. The Machines settings tab stays available in the desktop app even if the newer Agents view is disabled. The “Bring your own agent” card sits above the Agents / Machines navigation and is visible on both sections. It rotates Claude Code, OpenCode, OpenClaw, and Hermes; reduced motion keeps a static name. Its `New machine` action opens the full-page pairing flow from either section: enter the code, look up the request, review the machine, name, sharing and permission bypass, then Approve and Done. `Pending requests`, at the top and only while any wait, lists teammates' requests to use machines the viewer owns (`<person> requested to use <machine>`, with `Deny` and `Approve`) and the viewer's own requests on teammates' machines (`Your access: Requested`, whose `Requested` button cancels); the `Machines` entry in the settings sidebar and the phone settings sheet shows how many incoming requests wait. `Your machines` lists every machine the viewer owns, offline ones included. Each row shows a status dot before the name, then a meta line (`Private` or `Team machine`, the count of waiting access requests in accent ink, and the last connection), with `Share`, `Options`, `Rename` and `Remove` at the top right; on narrow rows the name wraps, the meta line sits under it and the actions get their own line. `Options` opens a small menu on desktop and a sheet on touch with one toggle, `Don't ask before acting` (the machine's permission bypass: turning it on asks for confirmation and applies from each session's next turn). Only the owner can change it; everyone else sees it disabled with its current value. A machine's name and this toggle are set only here, and its sharing through Share; macrod.toml holds only machine-local config, and macrod refuses a file that still sets `[identity]` or a credentials `scope`. Back/Cancel returns to the machine list. Destructive removal still requires confirmation. Every paired machine has one person as its owner; its `Team machine` or `Private` label says whether every teammate is a user of it. Everyone else on the team can see it and holds a role: No Access, Read (sees what is on it but cannot run agents), or User (can run agents); non-coding agents bound to it are Residents. `Share` opens the machine Share menu: the `Team machine` switch, the owner, residents, people with a `Read` or `User` role picker, access requests (each reads `Requested to use <machine>`) with `Approve` and `Deny`, and a filterable list of teammates to `Add` as users. It has no link, channel or outside sharing. Removing or lowering access a resident depends on first warns that it shuts the agent down. `Teammates' machines`, below, groups the team's other machines by owner. Each row uses the same layout: status dot and name, a meta line with `Online`/`Offline` and `Your access: None/Read/User/Requested`, `Request access` (or the pending `Requested`, which cancels) when the viewer cannot run agents on it, and the read-only `Options`; the team's owner also gets `Remove` on team machines. People never show machines: user cards, hover cards, drawers and chips list none. Agent cards and the agent session pane still show the machine an agent runs or lives on (`Runs on <machine>` / `Lives on <machine>`), with `Request access`, and so do the agent and routine pickers. When an agent's owner loses access to the machine it lives on, the agent stops: its session pane and DM header say `Stopped: no access to <machine>` with `Request access` for the owner, a prompt to it leaves a refusal line in the transcript instead of running, and the owner gets a notification ("<person> removed your access to <machine>" / "<agent> has stopped.") that opens this section with that machine pointed out. These notifications are filed under the machine and listed in Notifications (Access); clicking the row opens what its newest notification opens. An access-request notification ("requested to use <machine>") opens this section with that machine's row highlighted and its Share menu open; a grant notification highlights the row only. `/settings/runtimes` opens this section; legacy `/settings/harness?pair=…` links remain supported. A Macro computer is listed only under **Macro computers**, not here.
+The `Machines` section shows built-in Macro, Cursor, and Codex configuration (under `Built-in machines`), followed by paired macrod machines. Codex's card appears only within the agents and Codex rollouts. On the desktop app only, a “This computer” card appears above the built-in machines: the bundled macrod daemon is set up from here with one click. `Set up` scans the machine for installed agents and names the one it will use (Claude Code first, then Codex, OpenCode, OpenClaw, Hermes); `Options` changes the agent, workspace folder, and a larger Full access choice labeled Suggested (unchecked until explicitly selected). `Set up <agent>` then walks a three-step checklist — Find an agent, Connect this computer (start, install the connector, link to the account; the pairing is approved automatically, no code is typed), Create your agent (a private `@<agent>` coding agent bound to this machine) — and ends on `@<agent> is ready` with `Start a session`, which opens the Agents composer in Auto with that agent as the usual coding agent. A failed step shows its error and `Try again`, which resumes at the failed step. When this computer's daemon is paired to another Macro account (it keeps the first pairing made on the computer, whoever is signed in), Create your agent fails at once with “This computer is connected to another Macro account. Sign in with that account to run agents here.” and no `Try again`. A desktop app that was never set up also shows a one-time “Run agents on this computer” prompt whose `Set up` runs the same flow in a dialog; closing the prompt sticks. Before this computer is paired, a dismissible “Run agents on this computer” invitation also appears above the Agents new-conversation and active-session inputs; its `Set up` runs the same flow in a dialog in place, and dismissal applies only to this user on this computer. The Machines settings tab stays available in the desktop app even if the newer Agents view is disabled. A running machine with no agent bound to it offers `Create agent`. The daemon runs with the user's interactive login-shell environment (variables exported from `.zshrc` and the like), so agents authenticate as they do in a terminal. The app then keeps the daemon up: it restarts after any unexpected exit (with backoff) and on every launch until the user presses `Stop`, and any re-pairing is approved from wherever the user is in the app, not only on this card. While running the card shows the bound agent and workspace with a `Stop` action; a stopped machine offers `Start`. The web app never shows this card. The “Bring your own agent” card sits above the Agents / Machines navigation and is visible on both sections. It rotates Claude Code, OpenCode, OpenClaw, and Hermes; reduced motion keeps a static name. Its `New machine` action opens the full-page pairing flow from either section: enter the code, look up the request, review the machine, name, sharing and permission bypass, then Approve and Done. On the desktop app with its bundled macrod, that page first shows **This computer**, the same one-click setup as the card, with no download or code, and `Close`. From the agent form's On your machine, the same page only connects this computer (Find an agent, Connect this computer; it makes no agent and offers no `Start a session`), ends on “This computer is connected”, and `Close` returns to the form with this computer selected as the agent's machine. In both, `Connect a different machine` switches to the install steps and the code, and `Set up this computer instead` switches back. The web app and desktop builds without the bundled daemon (or too old to have its commands) show the install steps directly. `Pending requests`, at the top and only while any wait, lists teammates' requests to use machines the viewer owns (`<person> requested to use <machine>`, with `Deny` and `Approve`) and the viewer's own requests on teammates' machines (`Your access: Requested`, whose `Requested` button cancels); the `Machines` entry in the settings sidebar and the phone settings sheet shows how many incoming requests wait. `Your machines` lists every machine the viewer owns, offline ones included. Each row shows a status dot before the name, then a meta line (`Private` or `Team machine`, the count of waiting access requests in accent ink, and the last connection), with `Share`, `Options`, `Rename` and `Remove` at the top right; on narrow rows the name wraps, the meta line sits under it and the actions get their own line. `Options` opens a small menu on desktop and a sheet on touch with one toggle, `Don't ask before acting` (the machine's permission bypass: turning it on asks for confirmation and applies from each session's next turn). Only the owner can change it; everyone else sees it disabled with its current value. The server enforces who may turn it on: only the machine's owner, signed in to the app, in this toggle or when approving the pairing. An agent's program, an API key or the SDK is refused with 403 (“Only the machine's owner, signed in to the Macro app, can turn on …”), and so is the owner of a team the machine is shared with (“Only this machine's owner can turn on …”), who can still rename or remove it. Anyone who manages the machine, programs included, may turn it off. A machine's name and this toggle are set only here, and its sharing through Share; macrod.toml holds only machine-local config, and macrod refuses a file that still sets `[identity]` or a credentials `scope`. Desktop setup's Full access choice turns the toggle on for the new machine. Back/Cancel returns to the machine list. Destructive removal still requires confirmation. Every paired machine has one person as its owner; its `Team machine` or `Private` label says whether every teammate is a user of it. Everyone else on the team can see it and holds a role: No Access, Read (sees what is on it but cannot run agents), or User (can run agents); non-coding agents bound to it are Residents. A resident answers only people who may run on its machine (its owner, people with the User role, and on a Team machine every teammate); anyone else who mentions or prompts it gets "You don't have access to <machine>, where this agent runs. Ask its owner for access." in reply, so an owner who wants others to talk to a resident shares the machine with them (User role, or Team machine). Acting on a session that runs there takes a User role too, not only edit access to the session: answering the agent's permission requests and questions, or changing the session's model or options, is refused for anyone else with "You don't have access to <machine>, where this agent runs. Ask its owner for access." (Stop and Compact stay open to every editor). A request that acts for no person (a bot token without an acting user) can't prompt, answer or reconfigure an agent on a machine at all. `Share` opens the machine Share menu: the `Team machine` switch, the owner, residents, people with a `Read` or `User` role picker, access requests (each reads `Requested to use <machine>`) with `Approve` and `Deny`, and a filterable list of teammates to `Add` as users. It has no link, channel or outside sharing. Removing or lowering access a resident depends on first warns that it shuts the agent down. Teammates' machines are not listed here. People never show machines: user cards, hover cards, drawers and chips list none. Agent cards and the agent session pane still show the machine an agent runs or lives on (`Runs on <machine>` / `Lives on <machine>`), with `Request access`, and so do the agent and routine pickers. When an agent's owner loses access to the machine it lives on, the agent stops: its session pane and DM header say `Stopped: no access to <machine>` with `Request access` for the owner, a prompt to it leaves a refusal line in the transcript instead of running, and the owner gets a notification ("<person> removed your access to <machine>" / "<agent> has stopped.") that opens this section. These notifications are filed under the machine and listed in Notifications (Access); clicking the row opens what its newest notification opens. An access-request notification ("requested to use <machine>") opens this section with that machine's row highlighted and its Share menu open; a grant notification highlights the row only. `/settings/runtimes` opens this section; legacy `/settings/harness?pair=…` links remain supported. A Macro computer is listed only under **Macro computers**, not here.
 Connection chips in agent replies open this page, including before any account is connected. Cursor's default-model picker uses
 the same live model discovery and retains its existing save action. Beside it,
 the composer's labeled Effort control (the bottom sheet on touch) offers the
@@ -1181,8 +1278,9 @@ session were not exercised by that UI check.
 
 ### Macro computers
 
-Macro computers are hosted machines a team gets for its agents, free for
-teams on a paid plan. They never sleep. They sit in `Machines`, behind the
+Macro computers are hosted machines a team gets for its agents. They are
+included with enterprise licenses and active paid subscriptions. They never
+sleep. They sit in `Machines`, behind the
 `enable-macro-computers` flag for purchases and Claude account controls, and
 need a team: without one the page shows nothing about them. The web asks the
 backend (`GET /team/computers/rollout`), which evaluates the PostHog flag and,
@@ -1230,7 +1328,7 @@ signed out, else none. A failed row's line reads `Setup failed: <reason>`
 with the API's `failureReason`, else `Failed`. A row with no action keeps its
 **⋯** on the name's line on phones. **⋯** holds,
 in order: **Don't ask before acting** (the computer's permission bypass, for
-the team's owner and admins; a computer belongs to its team, so it has no Share
+the team's owner and admins, who turn it on only in the app, never from a program or API key; a computer belongs to its team, so it has no Share
 menu); **Retry** on a `failed` computer when the row does not already offer
 **Retry setup**; **Turn off** (confirm: agents on it stop
 until it is turned back on) or **Turn on**; **Switch to Macro credits** or
@@ -1253,7 +1351,7 @@ To buy one as a team admin:
    **Get a computer**) exists for comparison. In **Settings →
    Agents**, a team without a computer also sees **Run coding agents on a Macro
    computer** in the agents list, and **Where it runs** ends with **New Macro
-   computer**. Computers are for paying teams: on a trialing subscription the
+   computer**. For a non-enterprise team with a trialing subscription, the
    panel instead reads "Computers can be added once your trial ends and your
    team is on a paid plan." and on a team with no paid plan (the offer
    answers 422) "Computers need a paid Macro plan. Your team does not have one yet.",
@@ -1468,6 +1566,45 @@ and verify an upstream outage leaves the current links intact and reports an err
 The Macro link survives a failed reconnect, but replacing the FusionAuth grant
 is not atomic. A crash or failed restoration may leave it missing; retry OAuth
 to recreate it after the provider recovers.
+
+### Devtools
+
+Devtools is for Macro staff. It shows feature flags, logs, and what the app
+reports while it runs. Open it in one of three ways:
+
+- **Settings → Debug → Open devtools**. Settings closes and devtools opens.
+- The **Toggle devtools** command in the command menu.
+- `Ctrl` + `` ` `` on desktop (the Control key on macOS too). Press it again
+  to close. Touch devices run no app hotkeys.
+
+On desktop it is a floating window. Drag its header to move it, drag an edge
+or a corner to resize it, and minimize it to a pill. Drag the pill to put it
+anywhere on screen; click it, or focus it and press `Enter`, to open
+devtools again. The window keeps its place and size across reloads, and the
+pill keeps its place. Each source the app registers gets a tab; a source with
+no tab of its own shows its snapshot as JSON.
+
+A row of quick controls sits under the window's header and beside the pill:
+**Record** starts and stops the session recording. On a local stack a flag's
+button flips it in the stack's flagPig at once, for the app and the services,
+and **Save overrides** shows while flips are unsaved; elsewhere there are no
+flag buttons. The sliders button opens **Customize**: tick the controls to
+show, move them with the arrows, or **Reset** to the defaults. The choice is
+kept in this browser.
+
+On a phone or tablet it is a full-screen sheet with the tabs that work at
+phone width: Flags, Logs and Native. Close it with its X button or swipe it
+down from the handle.
+
+The Debug page, the row, the command and the hotkey exist only for a user
+that devtools allows:
+
+- In production the PostHog flag `enable-devtools` must be on, and the user
+  needs the admin panel permission.
+- A dev build allows every user. So does a preview build with
+  `VITE_ENABLE_DEVTOOLS=true`.
+- `VITE_ENABLE_DEVTOOLS=false` turns devtools off for everyone. The Debug page
+  then shows only to users with the admin panel permission, without the row.
 
 ## Bots
 

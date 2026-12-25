@@ -44,6 +44,12 @@ use utoipa::OpenApi;
         properties_inbound::axum_router::entities::bulk_update_entity_property_options,
         properties_inbound::axum_router::entities::bulk_update_entities_property_options,
         properties_inbound::axum_router::entities::delete_entity_property,
+        properties_inbound::task_settings::get_task_settings,
+        properties_inbound::task_settings::patch_task_settings,
+        properties_inbound::status_options::create_status_option,
+        properties_inbound::status_options::update_status_option,
+        properties_inbound::status_options::reorder_status_options,
+        properties_inbound::status_options::archive_status_option,
     ),
     components(
         schemas(
@@ -85,6 +91,13 @@ use utoipa::OpenApi;
             PromoteTagRequest,
             MergeTagRequest,
             TagPromotionConflictResponse,
+            properties_core::task_settings::TaskSettings,
+            properties_core::task_settings::TaskCompletionSettings,
+            properties_core::task_settings::TaskSettingsScope,
+            properties_inbound::task_settings::PatchTaskSettingsRequest,
+            properties_core::status_options::CreateStatusOptionRequest,
+            properties_core::status_options::UpdateStatusOptionRequest,
+            properties_core::status_options::ReorderStatusOptionsRequest,
         )
     ),
     tags(

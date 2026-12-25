@@ -7,7 +7,9 @@ import { SlackImportSidebar } from '@app/features/slack-import/slack-import-side
 import { useFeatureFlag } from '@app/lib/analytics/posthog';
 import { t } from '@app/lib/i18n';
 import { enableChatSidebarSectionResize } from '@core/constant/featureFlags';
+import { useChannelDirectory } from '@core/context/channels';
 import { useUserId } from '@core/context/user';
+import { arrayEquals } from '@core/util/compareUtils';
 import { createScrollTopFade } from '@core/util/createScrollTopFade';
 import { fireAndForget } from '@core/util/fireAndForget';
 import type { ChannelEntity } from '@entity';
@@ -35,6 +37,7 @@ import {
   CHANNEL_SECTION_ROW_HEIGHT,
 } from '../../../constants';
 import { canLabelChannel } from '../../../core/channel-label-eligibility';
+import type { DirectMessageGroup } from '../../../core/teammate-dms';
 import { ChannelsLiveCallsSidebar } from '../../../live-calls-sidebar';
 import { CHANNELS_TOUR } from '../../../tour';
 import type { ChannelSectionKey, ChannelsGroup } from '../../../types';
@@ -43,6 +46,7 @@ import { ChannelOption } from '../ChannelOption';
 import {
   type ChannelRailRow,
   domIdForRow,
+  rowKeyForDirectMessageGroup,
   rowKeyForSection,
   useChannelsRail,
 } from '../ChannelsRailContext';
@@ -50,6 +54,7 @@ import { RailListError, RailListSkeleton } from '../ChannelsRailSection';
 import {
   type ChannelRailSectionRows,
   groupChannelRailSections,
+  keepUnchangedSections,
 } from './build-channel-rail-rows';
 import { ChannelFavoriteRow } from './ChannelFavoriteRow';
 import { ChannelLabelEmptyState, ChannelLabelRow } from './ChannelLabelRows';
@@ -71,6 +76,7 @@ import {
 } from './ChannelSectionMenu';
 import { ResizableRailSection } from './ResizableRailSection';
 import { ExpandedSearchResults } from './SectionSearchResults';
+import { createSectionRowsScroll } from './section-rows-scroll';
 import { useFavoriteReorder } from './useFavoriteReorder';
 import { useSectionReorder } from './useSectionReorder';
 
@@ -188,6 +194,13 @@ function SectionHeading(props: { group: 'favorites' | ChannelsGroup }) {
     props.group === 'favorites' ? undefined : props.group;
   const unreadCount = () => {
     const group = channelGroup();
+    // Grouped, the section counts what its groups list.
+    if (group === 'direct_messages' && rail.directMessagesGrouped()) {
+      return (
+        rail.directMessageGroupUnreadCount('team') +
+        rail.directMessageGroupUnreadCount('external')
+      );
+    }
     return group ? rail.channelActivity.unreadCount(group) : 0;
   };
 
@@ -208,18 +221,62 @@ function SectionHeading(props: { group: 'favorites' | ChannelsGroup }) {
   );
 }
 
+/** A Team or External heading inside the Direct messages section. */
+function DirectMessageGroupHeading(props: {
+  group: DirectMessageGroup;
+  empty: boolean;
+}) {
+  const rail = useChannelsRail();
+  const section = () => `direct_messages:${props.group}` as const;
+  const title = () =>
+    props.group === 'team'
+      ? t('channelSections.teamDirectMessages')
+      : t('channelSections.externalDirectMessages');
+  const key = () => rowKeyForDirectMessageGroup(props.group);
+  const open = () => rail.isDirectMessageGroupOpen(props.group);
+
+  return (
+    <>
+      <ChannelSectionContextMenu section={section()}>
+        <ChannelSectionHeading
+          id={domIdForRow(rail.railId, key())}
+          label={title()}
+          open={open()}
+          focused={rail.list.focus.key() === key()}
+          unreadCount={rail.directMessageGroupUnreadCount(props.group)}
+          onToggle={() => rail.toggleDirectMessageGroup(props.group)}
+        >
+          <ChannelSectionDropdown section={section()} label={title()} />
+        </ChannelSectionHeading>
+      </ChannelSectionContextMenu>
+      <Show when={props.empty && open()}>
+        <ChannelSectionEmptyState>
+          {t('channelSections.emptyTeamDirectMessages')}
+        </ChannelSectionEmptyState>
+      </Show>
+    </>
+  );
+}
+
 function SectionStatus(props: { group: ChannelsGroup }) {
   const rail = useChannelsRail();
+  const directory = useChannelDirectory();
+  // Grouped, Direct messages lists every joined DM; more pages add none.
+  const listsEveryDirectMessage = () =>
+    props.group === 'direct_messages' &&
+    rail.directMessagesGrouped() &&
+    directory.complete();
   const source = () => rail.sources[props.group];
   const hasConversations = () =>
-    rail.list.items
-      .all()
-      .some(
-        (row) =>
-          row.kind === 'conversation' &&
+    rail.list.items.all().some(
+      (row) =>
+        // A Team or External heading speaks for its own group.
+        (row.kind === 'direct-message-group' &&
+          props.group === 'direct_messages') ||
+        (row.kind === 'conversation' &&
           row.group === props.group &&
-          !row.labelId
-      );
+          !row.labelId)
+    );
 
   return (
     <div>
@@ -230,7 +287,7 @@ function SectionStatus(props: { group: ChannelsGroup }) {
         <Match when={source().error()}>
           <RailListError retry={source().refresh} compact />
         </Match>
-        <Match when={source().hasMore()}>
+        <Match when={source().hasMore() && !listsEveryDirectMessage()}>
           <Button
             variant="ghost"
             size="sm"
@@ -263,6 +320,7 @@ function BrowseRow(props: {
         'pl-2':
           props.row.kind === 'favorite' ||
           props.row.kind === 'conversation' ||
+          props.row.kind === 'direct-message-group' ||
           props.row.kind === 'status' ||
           props.row.kind === 'reference-status',
       }}
@@ -273,6 +331,18 @@ function BrowseRow(props: {
         </Match>
         <Match when={props.row.kind === 'status' ? props.row : undefined}>
           {(row) => <SectionStatus group={row().group} />}
+        </Match>
+        <Match
+          when={
+            props.row.kind === 'direct-message-group' ? props.row : undefined
+          }
+        >
+          {(row) => (
+            <DirectMessageGroupHeading
+              group={row().directMessageGroup}
+              empty={row().empty}
+            />
+          )}
         </Match>
         <Match
           when={props.row.kind === 'reference-status' ? props.row : undefined}
@@ -359,14 +429,11 @@ function BrowseSection(props: {
     createSignal<ChannelRailVirtualizerHandle>();
   const size = createElementSize(scrollRoot);
   const [resizing, setResizing] = createSignal(false);
-  const [startMargin, setStartMargin] = createSignal(0);
   const outerScroll = () =>
     !props.resizingEnabled ||
     (props.maxHeight === Number.POSITIVE_INFINITY &&
       rail.sectionPreferences(props.sectionKey).height === undefined &&
       !resizing());
-  const rowsScrollRoot = () =>
-    outerScroll() ? props.outerScrollRoot : scrollRoot();
   const droppable = createDroppable(
     `${props.sectionReorder.scope}:${props.sectionKey}`,
     {
@@ -383,43 +450,25 @@ function BrowseSection(props: {
     props.onReady();
   });
 
-  createEffect(
-    on(
-      [
-        scrollRoot,
-        outerScroll,
-        () => props.layoutVersion,
-        () => props.sectionStart,
-        () => props.sectionOrder,
-        () => size.height,
-      ],
-      () => {
-        if (!outerScroll()) return;
-
-        const frame = requestAnimationFrame(() => {
-          let element: HTMLElement | undefined = scrollRoot();
-          let offset = 0;
-
-          while (element && element !== props.outerScrollRoot) {
-            offset += element.offsetTop;
-            element =
-              element.offsetParent instanceof HTMLElement
-                ? element.offsetParent
-                : undefined;
-          }
-
-          setStartMargin(offset);
-        });
-        onCleanup(() => cancelAnimationFrame(frame));
-      }
-    )
-  );
+  const rowsScroll = createSectionRowsScroll({
+    viewport: scrollRoot,
+    railRoot: () => props.outerScrollRoot,
+    railScroll: outerScroll,
+    moved: () => [
+      props.layoutVersion,
+      props.sectionStart,
+      props.sectionOrder,
+      size.height,
+    ],
+  });
 
   // Stable row IDs preserve in-flight pointer gestures during live updates.
   const rowsById = createMemo(
     () => new Map(props.section.rows.map((row) => [row.id, row]))
   );
-  const rowIds = () => [...rowsById().keys()];
+  const rowIds = createMemo(() => [...rowsById().keys()], [], {
+    equals: arrayEquals,
+  });
   const heading = () => props.section.heading;
   const customLabel = () => {
     const row = heading();
@@ -466,17 +515,21 @@ function BrowseSection(props: {
   };
 
   const [dragState] = useDragDropContext() ?? [];
-  const keepRows = createMemo(() => {
-    const source = dragState?.active.draggable?.data;
-    return props.section.rows.flatMap((row, index) => {
-      if (row.id === rail.list.focus.key()) return [index];
-      if (row.kind === 'conversation' && row.channel.id === source?.channelId)
-        return [index];
-      if (row.kind === 'favorite' && row.id === source?.favoriteKey)
-        return [index];
-      return [];
-    });
-  });
+  const keepRows = createMemo(
+    () => {
+      const source = dragState?.active.draggable?.data;
+      return props.section.rows.flatMap((row, index) => {
+        if (row.id === rail.list.focus.key()) return [index];
+        if (row.kind === 'conversation' && row.channel.id === source?.channelId)
+          return [index];
+        if (row.kind === 'favorite' && row.id === source?.favoriteKey)
+          return [index];
+        return [];
+      });
+    },
+    [],
+    { equals: arrayEquals }
+  );
   // Only the rows on screen have their channels fetched by ID.
   onCleanup(() => {
     rail.reportSectionRange(props.sectionKey, undefined);
@@ -617,8 +670,8 @@ function BrowseSection(props: {
             props.onReady();
           }}
           keys={rowIds()}
-          scrollRoot={rowsScrollRoot()}
-          scrollMargin={outerScroll() ? startMargin() : 0}
+          scrollRoot={rowsScroll.root()}
+          scrollMargin={rowsScroll.margin()}
           scrollPadding={CHANNEL_SECTION_ROW_HEIGHT * 2}
           estimateSize={CHANNEL_SECTION_ROW_HEIGHT}
           keepMounted={keepRows()}
@@ -672,10 +725,19 @@ function ExpandedBrowse() {
   const scrollSize = createElementSize(scrollRoot);
   const stackSize = createElementSize(stackContent);
   const scrollOffsets = new Map<ChannelSectionKey, number>();
-  const sections = createMemo(() =>
-    groupChannelRailSections(rail.list.items.all())
+  const sections = createMemo<
+    ReadonlyMap<ChannelSectionKey, ChannelRailSectionRows>
+  >(
+    (previous) =>
+      keepUnchangedSections(
+        previous,
+        groupChannelRailSections(rail.list.items.all())
+      ),
+    new Map()
   );
-  const keys = createMemo(() => [...sections().keys()]);
+  const keys = createMemo(() => [...sections().keys()], [], {
+    equals: arrayEquals,
+  });
   const rowSections = createMemo(() => {
     const lookup = new Map<string, ChannelSectionKey>();
     for (const [key, section] of sections()) {
@@ -730,15 +792,19 @@ function ExpandedBrowse() {
       scope === `${rail.railId}:favorites`
     );
   };
-  const keepSections = createMemo(() => {
-    if (sidebarDragActive()) return keys().map((_, index) => index);
-    const retained = new Set([
-      rowSections().get(rail.list.focus.key() ?? ''),
-      gestureSection(),
-      pendingScroll()?.section,
-    ]);
-    return keys().flatMap((key, index) => (retained.has(key) ? [index] : []));
-  });
+  const keepSections = createMemo(
+    () => {
+      if (sidebarDragActive()) return keys().map((_, index) => index);
+      const retained = new Set([
+        rowSections().get(rail.list.focus.key() ?? ''),
+        gestureSection(),
+        pendingScroll()?.section,
+      ]);
+      return keys().flatMap((key, index) => (retained.has(key) ? [index] : []));
+    },
+    [],
+    { equals: arrayEquals }
+  );
   let releaseFrame: number | undefined;
   const releaseGesture = () => {
     if (releaseFrame !== undefined) cancelAnimationFrame(releaseFrame);

@@ -27,6 +27,9 @@ pub mod invitation_resolution;
 pub mod invitations;
 #[cfg(feature = "mailbox")]
 pub mod mailbox;
+pub mod markdown_body;
+/// Current, authorized stored bodies for one email message.
+pub mod message_body;
 /// Optimistic message-label batches and provider-write compensation.
 pub mod message_labels;
 /// Synced message and thread reads with their legacy access and pagination policies.
@@ -61,6 +64,9 @@ pub mod message_source;
 /// Provider-neutral mailbox connection entitlements.
 pub mod inbox_entitlement;
 
+/// The token that binds finishing an inbox connect to the browser that consented.
+pub mod inbox_link_completion;
+
 /// Atomic sender changes and retirement of the original draft.
 #[cfg(feature = "mailbox")]
 pub mod draft_transfer;
@@ -72,6 +78,10 @@ pub mod signature_settings;
 /// Backfill-job access, cancellation, and initialization publication.
 #[cfg(feature = "mailbox")]
 pub mod backfill_jobs;
+
+/// CRM contact population on its own queue, one population per mailbox at a time.
+#[cfg(feature = "mailbox")]
+pub mod crm_population;
 
 /// Nightly CRM candidate cleanup and delivery disposition.
 #[cfg(feature = "mailbox")]

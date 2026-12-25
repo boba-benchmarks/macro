@@ -26,7 +26,7 @@ spec:
     metadata:
       annotations:
         checksum/config: 1a6898a961e0789abacb8110313db492de460f1776e9b919af580944c4039a63
-        checksum/provisioning: cb7264f3af88dc76ea8c0495e0590ffbe10c7a4c170f97e9143ffd5a2ee57c8e
+        checksum/provisioning: 9fdf14653b56578de92aa1d6fbe1dcaf60d409207cabdb67225d476b7f8421a8
         checksum/sc-dashboard-provider-config: e70bf6a851099d385178a76de9757bb0bef8299da6d8443602590e44f05fdf24
         kubectl.kubernetes.io/default-container: grafana
       labels:
@@ -153,11 +153,17 @@ spec:
             - mountPath: /etc/grafana/dashboards/macro-aws
               name: grafana-dashboards-macro-aws
               readOnly: true
+            - mountPath: /etc/grafana/dashboards/macro-builds
+              name: grafana-dashboards-macro-builds
+              readOnly: true
             - mountPath: /etc/grafana/dashboards/macro-ci
               name: grafana-dashboards-macro-ci
               readOnly: true
             - mountPath: /etc/grafana/dashboards/macro-computers-fleet
               name: grafana-dashboards-macro-computers-fleet
+              readOnly: true
+            - mountPath: /etc/grafana/dashboards/macro-connector
+              name: grafana-dashboards-macro-connector
               readOnly: true
             - mountPath: /etc/grafana/dashboards/macro-dd-agent-harness-runtimes
               name: grafana-dashboards-macro-dd-agent-harness-runtimes
@@ -228,6 +234,9 @@ spec:
             - mountPath: /etc/grafana/dashboards/macro-slo
               name: grafana-dashboards-macro-slo
               readOnly: true
+            - mountPath: /etc/grafana/dashboards/macro-telemetry-limits
+              name: grafana-dashboards-macro-telemetry-limits
+              readOnly: true
             - mountPath: /etc/grafana/provisioning/datasources
               name: grafana-datasources
               readOnly: true
@@ -294,11 +303,17 @@ spec:
             name: grafana-dashboards-macro-aws
           name: grafana-dashboards-macro-aws
         - configMap:
+            name: grafana-dashboards-macro-builds
+          name: grafana-dashboards-macro-builds
+        - configMap:
             name: grafana-dashboards-macro-ci
           name: grafana-dashboards-macro-ci
         - configMap:
             name: grafana-dashboards-macro-computers-fleet
           name: grafana-dashboards-macro-computers-fleet
+        - configMap:
+            name: grafana-dashboards-macro-connector
+          name: grafana-dashboards-macro-connector
         - configMap:
             name: grafana-dashboards-macro-dd-agent-harness-runtimes
           name: grafana-dashboards-macro-dd-agent-harness-runtimes
@@ -368,6 +383,9 @@ spec:
         - configMap:
             name: grafana-dashboards-macro-slo
           name: grafana-dashboards-macro-slo
+        - configMap:
+            name: grafana-dashboards-macro-telemetry-limits
+          name: grafana-dashboards-macro-telemetry-limits
         - configMap:
             name: grafana-datasources
           name: grafana-datasources

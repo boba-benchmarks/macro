@@ -9,10 +9,10 @@
 use agent_session_core::model::AgentSessionId;
 use ai_toolset::actor::ToolActor;
 use async_trait::async_trait;
-use connectors_core::tools::DiscoverConnectorsResponse;
-use connectors_core::tools::DiscoveryRequest;
-use connectors_core::tools::{ConnectMcpServer, ConnectMcpServerResponse};
 use entity_access_core::models::{EditAccessLevel, EntityAccessReceipt};
+use integrations_core::tools::DiscoverConnectorsResponse;
+use integrations_core::tools::DiscoveryRequest;
+use integrations_core::tools::{ConnectMcpServer, ConnectMcpServerResponse};
 use macro_user_id::user_id::MacroUserIdStr;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ mod test;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectedAppKind {
-    /// An app connected through Macro Connect or Pipedream, keyed by its slug.
+    /// An app connected through a hosted source (Pipedream), keyed by its slug.
     App,
     /// A custom MCP server the owner added by URL, keyed by a digest of the URL.
     Custom,

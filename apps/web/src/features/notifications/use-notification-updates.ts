@@ -1,4 +1,5 @@
 import { fireAndForget } from '@core/util/fireAndForget';
+import { accountManagerKeys } from '@queries/account-managers/keys';
 import { calendarKeys } from '@queries/calendar/keys';
 import { queryClient } from '@queries/client';
 import { computerKeys } from '@queries/computers/keys';
@@ -8,6 +9,7 @@ import { messageKeys } from '@queries/messages/keys';
 import { invalidateEntityNotifications } from '@queries/notification/user-notifications';
 import { refreshEmailFollowup } from '@queries/reminders/email-refresh';
 import { teamKeys } from '@queries/team/keys';
+import { invalidateTeam } from '@queries/team/teams';
 import { onCleanup } from 'solid-js';
 import { match, P } from 'ts-pattern';
 import { invalidateAgentAccessStates } from '../passwords/queries/agent-requests';
@@ -150,6 +152,22 @@ export function handleNotificationUpdate(notification: UnifiedNotification) {
         queryKey: scheduledActionKeys.list.queryKey,
       });
     })
+    // Settings → Account Managers, the managed indicator and the agent's
+    // Access row all read the grant this notice is about.
+    .with({ tag: 'account_manager_notice' }, (metadata) => {
+      queryClient.invalidateQueries({
+        queryKey: accountManagerKeys.list.queryKey,
+      });
+      queryClient.invalidateQueries({
+        queryKey: accountManagerKeys.history.queryKey,
+      });
+      queryClient.invalidateQueries({
+        queryKey: accountManagerKeys.grant(metadata.content.grantId).queryKey,
+      });
+      queryClient.invalidateQueries({
+        queryKey: accountManagerKeys.pair._def,
+      });
+    })
     // The computer's row in Runtimes shows its Claude account.
     .with({ tag: 'agent_sign_in_expiry' }, () => {
       queryClient.invalidateQueries({ queryKey: harnessKeys.list.queryKey });
@@ -165,6 +183,9 @@ export function handleNotificationUpdate(notification: UnifiedNotification) {
         ),
         'notifications'
       );
+    })
+    .with({ tag: 'team_member_joined' }, ({ content }) => {
+      fireAndForget(invalidateTeam(content.teamId), 'notifications');
     })
     .with({ tag: 'invite_to_team' }, () => {
       queryClient.invalidateQueries({

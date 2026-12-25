@@ -4,17 +4,20 @@ use axum::{
     http::{HeaderMap, StatusCode, header::USER_AGENT},
     response::{IntoResponse, Response},
 };
+use chrono::Utc;
 use macro_middleware::tracking::ClientIp;
 
 use std::borrow::Cow;
 
 use crate::{
     api::{
-        context::ApiContext, signup_policy::signup_forbidden_response,
+        context::ApiContext, middleware::rate_limit::RATE_LIMIT_ENABLED,
+        signup_policy::signup_forbidden_response,
         webhooks::user::create_user_webhook::revert_unconfirmed_agent,
     },
     generate_password::generate_random_password,
     service::user::email_code_signup::email_code_signup_data,
+    service::user::email_code_signup_ceiling::admit_new_address,
     service::user::signup_meta::SignupClickIds,
 };
 use fusionauth::error::FusionAuthClientError;
@@ -33,10 +36,19 @@ use shared_types::authentication::login::{
             (status = 202, body = SsoRequiredResponse),
             (status = 400, body=String),
             (status = 403, body=String),
+            (status = 429, body=String),
             (status = 500, body=String),
         )
     )]
-#[tracing::instrument(skip(ctx, req, headers, ip_context), fields(email=%req.email, client_ip=%ip_context), err(Debug))]
+#[tracing::instrument(
+    skip(ctx, req, headers, ip_context),
+    fields(
+        client_ip = %ip_context,
+        fusionauth_user_id = tracing::field::Empty,
+        created_user = tracing::field::Empty,
+    ),
+    err(Debug)
+)]
 pub async fn handler(
     State(ctx): State<ApiContext>,
     headers: HeaderMap,
@@ -46,7 +58,7 @@ pub async fn handler(
     tracing::info!("passwordless_login_request");
 
     if !email_validator::is_valid_email(&req.email) {
-        tracing::error!(email=%req.email, "invalid email");
+        tracing::error!("invalid email");
         return Err((StatusCode::BAD_REQUEST, "invalid email").into_response());
     }
 
@@ -81,7 +93,7 @@ pub async fn handler(
     )
     .await
     .map_err(|e| {
-        tracing::error!(error=?e, email=%lowercase_email, "unable to get blocked email");
+        tracing::error!(error=?e, "unable to get blocked email");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "unable to get blocked email",
@@ -90,7 +102,7 @@ pub async fn handler(
     })?;
 
     if !blocked_email.is_empty() {
-        tracing::warn!(email=%lowercase_email, "email is blocked");
+        tracing::warn!("email is blocked");
         return Err((StatusCode::FORBIDDEN, "unable to login").into_response());
     }
 
@@ -98,7 +110,10 @@ pub async fn handler(
     // We may have a user that has linked an email but they don't have a FusionAuth user to handle
     // sending the passwordless login.
     match ctx.auth_client.get_user_id_by_email(&lowercase_email).await {
-        Ok(_) => {
+        Ok(fusionauth_user_id) => {
+            let span = tracing::Span::current();
+            span.record("fusionauth_user_id", fusionauth_user_id.as_str());
+            span.record("created_user", false);
             if !req.is_agent {
                 revert_unconfirmed_agent(
                     &ctx,
@@ -110,13 +125,25 @@ pub async fn handler(
         }
         Err(e) => match e {
             FusionAuthClientError::UserDoesNotExist => {
-                tracing::trace!(email=%lowercase_email, "user does not exist, we need to create user");
+                tracing::trace!("user does not exist, we need to create user");
                 ctx.signup_policy
                         .authorize_public_email(&lowercase_email)
                         .map_err(|denial| {
                             tracing::warn!(error=?denial, "signup policy denied passwordless user creation");
                             signup_forbidden_response()
                         })?;
+
+                // Every request that gets this far would make an account, and
+                // per-address and per-IP limits see each one once: count them
+                // across the service and refuse new addresses while they run
+                // far above normal sign-up traffic.
+                if RATE_LIMIT_ENABLED
+                    && admit_new_address(ctx.macro_cache_client.as_ref(), Utc::now())
+                        .await
+                        .is_refused()
+                {
+                    return Err(email_code_signup_paused_response());
+                }
 
                 let mut signup_data = email_code_signup_data(req.is_agent);
                 SignupClickIds::from_parts(
@@ -139,14 +166,17 @@ pub async fn handler(
                     )
                     .await
                     .map_err(|e| {
-                        tracing::error!(error=?e, email=%lowercase_email, "unable to create user");
+                        tracing::error!(error=?e, "unable to create user");
                         (StatusCode::INTERNAL_SERVER_ERROR, "unable to create user").into_response()
                     })?;
 
-                tracing::trace!(fusionauth_user_id, "created new fusionauth user");
+                let span = tracing::Span::current();
+                span.record("fusionauth_user_id", fusionauth_user_id.as_str());
+                span.record("created_user", true);
+                tracing::trace!("created new fusionauth user");
             }
             _ => {
-                tracing::error!(error=?e, email=%lowercase_email, "unable to get user id");
+                tracing::error!(error=?e, "unable to get user id");
                 return Err((StatusCode::INTERNAL_SERVER_ERROR).into_response());
             }
         },
@@ -175,8 +205,9 @@ pub async fn handler(
     // Save the passwordless login code to the users email to tie the code to an account
     ctx.macro_cache_client
         .set_passwordless_login_code(&lowercase_email, &code)
-        .await.map_err(|e| {
-            tracing::error!(error=?e, email=%lowercase_email, "unable to set passwordless login code");
+        .await
+        .map_err(|e| {
+            tracing::error!(error=?e, "unable to set passwordless login code");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "unable to set passwordless login code",
@@ -204,6 +235,14 @@ pub async fn handler(
     };
 
     Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// What a new address is told while the email-code signup ceiling is
+/// reached. Plain text: the web app shows the body as the error.
+const EMAIL_CODE_SIGNUP_PAUSED: &str = "We can't create new accounts by email code right now. Please try again later, or continue with Google.";
+
+fn email_code_signup_paused_response() -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, EMAIL_CODE_SIGNUP_PAUSED).into_response()
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {

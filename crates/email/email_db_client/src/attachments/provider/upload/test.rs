@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Result;
 use macro_db_migrator::MACRO_DB_MIGRATIONS;
-use sqlx::{Pool, Postgres};
+use sqlx::{Connection, Pool, Postgres};
 
 async fn remove_message_labels(pool: &Pool<Postgres>, message_id: Uuid) -> Result<()> {
     sqlx::query!(
@@ -557,6 +557,341 @@ async fn insertable_attachments_condition_5_repeated_invocation_does_not_reclaim
     assert_eq!(first_res.len(), 1);
     assert!(second_res.is_empty());
 
+    Ok(())
+}
+
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(
+        path = "../../../../fixtures",
+        scripts("fetch_insertable_attachments_for_new_email")
+    )
+)]
+async fn condition_five_timeout_rolls_back_the_claim_and_pool_settings(
+    pool: Pool<Postgres>,
+) -> Result<()> {
+    let worker = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone().options([
+            ("plan_cache_mode", "force_generic_plan"),
+            ("statement_timeout", "15s"),
+        ]))
+        .await?;
+    // Wait after the qualifying row was updated. The server's real statement
+    // timeout must undo that update and restore the worker's session settings.
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_after_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF current_setting('plan_cache_mode') <> 'force_generic_plan'
+                 OR current_setting('statement_timeout') <> '10s' THEN
+                 RAISE EXCEPTION 'unexpected claim settings';
+             END IF;
+             PERFORM pg_advisory_xact_lock(9418, 1);
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER wait_after_claim AFTER UPDATE OF upload_claimed_at ON email_attachments
+         FOR EACH ROW EXECUTE FUNCTION wait_after_claim()",
+    )
+    .execute(&pool)
+    .await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query!("SELECT pg_advisory_xact_lock(9418, 1) AS lock")
+        .execute(&mut *blocker)
+        .await?;
+
+    let link = Uuid::parse_str("00000000-0000-0000-0000-00000000001a")?;
+    let attachment = Uuid::parse_str("00000000-0000-0000-0000-0000004a0401")?;
+    let error = new_email_document_atts(&worker, link, "target-msg-401")
+        .await
+        .unwrap_err();
+    let sqlstate = error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|error| error.as_database_error()?.code());
+    assert_eq!(sqlstate.as_deref(), Some("57014"), "{error}");
+    assert!(!attachment_is_claimed(&pool, attachment).await?);
+    blocker.rollback().await?;
+
+    assert_eq!(
+        new_email_document_atts(&worker, link, "target-msg-401")
+            .await?
+            .len(),
+        1
+    );
+    let settings = sqlx::query!(
+        "SELECT current_setting('plan_cache_mode') AS \"plan!\", current_setting('statement_timeout') AS \"timeout!\""
+    )
+    .fetch_one(&worker)
+    .await?;
+    assert_eq!(settings.plan, "force_generic_plan");
+    assert_eq!(settings.timeout, "15s");
+    Ok(())
+}
+
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(
+        path = "../../../../fixtures",
+        scripts("fetch_insertable_attachments_for_new_email")
+    )
+)]
+async fn concurrent_workers_return_each_attachment_claim_once(pool: Pool<Postgres>) -> Result<()> {
+    // Pause both UPDATE statements after they have snapshots but before either
+    // can lock a row. Each worker signals its arrival by releasing its own lock.
+    sqlx::raw_sql(
+        "CREATE FUNCTION meet_other_worker() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF current_setting('claim_test.skip_first') = 'on' THEN
+                PERFORM set_config('claim_test.skip_first', 'off', false);
+            ELSE
+                PERFORM pg_advisory_unlock(9419, current_setting('claim_test.worker')::int);
+                PERFORM pg_advisory_xact_lock_shared(9419, 0);
+            END IF;
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER meet_other_worker BEFORE UPDATE OF upload_claimed_at ON email_attachments
+        FOR EACH STATEMENT EXECUTE FUNCTION meet_other_worker()",
+    )
+    .execute(&pool)
+    .await?;
+    let link = Uuid::parse_str("00000000-0000-0000-0000-00000000001a")?;
+    sqlx::raw_sql(
+        "UPDATE email_attachments SET mime_type='image/png', filename='claim.png'
+        WHERE provider_attachment_id='provider-att-601'",
+    )
+    .execute(&pool)
+    .await?;
+    for (provider, skip_first, media) in [
+        ("target-msg-101", "off", false),
+        ("target-msg-401", "on", false),
+        ("target-msg-601", "off", true),
+    ] {
+        let mut gate = pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '5s'; SELECT pg_advisory_xact_lock(9419, 0)")
+            .execute(&mut *gate)
+            .await?;
+        let mut workers = Vec::new();
+        for slot in ["1", "2"] {
+            let worker = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(pool.connect_options().as_ref().clone().options([
+                    ("claim_test.worker", slot),
+                    ("claim_test.skip_first", skip_first),
+                ]))
+                .await?;
+            sqlx::raw_sql(
+                "SELECT pg_advisory_lock(9419, current_setting('claim_test.worker')::int)",
+            )
+            .execute(&worker)
+            .await?;
+            workers.push(worker);
+        }
+        let claim = |slot: usize| {
+            let worker = &workers[slot];
+            async move {
+                if media {
+                    new_email_media_atts(worker, link, provider).await
+                } else {
+                    new_email_document_atts(worker, link, provider).await
+                }
+            }
+        };
+        let (first, second, opened) = tokio::join!(claim(0), claim(1), async {
+            sqlx::raw_sql(
+                "SELECT pg_advisory_xact_lock(9419, 1); SELECT pg_advisory_xact_lock(9419, 2)",
+            )
+            .execute(&mut *gate)
+            .await?;
+            gate.commit().await
+        });
+        opened?;
+        assert_eq!(first?.len() + second?.len(), 1, "{provider}");
+    }
+    Ok(())
+}
+
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(
+        path = "../../../../fixtures",
+        scripts("fetch_insertable_attachments_for_new_email")
+    )
+)]
+async fn condition_five_checks_all_history_for_a_recipient_only_participant(
+    pool: Pool<Postgres>,
+) -> Result<()> {
+    // The sender never qualifies. Only a Bcc participant in a different thread
+    // message was contacted, beyond the first several prefixes on both sides.
+    sqlx::raw_sql("UPDATE email_messages SET from_contact_id = NULL WHERE provider_id='target-msg-401';
+        INSERT INTO email_messages(id, thread_id, link_id, provider_id)
+        SELECT '00000000-0000-0000-0000-0000000e0402', thread_id, link_id, 'other-thread-message'
+        FROM email_messages WHERE provider_id='target-msg-401';
+        INSERT INTO email_message_recipients(message_id,contact_id,recipient_type)
+        VALUES ('00000000-0000-0000-0000-0000000e0402','00000000-0000-0000-0000-0000000c0003','BCC');
+        INSERT INTO email_messages(id, thread_id, link_id, provider_id, is_sent)
+        SELECT ('00000000-0000-0000-0000-' || lpad(to_hex(n),12,'0'))::uuid, m.thread_id, m.link_id, 'history-'||n,n%2=0
+        FROM email_messages m CROSS JOIN generate_series(4096,4607) n WHERE m.provider_id='provider-msg-501';
+        INSERT INTO email_message_recipients(message_id,contact_id,recipient_type)
+        SELECT id, '00000000-0000-0000-0000-0000000c0003', 'CC' FROM email_messages
+        WHERE provider_id LIKE 'history-%' AND NOT is_sent;
+        -- Move the only match after the filler in heap order as well as key order.
+        UPDATE email_messages SET is_sent=false WHERE provider_id='provider-msg-501';
+        INSERT INTO email_messages(id,thread_id,link_id,provider_id,is_sent)
+        SELECT 'ffffffff-ffff-ffff-ffff-fffffffffff1', thread_id, link_id, 'late-match', true
+        FROM email_messages WHERE provider_id='provider-msg-501';
+        INSERT INTO email_message_recipients(message_id,contact_id,recipient_type)
+        VALUES ('ffffffff-ffff-ffff-ffff-fffffffffff1','00000000-0000-0000-0000-0000000c0003','BCC');")
+        .execute(&pool).await?;
+    let link = Uuid::parse_str("00000000-0000-0000-0000-00000000001a")?;
+    let files = new_email_document_atts(&pool, link, "target-msg-401").await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].metadata.email_provider_id, "target-msg-401");
+
+    // The same late match must qualify when the sent mailbox is the smaller side.
+    release_upload_claim(&pool, files[0].metadata.attachment_db_id).await?;
+    sqlx::raw_sql("UPDATE email_messages SET is_sent=false WHERE provider_id LIKE 'history-%'")
+        .execute(&pool)
+        .await?;
+    let files = new_email_document_atts(&pool, link, "target-msg-401").await?;
+    assert_eq!(files.len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(
+        path = "../../../../fixtures",
+        scripts(
+            "fetch_insertable_attachments_for_new_email",
+            "attachment_history_both_large"
+        )
+    )
+)]
+async fn both_large_histories_use_the_single_column_recipient_index_without_sorting(
+    pool: Pool<Postgres>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql("SET LOCAL work_mem='64kB'; SET LOCAL statement_timeout='10s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(&format!(
+        "PREPARE attachment_history(text, uuid) AS {}",
+        document_history_claim_sql()
+    ))
+    .execute(&mut *tx)
+    .await?;
+    assert_history_plan(&mut tx, 0, None).await?;
+
+    // Make the ninth recipient entry a sent message, leaving both histories large.
+    sqlx::raw_sql("UPDATE email_messages SET is_sent=true WHERE id=(
+        SELECT message_id FROM email_message_recipients
+        WHERE contact_id='00000000-0000-0000-0000-0000000c0003' ORDER BY message_id OFFSET 8 LIMIT 1)")
+        .execute(&mut *tx).await?;
+    assert_history_plan(&mut tx, 1, Some(32)).await?;
+
+    // Keep two sent messages while doubling a disjoint contact history. Each
+    // sizing probe needs at most 33 entries, followed by two recipient PK lookups.
+    sqlx::raw_sql("UPDATE email_messages SET is_sent=provider_id IN ('layout-history-8193','layout-history-8194')
+        WHERE link_id='00000000-0000-0000-0000-00000000001a'; ANALYZE email_messages")
+        .execute(&mut *tx).await?;
+    assert_history_plan(&mut tx, 0, Some(128)).await?;
+    sqlx::raw_sql(
+        "INSERT INTO email_message_recipients(message_id,contact_id,recipient_type)
+        SELECT message_id, contact_id, 'BCC' FROM email_message_recipients
+        WHERE contact_id='00000000-0000-0000-0000-0000000c0003'; ANALYZE email_message_recipients",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert_history_plan(&mut tx, 0, Some(128)).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn assert_history_plan(
+    connection: &mut sqlx::PgConnection,
+    expected_claims: u64,
+    max_recipient_rows: Option<u64>,
+) -> Result<()> {
+    for mode in [
+        "SET LOCAL plan_cache_mode=force_generic_plan",
+        "SET LOCAL plan_cache_mode=force_custom_plan",
+    ] {
+        // EXPLAIN ANALYZE executes the claim. Give each mode the same input row.
+        let mut probe = connection.begin().await?;
+        sqlx::raw_sql(mode).execute(&mut *probe).await?;
+        let plan: serde_json::Value = sqlx::raw_sql(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            EXECUTE attachment_history('target-msg-401', '00000000-0000-0000-0000-00000000001a')",
+        )
+        .fetch_one(&mut *probe)
+        .await?
+        .try_get(0)?;
+        probe.rollback().await?;
+        let root = &plan[0]["Plan"];
+        assert_eq!(
+            root["Actual Rows"].as_u64(),
+            Some(expected_claims),
+            "{mode}"
+        );
+        assert_eq!(root["Temp Written Blocks"].as_u64(), Some(0), "{mode}");
+        let mut recipient_rows = 0;
+        let mut message_lookups = 0;
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            if node["Actual Loops"].as_u64() == Some(0) {
+                continue;
+            }
+            if node["Index Name"] == "email_messages_pkey" {
+                message_lookups += node["Actual Loops"].as_u64().unwrap();
+            }
+            if node["Relation Name"] == "email_message_recipients" {
+                assert_ne!(
+                    node["Node Type"], "Seq Scan",
+                    "{mode}: unindexed recipient scan"
+                );
+            }
+            if node["Relation Name"] == "email_message_recipients"
+                || node["Index Name"] == "idx_email_message_recipients_contact_id"
+                || node["Index Name"] == "email_message_recipients_pkey"
+            {
+                let rows = node["Actual Rows"].as_u64().unwrap()
+                    + node["Rows Removed by Filter"].as_u64().unwrap_or(0);
+                recipient_rows += rows * node["Actual Loops"].as_u64().unwrap();
+            }
+            // Reading the primary key in message order with only a contact
+            // predicate walks unrelated messages, even when EXPLAIN says Index Cond.
+            if node["Index Name"] == "email_message_recipients_pkey" {
+                assert!(
+                    node["Index Cond"]
+                        .as_str()
+                        .is_some_and(|cond| cond.contains("message_id =")),
+                    "{mode}: recipient primary-key scan without a message key: {node}"
+                );
+            }
+            if let Some(keys) = node["Sort Key"].as_array() {
+                assert!(
+                    !keys
+                        .iter()
+                        .any(|key| key.as_str().is_some_and(|key| key.ends_with(".message_id"))),
+                    "{mode}: sorted recipient history: {keys:?}"
+                );
+            }
+            if let Some(children) = node["Plans"].as_array() {
+                nodes.extend(children);
+            }
+        }
+        if expected_claims == 1 {
+            assert!(
+                message_lookups <= 32,
+                "{mode}: {message_lookups} message lookups for an early match"
+            );
+        }
+        if let Some(limit) = max_recipient_rows {
+            assert!(
+                recipient_rows <= limit,
+                "{mode}: visited {recipient_rows} recipients"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1464,6 +1799,85 @@ async fn mailbox_backfill_skips_draft_attachments(pool: Pool<Postgres>) -> Resul
             .collect::<Vec<_>>(),
         [Some("received_doc.pdf")]
     );
+
+    Ok(())
+}
+
+const CLAIM_TEST_LINK: &str = "00000000-0000-0000-0000-000000000c01";
+const CLAIMABLE_DOC: &str = "00000000-0000-0000-0000-00000c1a0101";
+const CLAIMABLE_DOC_2: &str = "00000000-0000-0000-0000-00000c1a0102";
+
+async fn mark_import_deleted(pool: &Pool<Postgres>, attachment_id: Uuid) -> Result<()> {
+    sqlx::query!(
+        "UPDATE email_attachments SET import_deleted_at = now() WHERE id = $1",
+        attachment_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A person deleted the document imported from the attachment: no automatic
+/// import takes the attachment again, even with its claim released.
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(path = "../../../../fixtures", scripts("upload_claim_tests"))
+)]
+async fn an_attachment_whose_import_was_deleted_is_never_claimed_again(
+    pool: Pool<Postgres>,
+) -> Result<()> {
+    let deleted = Uuid::parse_str(CLAIMABLE_DOC)?;
+    mark_import_deleted(&pool, deleted).await?;
+
+    let claimed = new_email_document_atts(
+        &pool,
+        Uuid::parse_str(CLAIM_TEST_LINK)?,
+        "claim-test-doc-msg",
+    )
+    .await?;
+
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|c| c.metadata.attachment_db_id)
+            .collect::<Vec<_>>(),
+        [Uuid::parse_str(CLAIMABLE_DOC_2)?]
+    );
+    assert!(!attachment_is_claimed(&pool, deleted).await?);
+
+    let thread = Uuid::parse_str("00000000-0000-0000-0000-00000000c101")?;
+    let backfill = thread_document_atts_for_backfill(&pool, thread).await?;
+    assert_eq!(
+        backfill
+            .iter()
+            .map(|a| a.attachment_db_id)
+            .collect::<Vec<_>>(),
+        [Uuid::parse_str(CLAIMABLE_DOC_2)?]
+    );
+
+    Ok(())
+}
+
+/// A deleted import keeps the claim of its finished import and has no file,
+/// which must not read as an upload still in progress.
+#[sqlx::test(
+    migrator = "MACRO_DB_MIGRATIONS",
+    fixtures(path = "../../../../fixtures", scripts("upload_claim_tests"))
+)]
+async fn a_deleted_import_is_not_a_pending_upload(pool: Pool<Postgres>) -> Result<()> {
+    let message_id = Uuid::parse_str("00000000-0000-0000-0000-0000000ec101")?;
+    sqlx::query!(
+        "UPDATE email_attachments SET upload_claimed_at = now() - interval '1 hour'
+         WHERE message_id = $1",
+        message_id
+    )
+    .execute(&pool)
+    .await?;
+    for attachment in [CLAIMABLE_DOC, CLAIMABLE_DOC_2] {
+        mark_import_deleted(&pool, Uuid::parse_str(attachment)?).await?;
+    }
+
+    assert_eq!(oldest_pending_upload_claim(&pool, message_id).await?, None);
 
     Ok(())
 }

@@ -1,6 +1,16 @@
-import type { Connector, ConnectorStatus } from '@queries/connectors';
+import type {
+  Connector,
+  ConnectorSource,
+  ConnectorStatus,
+  ServerAuth,
+} from '@queries/connectors';
 import { Result } from 'neverthrow';
 import { match } from 'ts-pattern';
+import {
+  type ConnectionNotice,
+  connectionNotices,
+  mustReconnect,
+} from './notices';
 
 export type CapabilityStatus =
   | 'connected'
@@ -21,10 +31,26 @@ export type Capability = {
   /** The connection's display name. */
   account: string;
   status: CapabilityStatus;
+  /** What the connection provides: MCP tools, the app's REST API. */
+  surfaces: { mcp: boolean; api: boolean };
   /** Its connector key, `app/{provider}`. */
   key: string;
   /** Whether Macro can import from the app through this connection. */
   importAvailable: boolean;
+  /**
+   * A call was refused for access the connection's grant lacks: connecting
+   * again grants it (a step-up into the same grant). It stays usable.
+   */
+  needsMoreAccess: boolean;
+  /** What the catalog says about the connection; empty when nothing. */
+  notices: ConnectionNotice[];
+  /**
+   * Whether connecting the app again goes anywhere, as the server says:
+   * false when no source can make a new connection to it.
+   */
+  connectable: boolean;
+  /** Who serves the connection, as the server says. */
+  source: ConnectorSource;
 };
 
 /** A held connector without a featured row of its own. */
@@ -38,6 +64,14 @@ export type Leftover =
       /** Its address, shortened for display. */
       subtitle: string;
       status: CapabilityStatus;
+      /** As on a {@link Capability}. */
+      notices: ConnectionNotice[];
+      /** Who serves the connection, as the server says. */
+      source: ConnectorSource;
+      /** The server's host, which handles a direct connection. */
+      host: string;
+      /** Non-secret authentication metadata (OAuth vs API key). */
+      auth?: ServerAuth;
     }
   | {
       /** A catalog app. */
@@ -48,6 +82,16 @@ export type Leftover =
       appSlug: string;
       status: CapabilityStatus;
       importAvailable: boolean;
+      /** As on a {@link Capability}. */
+      needsMoreAccess: boolean;
+      /** What the connection provides: MCP tools, the app's REST API. */
+      surfaces: { mcp: boolean; api: boolean };
+      /** Whether connecting the app again goes anywhere, as the server says. */
+      connectable: boolean;
+      /** As on a {@link Capability}. */
+      notices: ConnectionNotice[];
+      /** Who serves the connection, as the server says. */
+      source: ConnectorSource;
     };
 
 export type ConnectionsModel = {
@@ -79,7 +123,7 @@ export const CURATED_AI: Record<
   },
 };
 
-function isCurated(slug: string): slug is CuratedAiProvider {
+export function isCuratedAi(slug: string): slug is CuratedAiProvider {
   return slug in CURATED_AI;
 }
 
@@ -93,10 +137,29 @@ function capabilityStatus(status: ConnectorStatus): CapabilityStatus {
     .exhaustive(() => 'not-connected' as const);
 }
 
+/**
+ * A held connection the catalog says must be connected again needs action,
+ * whatever the server's status; otherwise the server's status.
+ */
+function heldStatus(
+  status: ConnectorStatus,
+  notices: readonly ConnectionNotice[]
+): CapabilityStatus {
+  const shown = capabilityStatus(status);
+  return shown !== 'not-connected' && mustReconnect(notices)
+    ? 'action-required'
+    : shown;
+}
+
 const parseUrl = Result.fromThrowable(
   (url: string) => new URL(url),
   () => ({ kind: 'invalid-url' as const })
 );
+
+function urlHost(url: string): string {
+  const parsed = parseUrl(url);
+  return parsed.isErr() ? url : parsed.value.host;
+}
 
 function urlPreview(url: string): string {
   const parsed = parseUrl(url);
@@ -116,7 +179,8 @@ export function toConnectionsModel(
   const capabilities: Capability[] = [];
   const leftovers: Leftover[] = [];
   for (const connector of connectors) {
-    const status = capabilityStatus(connector.status);
+    const notices = connectionNotices(connector);
+    const status = heldStatus(connector.status, notices);
     match(connector.target)
       .with({ type: 'server' }, (target) =>
         leftovers.push({
@@ -126,10 +190,14 @@ export function toConnectionsModel(
           title: connector.name,
           subtitle: urlPreview(target.url),
           status,
+          notices,
+          source: connector.source,
+          host: urlHost(target.url),
+          auth: connector.auth ?? undefined,
         })
       )
       .with({ type: 'app' }, (target) => {
-        if (isCurated(target.slug)) {
+        if (isCuratedAi(target.slug)) {
           capabilities.push({
             id: `${target.slug}-ai`,
             provider: target.slug,
@@ -139,6 +207,11 @@ export function toConnectionsModel(
             status,
             key: connector.key,
             importAvailable: connector.importAvailable,
+            needsMoreAccess: connector.needsMoreAccess ?? false,
+            surfaces: { mcp: connector.mcp, api: connector.api },
+            notices,
+            connectable: connector.connectable,
+            source: connector.source,
           });
           return;
         }
@@ -150,6 +223,11 @@ export function toConnectionsModel(
           appSlug: target.slug,
           status,
           importAvailable: connector.importAvailable,
+          needsMoreAccess: connector.needsMoreAccess ?? false,
+          surfaces: { mcp: connector.mcp, api: connector.api },
+          connectable: connector.connectable,
+          notices,
+          source: connector.source,
         });
       })
       .exhaustive();

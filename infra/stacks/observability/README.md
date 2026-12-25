@@ -142,7 +142,7 @@ it had open, which carry only `step` and `outcome`.
 
 | `event` | Fields |
 | --- | --- |
-| every line | `run_id`, `kind` (`up`, `rebuild`, `stop`, `restart_frontend`, `stack_up`, `stack_update`, `build_services`), `detached`, `instance` (hashed unless `default`), `instance_kind` (both absent for `build_services`), `host` (hashed), `host_name` (the readable machine name, only from machines with `services = true` or a `machine` setting), `machine` (`host_name`, else `host`: group machines by this), `platform`, `cpus`, `memory_gb`, `cpu_model`, `worktree` (hashed), `git_sha`, `branch` (hashed unless `main`) |
+| every line | `run_id`, `kind` (`up`, `rebuild`, `stop`, `restart_frontend`, `stack_up`, `stack_update`, `build_services`), `detached`, `instance` (hashed unless `default`), `instance_kind` (both absent for `build_services`), `host` (hashed), `host_name` (the readable machine name, only from machines with `services = true` or a `machine` setting), `machine` (`host_name`, else `host`: group machines by this), `platform`, `cpus`, `memory_gb`, `cpu_model`, `worktree` (hashed), `git_sha`, `branch` (hashed unless `main`), `upstream_trace_id` (the caller's trace, e.g. the `mj` span of the recipe that ran it; only when `TRACEPARENT` is set) |
 | `run` | `seconds` (for `up`: first step to a backend answering through the proxy with Vite started), `outcome` (`success`, `failure`, `interrupted`), `failed_step`, `mode`, `start` (`fresh`, `resume`), `vite`, `static_frontend`, `steps`, `bring_up` (`<start>/<run_id>/<machine>`, on bring-ups that got ready: the dashboard's run pickers list it) |
 | `step` | `step`, `seconds`, `outcome`, `offset_in_run` (seconds from the run's start to the step's), `lane` (`main` for the bring-up's own thread, whose top-level steps add up to its time to ready, or a background lane: `frontend`, `fusionauth`, `localstack`), `parent_step` (the step it ran inside, if any), plus the run's `mode` and `start` |
 | `build` | `step`, `seconds`, `outcome`, `units_compiled`, `workspace_units_compiled`, `sccache_requests`, `sccache_hits`, `sccache_misses` (server-wide during the build) |
@@ -863,6 +863,15 @@ instead. The host's image does not read this directory (`NOT_IMAGE_INPUTS` in
 Deploy Observability run; it ships with the cluster's rendered manifests (the
 cluster's README).
 
+The connector service (Macro Connect, in its own AWS account) has its own
+folder, `Connect`: "Connect / Home" (`/d/connect-home`) routes to "Connect /
+Metrics" (`/d/connect-metrics`; `/d/connector` stays a copy of it), "Connect /
+Logs" (`/d/connect-logs`) and "Connect / Traces" (`/d/connect-traces`). The
+metrics dashboard and the rule group, "Connector", are in `connector.nix`,
+which also lists how its OTel instruments are named in Mimir and which of
+Connect's Datadog monitors its `dd-` rules port; the others are in
+`connect.nix`.
+
 Nix provisions the `Macro` dashboard folder, a dev telemetry dashboard, and a
 CloudWatch database/Lambda dashboard. CloudWatch reads native metrics in Virginia;
 it does not replicate their history to Ohio, so these panels depend on Virginia
@@ -1030,7 +1039,8 @@ contact point's alerts with 401 and Grafana shows it as failing.
 
 ### Escalation
 
-Both policies have one step, webhook `http://127.0.0.1:8090/goalert`. The
+Both policies have one step, a webhook to `goalert-bot` (the relay at
+`http://127.0.0.1:8090/goalert` stays allowed as a fallback). The
 channel sees every new alert, acknowledgement and close. `Macro prod` repeats
 its step 5 times every 60 minutes, so an unacknowledged page is posted again
 hourly; `Macro notify` posts once, so warnings stay quiet after their first
@@ -1043,6 +1053,12 @@ post.
 - Acknowledge an alert to stop its escalation, close it when handled; Grafana
   closes it on recovery. To silence a whole service for a while, use its
   maintenance mode.
+- Message bundles are off (`General.DisableMessageBundles` in `goalert.nix`):
+  each alert posts on its own and its acknowledgement and close thread under
+  it, with no "N alerts on Notify" count posts.
+- GoAlert's Grafana handler keeps only the first 10 alerts of a notification,
+  so Grafana's GoAlert routes send one alert per notification (`group_by =
+  [ "..." ]` in `alerting.nix`); a dropped resolve leaves the alert open for good.
 
 ### Recovery
 

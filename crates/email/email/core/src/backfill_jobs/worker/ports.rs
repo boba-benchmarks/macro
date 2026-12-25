@@ -81,6 +81,21 @@ pub trait BackfillRepository:
         owner: &str,
         email: &str,
     ) -> impl Future<Output = Result<Option<Link>, Self::Err>> + Send;
+    /// Read every link owned by `owner` (primary and secondary) for team teardown.
+    fn link_ids_for_owner(
+        &self,
+        owner: &str,
+        primary_email: &str,
+    ) -> impl Future<Output = Result<Vec<Uuid>, Self::Err>> + Send {
+        async move {
+            Ok(self
+                .link_by_email(owner, primary_email)
+                .await?
+                .into_iter()
+                .map(|link| link.id)
+                .collect())
+        }
+    }
     /// Read the attachment's existing document mapping.
     fn attachment_document(
         &self,
@@ -163,6 +178,24 @@ pub trait BackfillQueue: ThreadReindexQueue {
         seconds: i32,
         deferrals: u32,
     ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+    /// Ask for CRM populations of a mailbox's correspondents.
+    fn request_crm_population(
+        &self,
+        link_id: Uuid,
+        contacts: Vec<PopulateCrmContactPayload>,
+    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+    /// Send best-effort postcommit contacts without a pending claim, so other
+    /// producers cannot be absorbed into a send this caller cannot retry.
+    fn enqueue_crm_contacts(
+        &self,
+        link_id: Uuid,
+        contacts: Vec<PopulateCrmContactPayload>,
+    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+    /// Queue one page of a mailbox's durable CRM email history.
+    fn enqueue_crm_policy_page(
+        &self,
+        page: email_types::service::backfill::PopulateCrmPolicyPayload,
+    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
 }
 
 /// Attachment facts preserve the original error for the domain's classification.
@@ -191,8 +224,6 @@ pub trait BackfillWritePermit: Send {
 pub trait BackfillEffects:
     BackfillImportEffects + BackfillLifecycleEffects + MacroEventBroker + Send + Sync + 'static
 {
-    /// CRM write admission lease.
-    type Permit: BackfillWritePermit;
     /// Drop job progress after a terminal job is observed.
     fn delete_job_progress(&self, job: Uuid) -> impl Future<Output = ()> + Send;
     /// Drop per-thread progress after a terminal message is observed.
@@ -210,18 +241,21 @@ pub trait BackfillEffects:
         link: &Link,
         recipients: Vec<MacroUserIdStr<'static>>,
     ) -> impl Future<Output = Result<(), rootcause::Report>> + Send;
-    /// One of a team's CRM population slots if one is free now, without
-    /// waiting.
-    fn acquire_crm(
-        &self,
-        team: Uuid,
-    ) -> impl Future<Output = Result<Option<Self::Permit>, anyhow::Error>> + Send;
     /// Publish a failed-job refresh, best effort.
     fn notify_failed(&self, link: &Link) -> impl Future<Output = ()> + Send;
 }
 
 /// CRM's existing domain operations, with their original errors.
 pub trait BackfillCrm: Send + Sync + 'static {
+    /// Rebuild lost live-mail hints from current eligible history before
+    /// population. Historical requests retain their own authority path.
+    fn populate_contact_without_hints(
+        &self,
+        team: &Uuid,
+        link: &Link,
+        contact: &PopulateCrmContactPayload,
+    ) -> impl Future<Output = Result<(), CrmError>> + Send;
+
     /// Reauthorize and prepare one bounded policy-history page.
     fn policy_history_page(
         &self,
@@ -247,6 +281,48 @@ pub trait BackfillCrm: Send + Sync + 'static {
         &self,
         user: &str,
     ) -> impl Future<Output = Result<Option<Uuid>, CrmError>> + Send;
+    /// Every team associated with `link` (member team, enrolled shared-inbox teams,
+    /// and when `active_only` is false also teams with source rows from `link`).
+    fn get_team_ids_for_link(
+        &self,
+        _link: &Uuid,
+        owner: &str,
+        _active_only: bool,
+    ) -> impl Future<Output = Result<Vec<Uuid>, CrmError>> + Send {
+        async move {
+            Ok(self
+                .get_team_id_for_user(owner)
+                .await?
+                .into_iter()
+                .collect())
+        }
+    }
+    /// Revoke any enrolled promoted shared inbox in `team` left without a live delegate
+    /// and return every `(link_id, token)` queued in `crm_email_teardown_queue`.
+    fn revoke_orphaned_shared_inboxes_in_team(
+        &self,
+        _team: &Uuid,
+    ) -> impl Future<Output = Result<Vec<(Uuid, i64)>, CrmError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Fenced orphan teardown for `(team, link)` matching `token`.
+    fn depopulate_orphaned_link_in_team(
+        &self,
+        team: &Uuid,
+        link: &Uuid,
+        _token: i64,
+    ) -> impl Future<Output = Result<(), CrmError>> + Send {
+        self.depopulate_link_in_team(team, link)
+    }
+    /// Fenced departed-member teardown for `(team, departed_user_id, link)`.
+    fn depopulate_departed_member_link_in_team(
+        &self,
+        team: &Uuid,
+        _departed_user_id: &str,
+        link: &Uuid,
+    ) -> impl Future<Output = Result<(), CrmError>> + Send {
+        self.depopulate_link_in_team(team, link)
+    }
     /// The legacy, uninitialized all-mail consented mailbox, if any.
     fn contribution_mailbox(
         &self,

@@ -1,4 +1,6 @@
 import type { DateValue } from '@core/util/date';
+import type { OutsideMember } from '@core/util/member-address-match';
+import type { SelectedOption } from '@property/utils/task-status';
 import type { ArchiveCause } from '@service-agent-harness/generated/schemas';
 import type { ApiLabel } from '@service-email/generated/schemas';
 import type {
@@ -19,9 +21,18 @@ import type {
 import type { AccessLevel } from '@service-storage/generated/schemas/accessLevel';
 import type { EntityAppearance } from '@service-storage/generated/schemas/entityAppearance';
 import type {
+  GraphqlDocumentQuickAccessPermissionFragment,
   GraphqlEmailFocusCategory,
   GraphqlEmailImportanceTrend,
 } from '@service-storage/graphql/generated/graphql';
+
+/**
+ * A property as the web reads it: select values carry the options the server
+ * described with them (group, source, order), so status reads need no lookup.
+ */
+export type SoupPropertyWithOptions = SoupProperty & {
+  selected_options?: SelectedOption[];
+};
 
 export type EntityBase = {
   id: string;
@@ -174,6 +185,10 @@ export type ChannelEntity = EntityBase & {
   teamId?: string;
   interactedAt?: DateValue | null;
   participantIds?: string[];
+  /** The members the viewer would not know a named channel by (its
+   * customers), on rows read from a cache record that has them; undefined
+   * on other rows. */
+  outsideMembers?: readonly OutsideMember[];
   /**
    * Whether the viewer is an active participant of the channel. `false` only
    * for team channels of the viewer's teams they haven't joined (surfaced in
@@ -225,7 +240,7 @@ export type ChatEntity = EntityBase & {
   type: 'chat';
   model?: string | null;
   projectId?: string;
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 export type AgentSessionEntity = EntityBase & {
@@ -257,7 +272,7 @@ export type AgentSessionEntity = EntityBase & {
    */
   visibility?: 'listed' | 'unlisted' | 'hidden';
   status: string;
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 /** Named sub types - 'task', 'snippet' and 'skill' */
@@ -285,7 +300,12 @@ export type BaseDocumentEntity = EntityBase & {
   fileType?: string;
   projectId?: string;
   subType?: SubType;
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
+  /** Cached viewer access, absent on non-Soup history. */
+  viewerPermission?: GraphqlDocumentQuickAccessPermissionFragment['viewerPermission'];
+  /** Batched authoritative dependency facts from GraphQL. */
+  isBlocked?: boolean;
+  openBlockerIds?: readonly string[];
 };
 
 export type TaskEntity = EntityBase & {
@@ -293,6 +313,11 @@ export type TaskEntity = EntityBase & {
   fileType: 'md';
   subType: { type: 'task'; is_completed?: boolean };
   projectId?: string;
+  /** Cached viewer access, absent on non-Soup history. */
+  viewerPermission?: GraphqlDocumentQuickAccessPermissionFragment['viewerPermission'];
+  /** Batched authoritative dependency facts from GraphQL. */
+  isBlocked?: boolean;
+  openBlockerIds?: readonly string[];
 };
 
 export type SnippetEntity = EntityBase & {
@@ -367,7 +392,7 @@ export type EmailEntity = EntityBase & {
   /** A sent file, not an inline image or calendar invite, is on the thread. */
   hasFileAttachment?: boolean;
   attachments?: EmailAttachment[];
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
   /** ISO 8601 time of the thread draft's confirmed scheduled send. */
   scheduledSendTime?: string;
   focus?: EmailFocus;
@@ -376,7 +401,9 @@ export type EmailEntity = EntityBase & {
 export type ProjectEntity = EntityBase & {
   type: 'project';
   projectId?: string;
-  properties?: SoupProperty[];
+  /** Present when this folder is the backing container of a native project (initiative). */
+  initiativeId?: string;
+  properties?: SoupPropertyWithOptions[];
 };
 
 export type CallStatus = StorageCallStatus;
@@ -400,7 +427,7 @@ export type CallEntity = EntityBase & {
   participantIds: string[];
   guests?: CallGuest[];
   summary?: string;
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 /**
@@ -450,20 +477,28 @@ export type CrmCompanyDomain = {
 export type CrmCompanyEntity = EntityBase & {
   type: 'crm_company';
   teamId: string;
+  iconUrl?: string | null;
+  /** Custom image from the authorized company projection. */
+  customLogoFileId?: string | null;
   description?: string;
   /** Whether team-wide email visibility is enabled for this company.
    * `undefined` means not loaded — search results don't carry it; the
    * full value arrives with the soup row or the company detail query. */
   emailSync?: boolean;
+  /** Team domain exclusions, supplied by the company detail response. */
+  emailBlocked?: boolean;
   /** Whether the company has been hidden from the CRM listings. Only
    * admin/owner team members can see `hidden: true` rows from the soup
    * endpoint. */
   hidden: boolean;
+  /** Whether only its owner, the viewer, sees the company. Undefined where
+   * the read doesn't carry it, as from older servers: the team's. */
+  private?: boolean;
   domains: CrmCompanyDomain[];
   /** CRM properties (Stage / Owner / Revenue + custom) attached to the
    * company. Populated by the soup queries; search results don't carry
    * them. */
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 export type CrmContactEntity = EntityBase & {
@@ -476,6 +511,8 @@ export type CrmContactEntity = EntityBase & {
   companyId?: string | null;
   /** The contact's email address; absent for a contact added by name. */
   email?: string | null;
+  /** The person's role at their company, such as Owner; null when unset. */
+  role?: string | null;
   /** Whether the contact has been hidden from the CRM listings. Only
    * admin/owner team members can see `hidden: true` rows. */
   hidden: boolean;
@@ -548,13 +585,17 @@ export type CalendarEventEntity = EntityBase & {
   conferenceUrl?: string;
   /** Whether the canonical source prohibits mutation. */
   isReadOnly: boolean;
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 /** A native project, distinct from folder entities. */
 export type InitiativeEntity = EntityBase & {
   type: 'initiative';
-  properties?: SoupProperty[];
+  /** Backing folder ID in Drive, if provisioned. */
+  folderId?: string;
+  /** Parent folder ID where this project sits in Drive (undefined at Drive root). */
+  parentFolderId?: string;
+  properties?: SoupPropertyWithOptions[];
 };
 
 export type EntityData =
@@ -773,7 +814,7 @@ export type EntityType = EntityData['type'];
 export type ExpandedEntityType = EntityType | 'task' | 'snippet' | 'skill';
 
 export type EntityWithProperties<T extends EntityData> = T & {
-  properties?: SoupProperty[];
+  properties?: SoupPropertyWithOptions[];
 };
 
 export type TaskEntityWithProperties = EntityWithProperties<TaskEntity>;

@@ -2,6 +2,7 @@ import type { TraceContext } from '@macro-inc/observability';
 import {
   MoveEntitiesDocument,
   SaveEmailDraftDocument,
+  SetEmailThreadFolderStatesDocument,
 } from '@service-storage/graphql/generated/graphql';
 import {
   CombinedError,
@@ -42,6 +43,7 @@ import {
   type MutationQueueTelemetry,
   NOOP_MUTATION_QUEUE_TELEMETRY,
 } from './mutation-queue-telemetry';
+import { optimisticMutationContext } from './optimistic';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
@@ -1217,6 +1219,43 @@ it("reads every list again in a replayed attempt's trace", async () => {
   expect(reread && mutationTraceParentOf(reread)).toBe(attemptTrace);
 });
 
+it.each([true, false])(
+  'delivers the optional Trash snapshot before forwarding the mutation: %s',
+  async (withSnapshot) => {
+    const { runner, forwarded } = fixture();
+    const receipts: unknown[] = [];
+    const forwardCounts: number[] = [];
+    const source = operation(SetEmailThreadFolderStatesDocument, {
+      input: { field: 'TRASHED', value: true, threadIds: ['thread'] },
+    });
+    const op = makeOperation('mutation', source, {
+      ...source.context,
+      ...optimisticMutationContext(
+        {},
+        {
+          onEnqueued: (receipt) => {
+            receipts.push(receipt);
+            forwardCounts.push(forwarded.length);
+          },
+        }
+      ),
+    });
+    const queued = enqueue(op, '1');
+    const snapshot = { generation: 'generation', records: [] };
+    if (withSnapshot) queued.emailTrashRestore = snapshot;
+    await runner.admit(op, queued, runner.epoch());
+    expect(receipts).toEqual([
+      {
+        transactionId: '1',
+        ...(withSnapshot ? { emailTrashRestore: snapshot } : {}),
+      },
+    ]);
+    expect(forwardCounts).toEqual([0]);
+    expect(forwarded).toHaveLength(1);
+    runner.dispose();
+  }
+);
+
 it('leaves a live write with nothing to render to its caller', async () => {
   const { runner, forwarded, revalidate } = fixture();
   const op = moveOperation();
@@ -1268,4 +1307,49 @@ it('reads every list again when a kept response without its rows commits later',
   expect(revalidate).toHaveBeenCalledWith([], expect.anything(), [], true);
   const [, reread] = revalidate.mock.lastCall ?? [];
   expect(reread && mutationTraceParentOf(reread)).toBe(attemptTrace);
+});
+
+const REJECTED = new CombinedError({
+  graphQLErrors: [{ message: 'Unknown operation' }],
+});
+
+it('says when the server rejects a replayed write it rolls back', async () => {
+  const onQueuedMutationRolledBack = vi.fn();
+  const { runner, forwarded, host } = fixture({ onQueuedMutationRolledBack });
+  const queued = enqueue(moveOperation(), '5');
+  if (queued.initialClaim.kind !== 'claimed') throw new Error('Missing claim');
+  vi.spyOn(host, 'claimNextMutation').mockResolvedValueOnce(
+    queued.initialClaim.mutation
+  );
+  runner.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(forwarded).toHaveLength(1);
+  // The caller took the write as queued while offline; none waits for this.
+  await runner.settle(
+    {
+      operation: withQueueRequestTimeout(forwarded[0]),
+      error: REJECTED,
+      stale: false,
+      hasNext: false,
+    },
+    queueAttemptOf(forwarded[0])!
+  );
+  expect(host.rollbackOptimisticWrite).toHaveBeenCalledOnce();
+  expect(onQueuedMutationRolledBack).toHaveBeenCalledExactlyOnceWith(
+    queued.initialClaim.mutation
+  );
+});
+
+it('leaves a rejected live write to its caller', async () => {
+  const onQueuedMutationRolledBack = vi.fn();
+  const { runner, forwarded, host } = fixture({ onQueuedMutationRolledBack });
+  const op = moveOperation();
+  await runner.admit(op, enqueue(op, '1'), runner.epoch());
+  const settled = await runner.settle(
+    { operation: forwarded[0], error: REJECTED, stale: false, hasNext: false },
+    queueAttemptOf(forwarded[0])!
+  );
+  expect(host.rollbackOptimisticWrite).toHaveBeenCalledOnce();
+  expect(settled.error).toBe(REJECTED);
+  expect(onQueuedMutationRolledBack).not.toHaveBeenCalled();
 });

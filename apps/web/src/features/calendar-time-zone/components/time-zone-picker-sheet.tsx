@@ -3,6 +3,10 @@ import {
   timezoneOptions,
   timezoneOptionsWithCurrent,
 } from '@app/components/timezone-select/timezone-options';
+import {
+  prepareTimeZoneSearch,
+  searchTimeZones,
+} from '@app/components/timezone-select/timezone-search';
 import { PhoneMenuChoice } from '@app/features/calendar/components/composer/phone-menu/PhoneMenuChoice';
 import { formatLocale, t } from '@app/lib/i18n';
 import { MobileDrawer } from '@components/app/mobile/MobileDrawer';
@@ -25,14 +29,10 @@ function TimeZoneChoices(props: {
       props.value
     )
   );
-  const filtered = createMemo(() => {
-    const query = search().trim().toLowerCase();
-    return options().filter((option) =>
-      `${option.label} ${option.value} ${option.shortName ?? ''}`
-        .toLowerCase()
-        .includes(query)
-    );
-  });
+  const filtered = createMemo(() =>
+    searchTimeZones(options(), search(), { current: props.value })
+  );
+  prepareTimeZoneSearch();
   return (
     <>
       <div class="px-4 pb-2">
@@ -45,7 +45,7 @@ function TimeZoneChoices(props: {
         />
       </div>
       <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[var(--safe-bottom,0px)]">
-        <Virtualizer data={filtered()} itemSize={56}>
+        <Virtualizer data={filtered()} itemSize={60}>
           {(option) => (
             <PhoneMenuChoice
               label={option.label}

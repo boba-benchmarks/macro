@@ -10,7 +10,6 @@ import { fireAndForget } from '@core/util/fireAndForget';
 import { Telemetry } from '@macro-inc/observability';
 import { match } from 'ts-pattern';
 import {
-  type AuthorityTransition,
   type CacheAuthority,
   cacheAuthorityError,
   createAuthorityObserver,
@@ -57,6 +56,7 @@ import {
   type SearchCachePage,
   validateCacheSearchArgs,
   validateRecordSelectionKeys,
+  WRITE_NOT_ADMITTED_ERROR_CODE,
   type WriteResult,
   withLiveRowShape,
 } from '../protocol';
@@ -90,7 +90,9 @@ import {
   COORDINATOR_CONNECT_ATTEMPTS,
   COORDINATOR_CONNECT_RETRY_DELAYS_MS,
   COORDINATOR_CONNECT_TIMEOUT_MS,
+  COORDINATOR_HEALTHY_MS,
   COORDINATOR_RECONNECT_TIMEOUT_MS,
+  coordinatorRestartDelayMs,
   STARTUP_RESPONSE_GRACE_MS,
 } from '../worker/startup';
 import { unsupportedBrowserReason } from './browser-support';
@@ -109,6 +111,8 @@ import {
   CacheReadAvailability,
   cacheRequestStamp,
   isReadOnlyCacheRequest,
+  isRefusableWrite,
+  QUEUED_WRITE_TIMEOUT_MS,
 } from './read-availability';
 import type {
   AffectedOperationsListener,
@@ -125,7 +129,7 @@ import type {
   InspectQueryArgs,
   InspectQueryVariantsArgs,
 } from './types';
-import { visibleTimeout } from './visible-timeout';
+import { isPageHidden, visibleTimeout } from './visible-timeout';
 
 type Pending = {
   authorityGeneration?: string;
@@ -214,7 +218,8 @@ export interface WorkerHostOptions {
   onSuperseded?: () => void;
   /** Nothing can open the database: the host is `paused`. */
   onUnavailable?: (error: CacheUnavailableError) => void;
-  /** A paused host serves again. */
+  /** A paused host serves again, or one that refused writes while it waited
+   * to reconnect to a restarting coordinator. */
   onAvailable?: () => void;
   /** Allowlisted rollout cohort attached to browser-cache telemetry. */
   rolloutCohort?: CacheRolloutCohort;
@@ -228,7 +233,7 @@ export interface WorkerHostOptions {
   clearInterval?: typeof globalThis.clearInterval;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 /** How long a coordinator may take to answer whether it is still there. */
 export const PING_TIMEOUT_MS = 5_000;
 /** How often a ready owner may leave an authority read unanswered before the
@@ -379,6 +384,14 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
   let transportGeneration = 0;
   let transportInterruption: Error | undefined;
   let reconnects = 0;
+  /** Restarts since a connection last lasted `COORDINATOR_HEALTHY_MS`. */
+  let restarts = 0;
+  /** When the live connection's first handshake completed. */
+  let connectedAt: number | undefined;
+  /** Cancels the wait before reconnecting to a coordinator that restarted. */
+  let cancelReconnectWait: (() => void) | undefined;
+  /** The page refused cache writes while it waited to reconnect. */
+  let refusedWhileWaiting = false;
   let suspension: Promise<void> | undefined;
   let initializationError: Error | undefined;
   let replacementError: CacheResponseError | undefined;
@@ -575,6 +588,12 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
       if (ownerReadySubscribers.has(cb)) cb();
     }
   }
+
+  // A denial empties the owner's storage but keeps its queue: reads refill
+  // the cache as after a reset, and queued writes keep their attempts.
+  authorityObserver.onStorageCleared(() =>
+    emitGenerationChange({ storage: 'reset', queue: 'preserved' })
+  );
 
   function emitGenerationChange(change: CacheGenerationChange): void {
     // A transport replacement can preserve the durable permission generation.
@@ -1209,6 +1228,8 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
    * the coordinator with the database kept, as a navigating page does.
    */
   function leave(mode: 'leaving' | 'navigation'): void {
+    cancelReconnectWait?.();
+    cancelReconnectWait = undefined;
     state = 'disposing';
     releaseReadyWaiters();
     stopPing?.();
@@ -1271,8 +1292,22 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
     await retirement;
   }
 
+  /**
+   * Ends the live connection's uptime and returns it. One that lasted
+   * `COORDINATOR_HEALTHY_MS` forgives the restarts before it.
+   */
+  function endConnection(): number | undefined {
+    const uptimeMs =
+      connectedAt === undefined ? undefined : now() - connectedAt;
+    connectedAt = undefined;
+    if (uptimeMs !== undefined && uptimeMs >= COORDINATOR_HEALTHY_MS)
+      restarts = 0;
+    return uptimeMs;
+  }
+
   function suspendTransport(error: Error): void {
     state = 'suspended';
+    endConnection();
     stopPing?.();
     readAvailability.resume();
     transportGeneration += 1;
@@ -1314,7 +1349,10 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
       end();
       if (adapter !== asked || !isServing()) return;
       reconnectCoordinator(
-        new WorkerRestartedError('cache coordinator connection lost')
+        new WorkerRestartedError(
+          'cache coordinator connection lost',
+          'unanswered'
+        )
       );
     }, PING_TIMEOUT_MS);
     stopPing = () => {
@@ -1328,27 +1366,64 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
     // Typed, so that whoever was waiting on the cut-off startup may build a
     // new host instead of treating the restart as damaged storage.
     const error = new CoordinatorRestartedError({ cause });
+    const uptimeMs = endConnection();
+    restarts += 1;
+    const backoffMs = coordinatorRestartDelayMs(restarts);
+    const leaving = state === 'disposing' || state === 'disposed';
+    // Bound restarts during startup just like registration retries. A completed
+    // handshake resets this budget; separate later restarts can recover again.
+    if (!leaving) reconnects += 1;
+    const exhausted = !leaving && reconnects >= COORDINATOR_CONNECT_ATTEMPTS;
     telemetry.record({
       name: 'graphql_cache.owner',
       operationCategory: 'lifecycle',
       outcome: 'abrupt',
       ownerEvent: 'coordinator-restarted',
       errorCode: 'transport',
+      restartReason: cause.reason,
+      restartCount: restarts,
+      backoffMs: leaving || exhausted ? undefined : backoffMs,
+      uptimeMs,
+      pageHidden: isPageHidden(),
     });
-    if (state === 'disposing' || state === 'disposed') {
+    if (leaving) {
       stopForSession(error, { uncertain: true });
       return;
     }
-    // Bound restarts during startup just like registration retries. A completed
-    // handshake resets this budget; separate later restarts can recover again.
-    if (++reconnects >= COORDINATOR_CONNECT_ATTEMPTS) {
+    if (exhausted) {
       stopStorageHealthSampling();
       stopForSession(error, { uncertain: true });
       reportFailure(error);
       return;
     }
     suspendTransport(error);
-    fireAndForget(resumeTransport(), 'graphql-cache-host');
+    if (backoffMs === 0) {
+      fireAndForget(resumeTransport(), 'graphql-cache-host');
+      return;
+    }
+    // A coordinator that keeps restarting would have the engine reopened and
+    // every view reread each time. Wait suspended, as in the back-forward
+    // cache, so requests use the network. Like the page's cache recovery, a
+    // hidden page reconnects once it is shown.
+    const interrupted = transportGeneration;
+    let waited = false;
+    const reconnect = () => {
+      if (!waited || isPageHidden()) return;
+      cancelReconnectWait?.();
+      cancelReconnectWait = undefined;
+      if (state !== 'suspended' || transportGeneration !== interrupted) return;
+      fireAndForget(resumeTransport(), 'graphql-cache-host');
+    };
+    const timer = setTimeout(() => {
+      waited = true;
+      reconnect();
+    }, backoffMs);
+    const page = typeof document === 'undefined' ? undefined : document;
+    page?.addEventListener('visibilitychange', reconnect);
+    cancelReconnectWait = () => {
+      clearTimeout(timer);
+      page?.removeEventListener('visibilitychange', reconnect);
+    };
   }
 
   /**
@@ -1386,6 +1461,8 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
   }
 
   async function resumeTransport(): Promise<void> {
+    cancelReconnectWait?.();
+    cancelReconnectWait = undefined;
     try {
       // Keep the host and subscribers; only the connection and engine epochs
       // are replaced. Wait for the interrupted startup to unwind first.
@@ -1681,9 +1758,11 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
         state = 'ready';
         initialization = undefined;
         reconnects = 0;
+        connectedAt ??= now();
         // Before the outage listeners, which may throw. The waiters run after
         // endOutage has cleared the outage, so they find the engine open.
         releaseReadyWaiters();
+        const paused = outage !== undefined;
         endOutage();
         if (suspended) {
           // A surviving coordinator need not send engine-replaced to a late
@@ -1710,6 +1789,12 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
           emitAffectedKeys(opKeys);
         }
         emitOwnerReady();
+        if (refusedWhileWaiting) {
+          refusedWhileWaiting = false;
+          // Writes refused while waiting, live updates among them, never
+          // reached the cache: recover as after an outage, unless one ended.
+          if (!paused) options.onAvailable?.();
+        }
       },
       (error: unknown) => {
         if (attempt !== initializationAttempt) throw asError(error);
@@ -1808,20 +1893,61 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
     const ready =
       state === 'ready'
         ? ensureInitialized()
-        : readAvailability.waitUntilReady(ensureInitialized, admission, {
-            timeoutMs: requestTimeoutMs,
-            error: () => new CacheRequestTimeoutError(msg.kind),
-            signal,
-            superseded: supersededError,
-          });
-    // Every other caller keeps its exact place in line: no extra hop.
-    if (signal) await untilAborted(ready, signal);
-    else await ready;
+        : readAvailability.waitUntilReady(
+            ensureInitialized,
+            admission,
+            startupWaitBound(msg.kind, signal)
+          );
+    try {
+      // Every other caller keeps its exact place in line: no extra hop.
+      if (signal) await untilAborted(ready, signal);
+      else await ready;
+    } catch (error) {
+      if (
+        cancelReconnectWait &&
+        error instanceof CacheNavigationError &&
+        admission !== 'read' &&
+        cacheRequestStamp(msg.kind) !== 'none'
+      )
+        refusedWhileWaiting = true;
+      throw error;
+    }
     // Never admit an interrupted operation to a different transport generation.
     if (generation !== transportGeneration)
       throw transportInterruption ?? new CacheNavigationError();
     beforeSend?.();
     return await request(msg, opKey, signal);
+  }
+
+  /**
+   * How long a request waits for the handshake before it is sent. A read
+   * waits as long as for an owner's answer. A write its caller can be told
+   * was never made waits as long as the coordinator keeps one no engine took,
+   * and is refused the same way: unsent, so nothing of it is stored or sent
+   * again. Any other request waits for the handshake to end, as it must.
+   */
+  function startupWaitBound(kind: CacheRequest['kind'], signal?: AbortSignal) {
+    const expires = (timeoutMs: number, error: () => Error) => ({
+      timeoutMs,
+      error,
+      signal,
+      superseded: supersededError,
+    });
+    if (isReadOnlyCacheRequest(kind))
+      return expires(
+        requestTimeoutMs,
+        () => new CacheRequestTimeoutError(kind)
+      );
+    if (isRefusableWrite(kind))
+      return expires(
+        QUEUED_WRITE_TIMEOUT_MS,
+        () =>
+          new CacheResponseError(
+            'cache write timeout: the handshake did not end',
+            WRITE_NOT_ADMITTED_ERROR_CODE
+          )
+      );
+    return undefined;
   }
 
   async function askAuthority(): Promise<CacheAuthority> {
@@ -1897,26 +2023,6 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
       current: currentAuthority,
       snapshot: authorityObserver.snapshot,
       onChanged: authorityObserver.onChanged,
-      transition(expected, policy) {
-        return Telemetry.span('crm.access.owner.request', async (span) => {
-          if (outage) throw outage;
-          if (state !== 'ready')
-            await readAvailability.waitUntilReady(ensureInitialized, 'write');
-          const version = authorityObserver.version();
-          const result = (await initializedRequest({
-            kind: 'transition-authority',
-            identity: options.scope,
-            expected,
-            policy,
-            traceparent: span.traceparent(),
-          })) as AuthorityTransition;
-          span.run(() =>
-            authorityObserver.observe(result.authority, version, 'transition')
-          );
-          span.setAttr('crm.access.changed', result.changed);
-          return result;
-        });
-      },
     },
     liveQueries: true,
     // No capability request: the coordinator SharedWorker is loaded from this
@@ -2115,6 +2221,7 @@ export function createWorkerCacheHost(options: WorkerHostOptions): CacheHost {
         variables: args.variables,
         data: args.data,
         linkPatches: args.linkPatches,
+        taskDependencyRecipe: args.taskDependencyRecipe,
         revalidations: args.revalidations,
         identityBindings: args.identityBindings,
         clientMetadata: args.clientMetadata,

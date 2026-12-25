@@ -130,6 +130,7 @@ impl JwtValidator for FakeJwtValidator {
                     agent_id: None,
                     agent_via: None,
                     routine_id: None,
+                    artifact_id: None,
                     user_id: BEARER_USER_ID.to_string(),
                     fusion_user_id: "fusion-user-id".to_string(),
                     organization_id: None,
@@ -244,6 +245,7 @@ fn list_channel(id: Uuid, updated_at_seconds: i64) -> ChannelWithLatest {
         viewed_at: None,
         interacted_at: None,
         frecency_score: None,
+        outside_members: Vec::new(),
     }
 }
 

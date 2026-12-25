@@ -1,3 +1,4 @@
+import { ThrownResultError } from '@core/util/result';
 import {
   cleanup,
   fireEvent,
@@ -9,7 +10,9 @@ import userEvent from '@testing-library/user-event';
 import { createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseViewColumn } from '../../database/core/database-view';
+import { layOutVirtualLists } from '../components/virtual-list-layout';
 import { AddPipelineRecordDialog } from './add-pipeline-record';
+import { contactCreationError } from './contact-creation-error';
 
 const crm = vi.hoisted(() => ({
   createCompany: vi.fn(async (_input: { name: string; domain?: string }) => ({
@@ -22,10 +25,35 @@ const crm = vi.hoisted(() => ({
     ],
     query: { isLoading: false },
   })),
+  // The search service finds companies beyond the ones Quick Access keeps.
+  companySearch: vi.fn((search: () => string) => ({
+    companies: () =>
+      search().trim()
+        ? [
+            {
+              id: 'far',
+              name: 'Far Corp',
+              domains: [{ domain: 'far.example' }],
+            },
+          ]
+        : [],
+    isLoading: () => false,
+    hasMore: () => false,
+    isLoadingMore: () => false,
+    loadMore: async () => {},
+    error: () => undefined,
+    retry: async () => {},
+  })),
+}));
+const device = vi.hoisted(() => ({ touch: false }));
+vi.mock('@core/mobile/isTouchDevice', () => ({
+  isTouchDevice: () => device.touch,
 }));
 vi.mock('./use-crm', () => ({
+  useCompanySearch: crm.companySearch,
   useCreateCompanyMutation: () => ({ mutateAsync: crm.createCompany }),
   useCreateContactMutation: () => ({ mutateAsync: crm.createContact }),
+  useIsTeamAdmin: () => () => false,
   useQuickAccessCrmCompaniesQuery: crm.companies,
   useQuickAccessCrmContactsQuery: () => ({
     contacts: () => [],
@@ -88,9 +116,11 @@ beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
 });
 afterEach(() => {
+  device.touch = false;
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('AddPipelineRecordDialog', () => {
@@ -255,7 +285,69 @@ describe('AddPipelineRecordDialog', () => {
       />
     ));
     expect(crm.companies).not.toHaveBeenCalled();
+    expect(crm.companySearch).not.toHaveBeenCalled();
     expect(screen.getByText('Maya Ortiz')).toBeTruthy();
+  });
+
+  it('adds a new contact to a company only the server search found', async () => {
+    layOutVirtualLists();
+    crm.createContact.mockResolvedValueOnce({ id: 'jane' });
+    const onCreate = vi.fn(async () => true);
+    const onClose = vi.fn();
+    render(() => (
+      <AddPipelineRecordDialog
+        pipeline={{ name: 'Hiring', recordType: 'contact' }}
+        columns={[
+          {
+            id: 'person',
+            name: 'Person',
+            dataType: 'ENTITY',
+            specificEntityType: 'CONTACT',
+            isMultiSelect: false,
+            options: [],
+            writable: true,
+          },
+        ]}
+        initialValues={{}}
+        onCreate={onCreate}
+        onClose={onClose}
+      />
+    ));
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a contact' }),
+      'Jane Roe'
+    );
+    await userEvent.click(
+      await screen.findByRole('option', { name: 'Add contact “Jane Roe”' })
+    );
+    await userEvent.type(
+      screen.getByRole('textbox', { name: 'Email' }),
+      'jane@far.example'
+    );
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Choose a company' })
+    );
+    await userEvent.type(
+      await screen.findByPlaceholderText('Search companies...'),
+      'far'
+    );
+    await userEvent.click(
+      await screen.findByRole('option', { name: /Far Corp/ })
+    );
+    expect(
+      screen.getByRole('button', { name: 'Company: Far Corp' })
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Add contact/ }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(crm.createContact).toHaveBeenCalledExactlyOnceWith({
+      companyId: 'far',
+      name: 'Jane Roe',
+      email: 'jane@far.example',
+    });
+    expect(onCreate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ values: { person: 'jane' } })
+    );
   });
 
   it('keeps a field still being edited when the form submits', async () => {
@@ -346,6 +438,131 @@ describe('AddPipelineRecordDialog', () => {
     expect(second[0]).toEqual(first[0]);
   });
 
+  it('adds the company typed with Enter when it is the only row', async () => {
+    setup();
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'Initech{Enter}'
+    );
+    expect(
+      screen.getByRole('textbox', { name: 'Company name' })
+    ).toHaveProperty('value', 'Initech');
+  });
+
+  it('moves keyboard focus on to the next field when a company is chosen', async () => {
+    setup();
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'acm{Enter}'
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: /Stage: Won/ })
+      )
+    );
+
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Change company' })
+    );
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('combobox', { name: 'Find or add a company' })
+      )
+    );
+  });
+
+  it('focuses a checkbox when it is the next field', async () => {
+    setup(false, () => [
+      columns[0],
+      {
+        id: 'hot',
+        name: 'Hot',
+        dataType: 'BOOLEAN',
+        isMultiSelect: false,
+        options: [],
+        writable: true,
+      },
+      columns[1],
+    ]);
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'acm{Enter}'
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('checkbox'))
+    );
+  });
+
+  it('returns focus to the search from a new company', async () => {
+    setup();
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'Initech{Enter}'
+    );
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Choose an existing company' })
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('combobox', { name: 'Find or add a company' })
+      )
+    );
+  });
+
+  it('leaves focus alone on a phone when a company is chosen', async () => {
+    device.touch = true;
+    setup();
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'acm{Enter}'
+    );
+    expect(screen.getByRole('button', { name: 'Change company' })).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('focuses Add deal for another try when a new company’s row is refused', async () => {
+    const { onCreate } = setup();
+    onCreate.mockResolvedValueOnce(false);
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'Initech{Enter}'
+    );
+    await userEvent.type(
+      screen.getByRole('textbox', { name: 'Company name' }),
+      '{Enter}'
+    );
+    expect(
+      await screen.findByText('Could not add this deal. Try again.')
+    ).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: /^Add deal/ })
+      )
+    );
+  });
+
+  it('takes no space typed into a new company’s domain', async () => {
+    setup();
+    await userEvent.type(
+      screen.getByRole('combobox', { name: 'Find or add a company' }),
+      'Initech'
+    );
+    await userEvent.click(
+      await screen.findByRole('option', { name: 'Add company “Initech”' })
+    );
+    await userEvent.type(
+      screen.getByRole('textbox', { name: 'Domain' }),
+      'init ech.com'
+    );
+    expect(screen.getByRole('textbox', { name: 'Domain' })).toHaveProperty(
+      'value',
+      'initech.com'
+    );
+  });
+
   it('explains a new company it cannot save instead of submitting it', async () => {
     const { onCreate } = setup();
     await userEvent.type(
@@ -432,4 +649,58 @@ it('starts a deal Open in USD and submits an explicitly chosen outcome and curre
       })
     )
   );
+});
+
+it('moves keyboard focus on to the next field when a new contact takes the suggested company', async () => {
+  crm.companies.mockReturnValueOnce({
+    companies: () => [
+      { id: 'acme', name: 'Acme', domains: [{ domain: 'acme.example.com' }] },
+    ],
+    query: { isLoading: false },
+  });
+  render(() => (
+    <AddPipelineRecordDialog
+      pipeline={{ name: 'Hiring', recordType: 'contact' }}
+      columns={[
+        {
+          id: 'person',
+          name: 'Person',
+          dataType: 'ENTITY',
+          specificEntityType: 'CONTACT',
+          isMultiSelect: false,
+          options: [],
+          writable: true,
+        },
+        columns[1],
+      ]}
+      initialValues={{}}
+      onCreate={vi.fn(async () => true)}
+      onClose={vi.fn()}
+    />
+  ));
+  await userEvent.type(
+    screen.getByRole('combobox', { name: 'Find or add a contact' }),
+    'Jane Roe{Enter}'
+  );
+  await userEvent.type(
+    screen.getByRole('textbox', { name: 'Email' }),
+    'jane@acme.example.com'
+  );
+  await userEvent.click(
+    screen.getByRole('button', { name: /Use suggested company: Acme/ })
+  );
+  expect(screen.getByRole('button', { name: 'Company: Acme' })).toBeTruthy();
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: /Stage/ })
+    )
+  );
+});
+
+it("tells only an admin to restore a person's archived company", () => {
+  const archived = new ThrownResultError([
+    { code: 'COMPANY_ARCHIVED', message: 'refused' },
+  ]);
+  expect(contactCreationError(archived, true)).toMatch(/restore it first/i);
+  expect(contactCreationError(archived, false)).not.toMatch(/restore/i);
 });

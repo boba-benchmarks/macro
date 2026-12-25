@@ -4,6 +4,7 @@ import { EntityAppearanceMenu } from '@app/features/entity-appearance/appearance
 import { supportsEntityAppearance } from '@app/features/entity-appearance/core/appearance';
 import { useChangeEntityIcon } from '@app/features/entity-appearance/entity-appearance';
 import {
+  makeAddSubtaskAction,
   makeAddTagAction,
   makeCopyEntityIdAction,
   makeCopyLinkAction,
@@ -53,6 +54,7 @@ import Rename from '@icon/system/regular/pencil-line.svg';
 import Star from '@icon/system/regular/star.svg';
 import Tag from '@icon/system/regular/tag.svg';
 import Trash from '@icon/system/regular/trash-simple.svg';
+import SubtaskIcon from '@icon/system/regular/tree-structure.svg';
 import {
   NotificationMuteMenu,
   NotificationMutePage,
@@ -64,7 +66,6 @@ import {
 } from '@notifications/components/NotificationSettingsMenu';
 import { createAgentSessionNotificationSettings } from '@notifications/primitives/create-agent-session-notification-settings';
 import { useChannelNotificationSettings } from '@notifications/primitives/create-channel-notification-settings';
-
 import type { ItemType } from '@service-storage/itemType';
 import { Key } from '@solid-primitives/keyed';
 import { cn, copyFromMenu, Dropdown, Hotkey } from '@ui';
@@ -92,6 +93,7 @@ import {
 } from '../context';
 import { useSplitLayout } from '../layout';
 import { returnSplitToRecentListView } from '../layoutUtils';
+import { fileDeleteRequest } from './file-delete-request';
 
 export type FileOperationName = 'delete' | 'rename' | 'copy' | 'moveToProject';
 
@@ -618,7 +620,7 @@ export type SplitFileMenuProps = {
   entityKind: BlockName | BlockAlias;
   permissions: Permissions;
   onDuplicate?: (id: string) => void;
-  onDelete?: () => void;
+  onDelete?: (id: string) => void;
 };
 
 export function SplitFileMenu(props: SplitFileMenuProps) {
@@ -644,6 +646,7 @@ export function SplitFileMenu(props: SplitFileMenuProps) {
     onEmailSaved: props.onEmailReminderSaved,
   });
   const addTagAction = makeAddTagAction();
+  const addSubtaskAction = makeAddSubtaskAction();
   const copyLinkAction = makeCopyLinkAction({ silent: true });
   const copyEntityIdAction = makeCopyEntityIdAction({ silent: true });
   const changeIcon = useChangeEntityIcon();
@@ -817,6 +820,22 @@ export function SplitFileMenu(props: SplitFileMenuProps) {
     };
   };
 
+  // A subtask of the open task.
+  const addSubtaskOp = (): SplitFileMenuAction | undefined => {
+    const entity = menuEntity();
+    if (!entity || !addSubtaskAction.canExecute(entity)) return undefined;
+    return {
+      id: 'add-subtask',
+      label: t('create.addSubtask'),
+      icon: SubtaskIcon,
+      action: () => {
+        setOpen(false);
+        addSubtaskAction.execute([entity]);
+      },
+      group: 'file' as const,
+    };
+  };
+
   const copyLinkOp = (): SplitFileMenuAction | undefined => {
     const entity = menuEntity();
     // Some entities have no shareable link (a reminder resolves to no block, so
@@ -872,19 +891,14 @@ export function SplitFileMenu(props: SplitFileMenuProps) {
                   const entity = menuEntity();
                   if (!entity) return;
                   setOpen(false);
-                  openBulkEditModal({
-                    view: 'delete',
-                    entities: [entity],
-                    onFinish: () => {
-                      if (props.onDelete) {
-                        props.onDelete();
-                      } else {
-                        returnSplitToRecentListView(ctx.handle);
-                      }
-                    },
-                    onError: () =>
-                      toast.failure(t('entityActions.toastDeleteFailed')),
-                  });
+                  openBulkEditModal(
+                    fileDeleteRequest(
+                      entity,
+                      props.onDelete,
+                      () => returnSplitToRecentListView(ctx.handle),
+                      () => toast.failure(t('entityActions.toastDeleteFailed'))
+                    )
+                  );
                 },
                 icon: Trash,
                 group: 'delete' as const,
@@ -1009,6 +1023,7 @@ export function SplitFileMenu(props: SplitFileMenuProps) {
             },
           ]
         : []),
+      addSubtaskOp(),
       copyLinkOp(),
       copyEntityIdOp(),
       ...mapped,

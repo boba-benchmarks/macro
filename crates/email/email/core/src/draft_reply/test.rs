@@ -243,7 +243,13 @@ async fn a_click_saves_a_reply_all_draft_to_the_latest_message_on_the_click_mode
 
     let outcome = h
         .service
-        .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Click,
+            at(30),
+            DraftReplyInput::default(),
+        )
         .await
         .unwrap();
 
@@ -292,7 +298,13 @@ async fn a_message_with_a_reply_draft_or_one_being_written_gets_no_second_write(
 
         let outcome = h
             .service
-            .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                DraftReplyInput::default(),
+            )
             .await
             .unwrap();
 
@@ -321,7 +333,13 @@ async fn the_latest_message_is_claimed_before_the_model_writes_and_released_afte
 
         let _ = h
             .service
-            .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                DraftReplyInput::default(),
+            )
             .await;
 
         let store = h.store.lock().unwrap();
@@ -353,7 +371,13 @@ async fn a_draft_saved_while_the_model_wrote_wins() {
 
     let outcome = h
         .service
-        .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Click,
+            at(30),
+            DraftReplyInput::default(),
+        )
         .await
         .unwrap();
 
@@ -402,7 +426,13 @@ async fn ahead_of_time_drafts_follow_their_switch_their_model_and_the_daily_cap(
 
         let outcome = h
             .service
-            .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Ahead, at(30))
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Ahead,
+                at(30),
+                DraftReplyInput::default(),
+            )
             .await
             .unwrap();
 
@@ -436,7 +466,13 @@ async fn an_ahead_request_with_the_switch_off_reads_no_mail() {
 
     let outcome = h
         .service
-        .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Ahead, at(30))
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Ahead,
+            at(30),
+            DraftReplyInput::default(),
+        )
         .await
         .unwrap();
 
@@ -460,7 +496,13 @@ async fn an_ahead_draft_that_finds_the_persons_draft_at_save_is_dropped() {
 
     let outcome = h
         .service
-        .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Ahead, at(30))
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Ahead,
+            at(30),
+            DraftReplyInput::default(),
+        )
         .await
         .unwrap();
 
@@ -481,7 +523,13 @@ async fn nothing_is_drafted_while_draft_reply_is_off_or_for_a_thread_not_owned()
     );
     assert!(matches!(
         off.service
-            .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                DraftReplyInput::default()
+            )
             .await,
         Err(DraftReplyError::Disabled)
     ));
@@ -490,7 +538,13 @@ async fn nothing_is_drafted_while_draft_reply_is_off_or_for_a_thread_not_owned()
     assert!(matches!(
         elsewhere
             .service
-            .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                DraftReplyInput::default()
+            )
             .await,
         Err(DraftReplyError::ThreadNotFound)
     ));
@@ -516,7 +570,13 @@ async fn a_used_up_allowance_saves_nothing() {
 
     let error = h
         .service
-        .draft(user(), Uuid::from_u128(1), DraftReplyTrigger::Click, at(30))
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Click,
+            at(30),
+            DraftReplyInput::default(),
+        )
         .await
         .unwrap_err();
 
@@ -588,4 +648,186 @@ fn a_model_id_is_provider_slash_model() {
             "{invalid}"
         );
     }
+}
+
+#[tokio::test]
+async fn instructions_reach_the_writer_and_rewrites_do_not_create_or_save_a_draft() {
+    for input in [
+        DraftReplyInput::default(),
+        DraftReplyInput {
+            instruction: Some(String::new()),
+            current_draft: None,
+        },
+        DraftReplyInput {
+            instruction: Some("Accept the invitation".into()),
+            current_draft: None,
+        },
+        DraftReplyInput {
+            instruction: Some("Make it shorter".into()),
+            current_draft: Some("My unsaved edit".into()),
+        },
+    ] {
+        let rewriting = input.current_draft.is_some();
+        let h = harness(
+            with_thread(DraftReplySettings::default()),
+            Writer::default(),
+            Saver::default(),
+            true,
+        );
+        let outcome = h
+            .service
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                input.clone(),
+            )
+            .await
+            .unwrap();
+        let requests = h.writer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].input == input);
+        if rewriting {
+            assert!(
+                matches!(outcome, DraftReplyOutcome::Rewritten(text) if text.contains("Thanks!"))
+            );
+            assert!(h.saver.saved.lock().unwrap().is_empty());
+            assert!(h.store.lock().unwrap().claims.is_empty());
+        } else {
+            assert!(matches!(outcome, DraftReplyOutcome::Created(_)));
+            assert_eq!(h.saver.saved.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rewrite_requires_rollout_and_thread_ownership_and_rejects_oversized_input() {
+    for (enabled, owned) in [(false, true), (true, false)] {
+        let h = harness(
+            if owned {
+                with_thread(DraftReplySettings::default())
+            } else {
+                Store::default()
+            },
+            Writer::default(),
+            Saver::default(),
+            enabled,
+        );
+        let result = h
+            .service
+            .draft(
+                user(),
+                Uuid::from_u128(1),
+                DraftReplyTrigger::Click,
+                at(30),
+                DraftReplyInput {
+                    instruction: None,
+                    current_draft: Some("Current draft".into()),
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(DraftReplyError::Disabled | DraftReplyError::ThreadNotFound)
+        ));
+        assert!(h.writer.requests.lock().unwrap().is_empty());
+    }
+    for input in [
+        DraftReplyInput {
+            instruction: Some("x".repeat(4001)),
+            current_draft: None,
+        },
+        DraftReplyInput {
+            instruction: None,
+            current_draft: Some("x".repeat(40001)),
+        },
+    ] {
+        let h = harness(
+            with_thread(DraftReplySettings::default()),
+            Writer::default(),
+            Saver::default(),
+            true,
+        );
+        assert!(matches!(
+            h.service
+                .draft(
+                    user(),
+                    Uuid::from_u128(1),
+                    DraftReplyTrigger::Click,
+                    at(30),
+                    input
+                )
+                .await,
+            Err(DraftReplyError::InvalidInput)
+        ));
+        assert!(h.writer.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_additional_inbox_thread_replies_from_its_inbox_using_the_callers_settings() {
+    let additional_link = Uuid::from_u128(42);
+    let additional_thread = ReplyThread {
+        thread_id: Uuid::from_u128(1),
+        link_id: additional_link,
+        owner_email: "support@example.com".to_owned(),
+        subject: Some("Order status".to_owned()),
+        has_unsent_draft: false,
+        messages: vec![ReplyThreadMessage {
+            id: Uuid::from_u128(11),
+            from_owner: false,
+            from: Some(address("customer@example.com", Some("Customer"))),
+            to: vec![
+                address("support@example.com", None),
+                address("teammate@example.com", Some("Teammate")),
+            ],
+            cc: vec![address("ops@example.com", None)],
+            written_at: at(30),
+            text: "Any update?".to_owned(),
+        }],
+    };
+    let store = Store {
+        thread: Some(additional_thread),
+        settings: DraftReplySettings {
+            click_model: model(MODEL),
+            ahead_enabled: false,
+            ahead_model: None,
+        },
+        ..Store::default()
+    };
+    let h = harness(store, Writer::default(), Saver::default(), true);
+
+    let outcome = h
+        .service
+        .draft(
+            user(),
+            Uuid::from_u128(1),
+            DraftReplyTrigger::Click,
+            at(30),
+            DraftReplyInput {
+                instruction: Some("Say it ships tomorrow".to_owned()),
+                current_draft: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, DraftReplyOutcome::Created(_)));
+    let saved = h.saver.saved.lock().unwrap();
+    assert_eq!(saved[0].link_id, additional_link);
+    assert_eq!(
+        saved[0].to,
+        [address("customer@example.com", Some("Customer"))]
+    );
+    assert_eq!(
+        saved[0].cc,
+        [
+            address("teammate@example.com", Some("Teammate")),
+            address("ops@example.com", None),
+        ],
+        "the additional inbox's own address is omitted from Cc"
+    );
+    assert_eq!(h.store.lock().unwrap().claims[0].link_id, additional_link);
+    assert_eq!(h.writer.requests.lock().unwrap()[0].model, model(MODEL));
 }

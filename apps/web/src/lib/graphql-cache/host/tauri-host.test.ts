@@ -1,4 +1,4 @@
-import { Telemetry } from '@macro-inc/observability';
+import { type Span, Telemetry } from '@macro-inc/observability';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TEST_AUTHORITY_GENERATION, testAuthority } from '../authority-fixture';
 
@@ -82,8 +82,10 @@ describe('createTauriCacheHost', () => {
     const span = vi.spyOn(Telemetry, 'span');
     const host = createTauriCacheHost({ scope: 'scope-1' });
     await host.readQuery({ query: '{ x }' });
-    // Initialization, initial authority, and read; stable reads need no recheck.
+    // The traced open, then initialization, initial authority, and read;
+    // stable reads need no recheck.
     expect(span.mock.calls).toEqual([
+      ['graphql_cache.native.init', expect.any(Function)],
       ['graphql_cache.ipc.request', { sampling: 'perf' }],
       ['graphql_cache.ipc.request', { sampling: 'perf' }],
       ['graphql_cache.ipc.request', { sampling: 'perf' }],
@@ -92,7 +94,7 @@ describe('createTauriCacheHost', () => {
     for (let revision = 1; revision <= 100; revision++) {
       notify({ payload: { revision: String(revision) } });
     }
-    expect(span).toHaveBeenCalledTimes(3);
+    expect(span).toHaveBeenCalledTimes(4);
     host.dispose();
   });
 
@@ -151,6 +153,173 @@ describe('createTauriCacheHost', () => {
     const host = createTauriCacheHost({ scope: 'scope-1' });
     await host.readQuery({ query: '{ x }' });
     expect(anonymousSpan).not.toHaveBeenCalledWith('graphql_cache.schema_init');
+    host.dispose();
+  });
+
+  it('records graphql_cache.storage_reset_required once per native epoch', async () => {
+    const realAnonymousSpan = Telemetry.anonymousSpan.bind(Telemetry);
+    const recorded: Array<Record<string, unknown>> = [];
+    const ends = vi.fn();
+    const anonymousSpan = vi
+      .spyOn(Telemetry, 'anonymousSpan')
+      .mockImplementation((name: string) => {
+        const span = realAnonymousSpan(name);
+        const attrs: Record<string, unknown> = {};
+        recorded.push(attrs);
+        vi.spyOn(span, 'setAttr').mockImplementation((key, value) => {
+          attrs[key] = value;
+        });
+        vi.spyOn(span, 'end').mockImplementation(() => {
+          ends();
+        });
+        return span;
+      });
+    const host = createTauriCacheHost({ scope: 'scope-1' });
+    await host.readQuery({ query: '{ x }' });
+    const notifyReset = eventCallbacks.get(
+      'graphql-cache://storage-reset-required'
+    )!;
+    notifyReset({
+      payload: {
+        epoch: 1,
+        resetReason: 'storage-reset-required',
+        openOutcome: 'reset-storage-uncertain',
+      },
+    });
+    // Duplicate notification for the same epoch is ignored.
+    notifyReset({
+      payload: {
+        epoch: 1,
+        resetReason: 'storage-reset-required',
+        openOutcome: 'reset-storage-uncertain',
+      },
+    });
+    // A subsequent epoch records its own reset event.
+    notifyReset({
+      payload: {
+        epoch: 2,
+        resetReason: 'integrity-failure',
+        openOutcome: 'reset-corrupt',
+      },
+    });
+    expect(anonymousSpan).toHaveBeenCalledTimes(2);
+    expect(anonymousSpan).toHaveBeenNthCalledWith(
+      1,
+      'graphql_cache.storage_reset_required'
+    );
+    expect(recorded).toEqual([
+      {
+        'cache.backend': 'turso-native',
+        'cache.operation_category': 'storage',
+        'cache.outcome': 'error',
+        'cache.error_code': 'storage-reset',
+        'cache.reset_reason': 'storage-reset-required',
+        'cache.open_outcome': 'reset-storage-uncertain',
+      },
+      {
+        'cache.backend': 'turso-native',
+        'cache.operation_category': 'storage',
+        'cache.outcome': 'error',
+        'cache.error_code': 'integrity',
+        'cache.reset_reason': 'integrity-failure',
+        'cache.open_outcome': 'reset-corrupt',
+      },
+    ]);
+    expect(ends).toHaveBeenCalledTimes(2);
+    host.dispose();
+  });
+
+  it('resets latest observed revision on reset and ignores pre-reset in-flight hydration replies', async () => {
+    let releaseStale = (_result: Record<string, unknown>) => {};
+    let startedStale = () => {};
+    const staleStarted = new Promise<void>((resolve) => {
+      startedStale = resolve;
+    });
+    let callCount = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command !== 'graphql_cache_hydrate') return null;
+      callCount += 1;
+      if (callCount === 1) {
+        startedStale();
+        return await new Promise((resolve) => {
+          releaseStale = resolve;
+        });
+      }
+      return {
+        kind: 'void',
+        revision: '1',
+        revisionAdvanced: true,
+        searchChangedBuckets: [],
+        unchangedViews: [],
+      };
+    });
+    const host = createTauriCacheHost({ scope: 'scope-1' });
+    const generationChanges: Array<{ storage: string; queue: string }> = [];
+    host.onCacheGenerationChanged((change) => generationChanges.push(change));
+    await host.readQuery({ query: '{ x }' });
+    const notifyChanged = eventCallbacks.get('graphql-cache://cache-changed')!;
+    notifyChanged({ payload: { revision: '50' } });
+
+    // Start a hydration before the reset arrives.
+    const inFlightPreReset = host.hydrateQuery({
+      generation: TEST_AUTHORITY_GENERATION,
+      query: '{ user { id } }',
+      data: { user: { id: 'u-1' } },
+    });
+    await staleStarted;
+
+    // Physical reset arrives before the pre-reset hydration reply lands.
+    notifyChanged({ payload: { revision: '0', reset: true } });
+    expect(generationChanges).toEqual([{ storage: 'reset', queue: 'reset' }]);
+
+    // The stale reply finishes with revision 50; it must not advance the reset baseline.
+    releaseStale({
+      kind: 'void',
+      revision: '50',
+      revisionAdvanced: true,
+      searchChangedBuckets: [],
+      unchangedViews: [],
+    });
+    await inFlightPreReset;
+    expect(emitMock).not.toHaveBeenCalledWith(
+      'graphql-cache://cache-hydrated',
+      expect.anything()
+    );
+
+    // Post-reset hydration at revision 1 publishes normally.
+    await host.hydrateQuery({
+      generation: TEST_AUTHORITY_GENERATION,
+      query: '{ user { id } }',
+      data: { user: { id: 'u-1' } },
+    });
+    expect(emitMock).toHaveBeenCalledWith(
+      'graphql-cache://cache-hydrated',
+      expect.objectContaining({ revision: '1' })
+    );
+    host.dispose();
+  });
+
+  it('delivers same-epoch cache-changed below a later hydration revision, but drops pre-reset revisions', async () => {
+    const host = createTauriCacheHost({ scope: 'scope-1' });
+    const changes: string[] = [];
+    host.onCacheChanged((revision) => changes.push(revision));
+    await host.readQuery({ query: '{ x }' });
+    const notifyChanged = eventCallbacks.get('graphql-cache://cache-changed')!;
+    const notifyHydrated = eventCallbacks.get(
+      'graphql-cache://cache-hydrated'
+    )!;
+
+    // A same-epoch hydration at 12 must not suppress an out-of-order write change at 11.
+    notifyHydrated({ payload: { revision: '12' } });
+    notifyChanged({ payload: { revision: '11' } });
+    expect(changes).toEqual(['11']);
+
+    // A reset at revision 51 fences strictly older pre-reset revisions like 50,
+    // including an out-of-order earlier reset event.
+    notifyChanged({ payload: { revision: '51', reset: true } });
+    notifyChanged({ payload: { revision: '50' } });
+    notifyChanged({ payload: { revision: '50', reset: true } });
+    expect(changes).toEqual(['11', '51']);
     host.dispose();
   });
 
@@ -511,6 +680,40 @@ describe('createTauriCacheHost', () => {
     // A failed engine never opens, but its readiness waiters settle.
     await expect(host.whenReady?.()).resolves.toBeUndefined();
     expect(host.isReady?.()).toBe(false);
+    host.dispose();
+  });
+
+  it('traces the native open with the outcome a stalled launch is judged by', async () => {
+    const outcomes: unknown[] = [];
+    const real = Telemetry.span.bind(Telemetry);
+    // The open is the first span a host starts.
+    vi.spyOn(Telemetry, 'span').mockImplementationOnce(((
+      name: string,
+      operation: (span: Span) => Promise<unknown>
+    ) =>
+      real(name, (span) => {
+        vi.spyOn(span, 'setAttr').mockImplementation((key, value) => {
+          if (key === 'graphql_cache.native.init.outcome')
+            outcomes.push([name, value]);
+        });
+        return operation(span);
+      })) as typeof Telemetry.span);
+    const failed = Promise.withResolvers<Error>();
+    invokeMock.mockImplementation((command: string) =>
+      command === 'graphql_cache_init_with_schema'
+        ? Promise.reject(
+            new Error(
+              'graphql cache ipc timeout: graphql_cache_init_with_schema'
+            )
+          )
+        : Promise.resolve(null)
+    );
+    const host = createTauriCacheHost({
+      scope: 'scope-1',
+      onInitializationError: failed.resolve,
+    });
+    await failed.promise;
+    expect(outcomes).toEqual([['graphql_cache.native.init', 'timeout']]);
     host.dispose();
   });
 

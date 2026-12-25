@@ -2,8 +2,8 @@
 
 This crate provides webhook management, Kafka event ingestion, workspace and
 filter matching, FIFO SQS fan-out, tracked HTTP delivery, and retry handling.
-`document_storage_service` composes the production adapters and runs both the
-Kafka consumer and the queue worker.
+`event_stream_service` runs the Kafka ingestion consumer, and
+`document_storage_service` the management API and the queue worker.
 
 ## Management and validation
 
@@ -90,9 +90,7 @@ What is delivered, to whom, and in what shape is declared by each event's
 `crates/platform/events/event_access`, model in `crates/platform/events/event_access/ACCESS_MODEL.md`) and
 normalized by `event_stream_core::normalize`,
 shared with live streams; `core/src/ingestion.rs` only maps the declared
-`Audience` to webhook workspaces. Internal events are skipped. `Preview`
-events reach a webhook only when its creator has the `public-event-stream`
-feature flag. Live streams (`GET /events/stream`) live in
+`Audience` to webhook workspaces. Internal events are skipped. Live streams (`GET /events/stream`) live in
 `crates/platform/events/event_stream`. It supports these event names:
 
 - Documents: `document.created`, `document.updated`, `document.deleted`,
@@ -237,11 +235,7 @@ shared with live streams.
 `events` entries are exact names, a family wildcard such as `document.*`, or
 `*`. Wildcards expand at match time against the event catalog
 (`event_stream_core::catalog`), so a new event in a family arrives without
-editing the webhook. They need the `public-event-stream` feature flag for the
-webhook's creator; without it a wildcard, `*` included, is a literal name that
-matches nothing, as before, and any `*` string is accepted as such. (Live
-streams honour `*` without the flag.) For a flagged creator a `*` entry that
-is neither `*` nor `family.*` is a 400.
+editing the webhook. A `*` entry that is neither `*` nor `family.*` is a 400.
 
 ```json
 [
@@ -266,8 +260,8 @@ column, protected by the `webhook_filters_is_array` constraint. It narrows by
 owner workspace (`webhook_workspace_status_idx`), probes the
 `webhook_filters_gin_idx` `jsonb_path_ops` GIN index for the exact name, the
 family wildcard and `*`, and rechecks with JSONPath that one filter element
-matches both the event and the ID. Ingestion then applies the creator's flag
-to wildcard and preview matches and checks `entity_types`.
+matches both the event and the ID. Ingestion then checks wildcard matches and
+`entity_types`.
 
 ### Ordering and delivery guarantees
 

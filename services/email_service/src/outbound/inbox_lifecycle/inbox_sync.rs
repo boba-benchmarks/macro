@@ -35,7 +35,11 @@ pub(crate) struct PgInboxSync(pub PgPool);
 #[derive(Clone)]
 pub(crate) struct GmailInboxSync(pub GmailApi);
 #[derive(Clone)]
-pub(crate) struct InboxSyncSqs(pub sqs_client::SQS);
+/// Inbox sync's queues, and the CRM population requests its stored mail makes.
+pub(crate) struct InboxSyncSqs(
+    pub sqs_client::SQS,
+    pub crate::outbound::crm_population::CrmPopulation,
+);
 #[derive(Clone)]
 pub(crate) struct InboxSyncEffects {
     pub gmail_history: email_core::mailbox::gmail_history::GmailHistoryService<
@@ -109,6 +113,14 @@ impl InboxSyncQueue for InboxSyncSqs {
             .await
             .map_err(Into::into)
     }
+
+    async fn request_crm_population(
+        &self,
+        link_id: Uuid,
+        contacts: Vec<email_types::service::backfill::PopulateCrmContactPayload>,
+    ) -> Result<(), Self::Err> {
+        self.1.request(link_id, contacts).await.map_err(Into::into)
+    }
 }
 
 impl MacroEventBroker for InboxSyncEffects {
@@ -130,6 +142,10 @@ impl InboxSyncRefresher for InboxSyncEffects {
                 RefreshEmailEvent::DeleteMessage { link_id }
             }
             InboxSyncRefresh::UpdateLabels(link_id) => RefreshEmailEvent::UpdateLabels { link_id },
+            InboxSyncRefresh::LabelCatalog(link_id) => RefreshEmailEvent::LabelCatalogUpdated {
+                link_id,
+                traceparent: email_core::trace_context::current(),
+            },
         };
         crate::pubsub::util::cg_refresh_email(&self.connection_gateway_client, owner, event).await;
     }

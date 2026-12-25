@@ -18,7 +18,10 @@ use calendar_events_core::models::{
 use calendar_events_core::ports::GoogleCalendarSyncRepository;
 use calendar_events_core::service::{CalendarService, GoogleCalendarBackfillFailureService};
 use calendar_events_core::team::{CalendarTeamRepository, TeamCalendarSharing};
-use calendar_events_core::time_zone::{TimeZoneFacts, TimeZoneSettingsChange, TimeZoneUpdate};
+use calendar_events_core::time_zone::{
+    ReminderTimeZone, ReminderTimeZoneSource, ReminderTimeZones, TimeZoneFacts,
+    TimeZoneSettingsChange, TimeZoneSource, TimeZoneUpdate,
+};
 use chrono::{Duration, SubsecRound, TimeZone};
 use macro_db_migrator::MACRO_DB_MIGRATIONS;
 
@@ -157,6 +160,7 @@ fn timed_upsert(
             organizer_name: Some("Organizer".to_string()),
             creator_email: Some("creator@example.com".to_string()),
             creator_name: Some("Creator".to_string()),
+            color_id: None,
             conference_url: None,
             conference_provider: None,
             sequence,
@@ -714,6 +718,7 @@ async fn removing_calendar_scope_disables_sources_and_fences_the_running_job(poo
         )
         .await
         .unwrap();
+    assert!(!enabled.calendar_disabled);
     let google_job = enabled
         .jobs
         .iter()
@@ -788,6 +793,7 @@ async fn removing_calendar_scope_disables_sources_and_fences_the_running_job(poo
         .await
         .unwrap();
     assert!(downgraded.changed);
+    assert!(downgraded.calendar_disabled);
     assert!(downgraded.jobs.is_empty());
 
     let state = sqlx::query!(
@@ -830,6 +836,7 @@ async fn removing_calendar_scope_disables_sources_and_fences_the_running_job(poo
         )
         .await
         .unwrap();
+    assert!(!reenabled.calendar_disabled);
     assert_eq!(reenabled.jobs.len(), 1);
     assert_eq!(
         sqlx::query_scalar!(
@@ -958,7 +965,7 @@ async fn a_broad_scope_only_grant_is_turned_off_and_a_new_grant_reimports(pool: 
         repo.disable_google_accounts_without_calendar_capability()
             .await
             .unwrap(),
-        1
+        vec![link_id]
     );
     let state = sqlx::query!(
         r#"
@@ -996,7 +1003,7 @@ async fn a_broad_scope_only_grant_is_turned_off_and_a_new_grant_reimports(pool: 
         repo.disable_google_accounts_without_calendar_capability()
             .await
             .unwrap(),
-        0
+        Vec::<Uuid>::new()
     );
 
     let reenabled = repo
@@ -2176,6 +2183,7 @@ async fn listing_keeps_the_series_event_beside_the_exception_and_its_link(pool: 
         title: Some("Edited title".to_string()),
         description: None,
         location: None,
+        color_id: None,
         status: Some(EventStatus::Tentative),
         attendees: Some(vec![CalendarAttendee {
             response_status: AttendeeResponseStatus::Declined,
@@ -2280,6 +2288,7 @@ async fn occurrence_attendee_override_shadows_the_series_response(pool: PgPool) 
         title: None,
         description: None,
         location: None,
+        color_id: None,
         status: Some(EventStatus::Confirmed),
         attendees: Some(vec![CalendarAttendee {
             response_status: AttendeeResponseStatus::Declined,
@@ -2348,6 +2357,7 @@ async fn occurrence_content_override_shadows_the_series_content(pool: PgPool) {
     );
     upsert.event.description = Some("Series description".to_string());
     upsert.event.location = Some("Series room".to_string());
+    upsert.event.color_id = Some("1".to_string());
 
     let edited_start = Utc.with_ymd_and_hms(2026, 7, 25, 14, 0, 0).unwrap();
     let recurrence_id = edited_start.to_rfc3339();
@@ -2369,6 +2379,7 @@ async fn occurrence_content_override_shadows_the_series_content(pool: PgPool) {
         title: Some("Edited title".to_string()),
         description: Some("Only this occurrence changed".to_string()),
         location: None,
+        color_id: Some("11".to_string()),
         status: Some(EventStatus::Tentative),
         attendees: None,
     }];
@@ -2408,10 +2419,12 @@ async fn occurrence_content_override_shadows_the_series_content(pool: PgPool) {
             event.title.as_str(),
             event.description.as_deref(),
             event.location.as_deref(),
+            event.color_id.as_deref(),
             event.status,
             copy.title.as_str(),
             copy.description.as_deref(),
             copy.location.as_deref(),
+            copy.color_id.as_deref(),
         )
     };
     assert_eq!(
@@ -2420,10 +2433,12 @@ async fn occurrence_content_override_shadows_the_series_content(pool: PgPool) {
             "Edited title",
             Some("Only this occurrence changed"),
             Some("Series room"),
+            Some("11"),
             EventStatus::Tentative,
             "Edited title",
             Some("Only this occurrence changed"),
             Some("Series room"),
+            Some("11"),
         ),
         "the exception's content replaces the series content on the entity and its copy, \
          and a field the exception leaves unset inherits the series value"
@@ -2435,10 +2450,12 @@ async fn occurrence_content_override_shadows_the_series_content(pool: PgPool) {
             "Series title",
             Some("Series description"),
             Some("Series room"),
+            Some("1"),
             EventStatus::Confirmed,
             "Series title",
             Some("Series description"),
             Some("Series room"),
+            Some("1"),
         ),
         "a sibling occurrence keeps the series content"
     );
@@ -2481,6 +2498,7 @@ async fn mention_preview_shows_the_previewed_occurrences_content(pool: PgPool) {
         title: Some("Edited title".to_string()),
         description: Some("Only this occurrence changed".to_string()),
         location: None,
+        color_id: None,
         status: None,
         attendees: None,
     }];
@@ -2570,6 +2588,7 @@ async fn explicitly_empty_override_attendees_do_not_inherit_the_series_list(pool
         title: None,
         description: None,
         location: None,
+        color_id: None,
         status: Some(EventStatus::Confirmed),
         attendees: Some(Vec::new()),
     }];
@@ -3756,15 +3775,53 @@ async fn mutation_target_resolves_only_for_visible_requesters(pool: PgPool) {
             .is_some_and(|actor| actor.matches(&inbox))
     );
 
+    let private_link_id = insert_link(&pool, owner_id).await;
+    let private_inbox = format!("calendar-{private_link_id}@example.com");
+    let delegate_own_link_id = insert_link(&pool, delegate_id).await;
+    let delegate_own_inbox = format!("calendar-{delegate_own_link_id}@example.com");
+
     let delegated = repo
         .get_event_mutation_target(delegate_id, event_id, None)
         .await
         .unwrap()
         .expect("delegate sees the mutation target");
     assert_eq!(delegated.token_identity.email_address, inbox);
+    let delegated_actor = delegated
+        .actor
+        .as_ref()
+        .expect("delegate carries their own and linked acting inboxes");
     assert!(
-        delegated.actor.is_none(),
-        "a delegate without their own inbox has no actor"
+        delegated_actor.matches(&inbox),
+        "linked inbox can answer for itself"
+    );
+    assert!(
+        delegated_actor.matches(&delegate_own_inbox),
+        "delegate keeps their own inbox"
+    );
+    assert!(
+        !delegated_actor.matches(&private_inbox),
+        "unlinked sibling inbox of the child account is excluded"
+    );
+    assert_eq!(
+        delegated_actor.inbox(link_id).map(|inbox| inbox.ownership),
+        Some(calendar_events_core::models::InboxOwnership::Linked)
+    );
+    assert!(
+        delegated.copy_inbox().is_none(),
+        "linked inbox is not treated as directly owned copy_inbox"
+    );
+
+    let owner_after = repo
+        .get_event_mutation_target(owner_id, event_id, None)
+        .await
+        .unwrap()
+        .expect("owner still sees the mutation target");
+    assert!(
+        !owner_after
+            .actor
+            .as_ref()
+            .is_some_and(|actor| actor.matches(&delegate_own_inbox)),
+        "macro_user_links never grants the child account access to the primary account's inbox"
     );
 
     let hidden = repo
@@ -4406,6 +4463,7 @@ fn reminder_upsert(
             organizer_name: None,
             creator_email: None,
             creator_name: None,
+            color_id: None,
             conference_url: None,
             conference_provider: None,
             sequence: 0,
@@ -4853,7 +4911,10 @@ async fn dispatch_repo_sweeps_claims_and_completes(pool: PgPool) {
     let resolved = repo.find_due_reminder(firing).await.unwrap().unwrap();
     assert_eq!(resolved.owner_id, owner_id);
     assert_eq!(resolved.title, "Reminder subject");
-    assert_eq!(resolved.display_time_zone.as_deref(), Some("UTC"));
+    assert_eq!(
+        resolved.time_zones.resolve().map(|zone| zone.time_zone),
+        Some(chrono_tz::Tz::UTC)
+    );
     assert!(!resolved.declined);
 
     let retry_before = now - Duration::minutes(5);
@@ -4885,6 +4946,113 @@ async fn dispatch_repo_sweeps_claims_and_completes(pool: PgPool) {
             .unwrap(),
         Vec::new(),
         "a completed delivery stops the firing being due"
+    );
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn due_reminder_reads_the_owners_time_zone(pool: PgPool) {
+    let owner_id = "macro|reminder-time-zone@example.com";
+    insert_user(&pool, owner_id).await;
+    let link_id = insert_link(&pool, owner_id).await;
+    let repo = PgCalendarRepository::new(pool.clone());
+    let (account_id, _) = provider_ids(&repo, link_id).await;
+    let calendar =
+        |provider_calendar_id: &str, time_zone: &str, is_primary: bool| ProviderCalendar {
+            provider_calendar_id: provider_calendar_id.to_string(),
+            name: provider_calendar_id.to_string(),
+            description: None,
+            time_zone: Some(time_zone.to_string()),
+            color: None,
+            access_role: Some("owner".to_string()),
+            is_primary,
+            is_selected: true,
+            default_reminders: Vec::new(),
+        };
+    repo.upsert_calendar_fixture(account_id, calendar("primary", "America/New_York", true))
+        .await
+        .unwrap();
+    let bookings_calendar_id = repo
+        .upsert_calendar_fixture(account_id, calendar("bookings", "Asia/Tokyo", false))
+        .await
+        .unwrap();
+    let starts_at = (Utc::now() + Duration::minutes(10)).trunc_subsecs(0);
+
+    // A booking page writes the guest's zone onto the event it books.
+    let mut booked = reminder_upsert(
+        owner_id,
+        link_id,
+        (account_id, bookings_calendar_id),
+        "booked-by-a-guest",
+        starts_at,
+        popup_reminders(&[10]),
+    );
+    let guest_zone = Some("America/Los_Angeles".to_string());
+    for time in std::iter::once(&mut booked.event.time).chain(
+        booked
+            .occurrences
+            .iter_mut()
+            .map(|occurrence| &mut occurrence.time),
+    ) {
+        if let EventTime::Timed { time_zone, .. } = time {
+            time_zone.clone_from(&guest_zone);
+        }
+    }
+    repo.upsert_event_fixture(booked).await.unwrap();
+    let due = repo
+        .due_reminder_firings(Utc::now(), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+
+    let unset = repo.find_due_reminder(&due[0]).await.unwrap().unwrap();
+    assert_eq!(
+        unset.time_zones,
+        ReminderTimeZones {
+            recipient_setting: None,
+            recipient_primary_calendar: Some("America/New_York".to_string()),
+            event: guest_zone.clone(),
+            calendar: Some("Asia/Tokyo".to_string()),
+        }
+    );
+    let facts = repo.time_zone_facts(owner_id).await.unwrap();
+    assert_eq!(
+        (
+            unset.time_zones.recipient_setting.as_deref(),
+            unset.time_zones.recipient_primary_calendar.as_deref(),
+        ),
+        (facts.setting.as_deref(), facts.primary_calendar.as_deref()),
+        "the reminder reads the owner's zone as time_zone_facts does"
+    );
+    assert_eq!(
+        unset.time_zones.resolve(),
+        Some(ReminderTimeZone {
+            time_zone: chrono_tz::Tz::America__New_York,
+            source: ReminderTimeZoneSource::Recipient(TimeZoneSource::PrimaryCalendar),
+        }),
+        "with no setting, the owner's primary calendar answers, not the guest's zone"
+    );
+
+    repo.set_time_zone_settings(
+        owner_id,
+        TimeZoneSettingsChange {
+            time_zone: TimeZoneUpdate::Set(chrono_tz::Tz::America__Chicago),
+            ask_to_update: None,
+        },
+    )
+    .await
+    .unwrap();
+    let chosen = repo.find_due_reminder(&due[0]).await.unwrap().unwrap();
+    assert_eq!(
+        chosen.time_zones.recipient_setting,
+        repo.time_zone_facts(owner_id).await.unwrap().setting
+    );
+    assert_eq!(
+        chosen.time_zones.resolve(),
+        Some(ReminderTimeZone {
+            time_zone: chrono_tz::Tz::America__Chicago,
+            source: ReminderTimeZoneSource::Recipient(TimeZoneSource::Setting),
+        }),
+        "the owner's chosen zone answers"
     );
 }
 
@@ -8074,6 +8242,7 @@ mod mention_join_link;
 mod nul_characters;
 mod organizer_calendar;
 mod source_access;
+mod stand_in_copies;
 mod sync_health;
 
 mod replacement;

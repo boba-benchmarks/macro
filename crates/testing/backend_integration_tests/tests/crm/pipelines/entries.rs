@@ -1,5 +1,6 @@
 //! The Pipelines card: entries for records, read from the references to them,
-//! the viewer's grants on the pipelines holding them, and one live guard.
+//! the viewer's grants on the pipelines holding them, and those pipelines'
+//! live tables, each at one version.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -111,6 +112,19 @@ async fn entries_list_referencing_rows_from_visible_live_pipelines(pool: PgPool)
     pipelines.dedup();
     assert_eq!(pipelines.len(), 2);
     assert!(pipelines.contains(&private.id) && pipelines.contains(&shared.id));
+    let activity = owner[0].pipeline.pipeline.last_activity_column_id.unwrap();
+    let expected_activity = owner[0].cells[&activity].clone();
+    assert!(matches!(expected_activity, PropertyValue::Date(_)));
+    for entry in &owner {
+        let column = entry.pipeline.pipeline.last_activity_column_id.unwrap();
+        assert_eq!(entry.cells.get(&column), Some(&expected_activity));
+        assert!(
+            entry
+                .columns
+                .iter()
+                .any(|field| field.column.id == column && !field.writable)
+        );
+    }
     let private_entries = owner
         .iter()
         .filter(|e| e.pipeline.pipeline.id == private.id)
@@ -125,7 +139,7 @@ async fn entries_list_referencing_rows_from_visible_live_pipelines(pool: PgPool)
     );
     assert!(private_entries.iter().all(|e| e.record_id == company
         && e.pipeline.grant == AccessLevel::Owner
-        && e.columns.len() == 6
+        && e.columns.len() == 7
         && e.cells.contains_key(&private.primary_column_id)));
     match &private_rows[0] {
         OpResult::Rows {
@@ -248,9 +262,9 @@ async fn entries_come_only_from_primary_references_of_tracked_pipelines(pool: Pg
             (second.id, second_row, company)
         ]
     );
-    assert_eq!(entries[0].columns.len(), 7);
+    assert_eq!(entries[0].columns.len(), 8);
     assert!(entries[0].cells.contains_key(&partner));
-    assert_eq!(entries[1].columns.len(), 6);
+    assert_eq!(entries[1].columns.len(), 7);
 
     // One pipeline's rows, for each record its primary column names.
     let view = access(&a, tracked.id, EntityType::CrmPipeline, OWNER).await;
@@ -437,10 +451,12 @@ async fn entry_grants(s: &Service, viewer: &str, record: Uuid) -> BTreeMap<Uuid,
 }
 
 /// Another team's pipeline can hold a record this team works on. Its entries
-/// reach only those it is shared with, never this team's viewer, whatever
-/// grants the viewer holds on their own team's pipelines.
+/// reach only someone who can read both the pipeline and the record: never
+/// this team's viewer, whatever grants they hold on their own team's
+/// pipelines, nor the other team's members it is shared with, who cannot read
+/// another team's record.
 #[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
-async fn entries_leave_out_another_teams_pipeline_holding_the_record(pool: PgPool) {
+async fn entries_reach_only_readers_of_both_the_pipeline_and_the_record(pool: PgPool) {
     let (s, _db, a, team, company) = fixture(&pool).await;
     let lead = fresh_user(&pool, Some(team)).await;
     let viewer = fresh_user(&pool, Some(team)).await;
@@ -516,10 +532,11 @@ async fn entries_leave_out_another_teams_pipeline_holding_the_record(pool: PgPoo
             (viewed.id, AccessLevel::View),
         ])
     );
-    // The other team's pipeline does hold the company, for those it is shared with.
+    // The other team's members can edit its pipeline but cannot read the
+    // company, so its entry does not reach them.
     assert_eq!(
         entry_grants(&s, &rival_teammate, company).await,
-        BTreeMap::from([(rivals.id, AccessLevel::Edit)])
+        BTreeMap::new()
     );
     // Only this pipeline: whether the rival's source ids were cached before
     // the move decides whether they also see the team's shared pipeline.

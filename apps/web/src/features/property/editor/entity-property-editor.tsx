@@ -1,5 +1,7 @@
 import { t } from '@app/lib/i18n';
+import { EntityIcon } from '@core/component/EntityIcon';
 import { useUserId } from '@core/context/user';
+import { fireAndForget } from '@core/util/fireAndForget';
 import type { ListNavActions } from '@core/util/useListKeyBindings';
 import CircleDashedEmpty from '@icon/system/regular/circle-dashed.svg';
 import { copyEntityReferences } from '@property/utils/copy-entity-references';
@@ -18,12 +20,16 @@ import {
   createMemo,
   createSignal,
   createUniqueId,
+  getOwner,
   Match,
   type Setter,
   Show,
   Switch,
+  untrack,
 } from 'solid-js';
 import { match } from 'ts-pattern';
+import { isAgentAssigneeId } from '../agent-assignee/agent-assignee';
+import { useProjectAgentGuard } from '../agent-assignee/project-agent-guard';
 import { SYSTEM_PROPERTY_IDS } from '../constants';
 import { useMaybePropertiesContext } from '../context/PropertiesContext';
 import { PickerRowsSkeleton } from '../editors/picker-skeleton';
@@ -41,12 +47,13 @@ import {
 import { OptionCheckBox } from '../editors/selectors/OptionCheckBox';
 import { useOutsideAssignees } from '../editors/selectors/outside-assignees';
 import { usePropertyEntityDisplay } from '../hooks/usePropertyEntityDisplay';
-import { useAgentAssignees } from '../queries/agent-assignees';
+import { useAssignableAgents } from '../queries/agent-assignees';
 import type {
   Property,
   PropertyApiValues,
   PropertyDefinitionDomain,
 } from '../types';
+import { propertyNameInSentence } from '../utils/system-labels';
 import { createGuardedHighlight } from './guarded-highlight';
 import { useEntitiesForProperty } from './hooks/useEntitiesForProperty';
 import { type SavedValueState, SavedValueStatus } from './saved-value-status';
@@ -60,6 +67,37 @@ type EntityPropertyRow =
       /** A section's heading above the row. */
       heading?: string;
     };
+
+/** Saves once the person confirms; a declined pick saves nothing. */
+async function saveOnceConfirmed(answer: Promise<boolean>, save: () => void) {
+  if (await answer) save();
+}
+
+const SEARCH_FOR_ENTITY: Record<string, () => string> = {
+  USER: () => t('taskProperties.searchForUser'),
+  DOCUMENT: () => t('taskProperties.searchForDocument'),
+  CHANNEL: () => t('taskProperties.searchForChannel'),
+  PROJECT: () => t('taskProperties.searchForFolder'),
+  CHAT: () => t('taskProperties.searchForChat'),
+  COMPANY: () => t('taskProperties.searchForCompany'),
+  CONTACT: () => t('taskProperties.searchForContact'),
+  THREAD: () => t('taskProperties.searchForThread'),
+  TASK: () => t('taskProperties.searchForTask'),
+  INITIATIVE: () => t('taskProperties.searchForInitiative'),
+  DATABASE_ROW: () => t('taskProperties.searchForDatabaseRow'),
+  CALENDAR_EVENT: () => t('taskProperties.searchForCalendarEvent'),
+  CALL_RECORD: () => t('taskProperties.searchForCallRecord'),
+};
+
+function searchForEntityPlaceholder(
+  property: { specificEntityType?: string | null } | undefined
+): string {
+  const type = property?.specificEntityType;
+  return (
+    (type ? SEARCH_FOR_ENTITY[type]?.() : undefined) ??
+    t('taskProperties.searchForEntity')
+  );
+}
 
 function selectedEntityRefs(
   property: Property | PropertyDefinitionDomain
@@ -96,7 +134,7 @@ export function EntityPropertyEditor(props: {
     return property.id;
   };
   const isAssignees = () => definitionId() === SYSTEM_PROPERTY_IDS.ASSIGNEES;
-  const agents = useAgentAssignees(isAssignees);
+  const agents = useAssignableAgents(isAssignees).agents;
   const team = useTeamMembers(isAssignees);
   const [localSelectedRefs, setLocalSelectedRefs] = createSignal(
     props.property ? selectedEntityRefs(props.property) : []
@@ -138,9 +176,7 @@ export function EntityPropertyEditor(props: {
   });
 
   createEffect(() => {
-    const entityTypeLabel =
-      props.property?.specificEntityType?.toLowerCase() || 'entity';
-    props.setPlaceholder(`Search for ${entityTypeLabel}...`);
+    props.setPlaceholder(searchForEntityPlaceholder(props.property));
   });
 
   createEffect(() => {
@@ -156,7 +192,18 @@ export function EntityPropertyEditor(props: {
       entity_id: entity.id,
       entity_type: entityType,
     };
-    props.onSubmit(entityRef);
+    const ask = projectAgentGuard();
+    if (!ask) {
+      props.onSubmit(entityRef);
+      return;
+    }
+    const before = localSelectedRefs();
+    fireAndForget(
+      saveOnceConfirmed(ask(before, [...before, entityRef]), () =>
+        props.onSubmit(entityRef)
+      ),
+      'property-editor'
+    );
   };
 
   const canGroupMultiValues = () => {
@@ -326,8 +373,13 @@ export function EntityPropertyEditor(props: {
     if (!entityType) return;
     const selectedIds = localSelectedIds();
     setOpenOrderFrozen(true);
-    const nextRefs = localSelectedRefs().filter(
-      (ref) => ref.entity_id !== entity.id
+    // Picking an agent for Assignees replaces the agent there.
+    const replacesAgent = isAssignees() && isAgentAssigneeId(entity.id);
+    const savedRefs = localSelectedRefs();
+    const nextRefs = savedRefs.filter(
+      (ref) =>
+        ref.entity_id !== entity.id &&
+        !(replacesAgent && isAgentAssigneeId(ref.entity_id))
     );
     if (!selectedIds.includes(entity.id)) {
       nextRefs.push({ entity_id: entity.id, entity_type: entityType });
@@ -342,15 +394,49 @@ export function EntityPropertyEditor(props: {
       }
     }
 
-    setLocalSelectedRefs(nextRefs);
-    props.onSave(
-      {
-        valueType: 'ENTITY',
-        refs: nextRefs.length > 0 ? nextRefs : null,
-      },
-      event
+    const save = () => {
+      setLocalSelectedRefs(nextRefs);
+      props.onSave(
+        {
+          valueType: 'ENTITY',
+          refs: nextRefs.length > 0 ? nextRefs : null,
+        },
+        event
+      );
+    };
+    const ask = projectAgentGuard();
+    if (!ask) {
+      save();
+      return;
+    }
+    fireAndForget(
+      saveOnceConfirmed(ask(savedRefs, nextRefs), save),
+      'property-editor'
     );
   };
+
+  // A project asks before a new agent joins it while tasks are already in
+  // it, as its Assignees menu does.
+  const editorOwner = getOwner();
+  const guardedProjectId = createMemo(() => {
+    const entity = props.outsideTeamEntity;
+    return isAssignees() && entity?.entityType === 'initiative'
+      ? entity.id
+      : undefined;
+  });
+  const projectAgentGuard = createMemo(() => {
+    const projectId = guardedProjectId();
+    if (!projectId) return undefined;
+    return untrack(() =>
+      useProjectAgentGuard({
+        projectId,
+        agentName: (id) =>
+          users()?.find((user) => user.id === id)?.name ||
+          t('taskProperties.agent'),
+        owner: editorOwner,
+      })
+    );
+  });
 
   const clearAllEntities = (event?: KeyboardEvent | MouseEvent) => {
     if (!showClearAllRow()) return;
@@ -416,8 +502,8 @@ export function EntityPropertyEditor(props: {
                   <Switch
                     fallback={
                       props.searchValue().trim()
-                        ? 'No matching entities found'
-                        : 'No entities available'
+                        ? t('taskProperties.noMatchingEntities')
+                        : t('taskProperties.noEntitiesAvailable')
                     }
                   >
                     <Match when={isAssignees() && team.isError()}>
@@ -432,7 +518,9 @@ export function EntityPropertyEditor(props: {
             <SavedValueStatus
               state={props.savedValueState}
               valuesLabel={
-                props.property?.displayName.toLowerCase() ?? 'values'
+                props.property
+                  ? propertyNameInSentence(props.property)
+                  : t('taskProperties.values')
               }
             />
           </Show>
@@ -485,8 +573,11 @@ export function EntityPropertyEditor(props: {
               <Match when={row.type === 'clear'}>
                 <CircleDashedEmpty class="size-4 text-ink-muted opacity-50" />
                 <span class="min-w-0 flex-1 truncate text-ink-muted">
-                  Clear all{' '}
-                  {props.property?.displayName.toLowerCase() ?? 'entities'}
+                  {t('taskProperties.clearAll', {
+                    property: props.property
+                      ? propertyNameInSentence(props.property)
+                      : t('taskProperties.entities'),
+                  })}
                 </span>
               </Match>
               <Match when={row.type === 'entity' && row.entity}>
@@ -513,7 +604,10 @@ function EntityRowContent(props: {
 }) {
   const { icon } = usePropertyEntityDisplay(
     () => props.entity.id,
-    () => getEntityType(props.entity)
+    () =>
+      props.entity.kind === 'database_row'
+        ? undefined
+        : getEntityType(props.entity)
   );
 
   return (
@@ -522,10 +616,37 @@ function EntityRowContent(props: {
         <OptionCheckBox checked={Boolean(props.selected)} multiselect />
       </Show>
       <span class="size-4 flex items-center justify-center shrink-0">
-        {icon()}
+        <Show when={props.entity.kind === 'database_row'} fallback={icon()}>
+          <EntityIcon
+            targetType="database"
+            appearance={
+              props.entity.kind === 'database_row'
+                ? props.entity.data.databaseAppearance
+                : undefined
+            }
+            size="xs"
+          />
+        </Show>
       </span>
-      <div class="flex-1 text-left">
-        <p class="text-sm font-medium">{getEntityName(props.entity)}</p>
+      <div class="flex-1 min-w-0 text-left">
+        <p class="truncate text-sm font-medium">
+          {getEntityName(props.entity)}
+          <Show
+            when={
+              props.entity.kind === 'database_row' &&
+              (props.entity.data.databaseName || props.entity.data.tableName)
+            }
+          >
+            {' '}
+            <span class="font-normal opacity-50">
+              {props.entity.kind === 'database_row'
+                ? [props.entity.data.databaseName, props.entity.data.tableName]
+                    .filter(Boolean)
+                    .join(' · ')
+                : ''}
+            </span>
+          </Show>
+        </p>
       </div>
     </>
   );

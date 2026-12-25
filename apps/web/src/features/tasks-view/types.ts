@@ -1,3 +1,4 @@
+import type { ColumnLayout } from '@app/components/list/columns/column-layout';
 import type { FacetSelection, SortSelection } from '@app/features/soup';
 import type { TaskComposerContext } from '../task-composer/core/context';
 import type {
@@ -57,7 +58,7 @@ export type TaskDetailTarget = {
 };
 
 export type TasksViewState = {
-  layout: 'list' | 'board' | 'gantt';
+  layout: 'list' | 'board' | 'gantt' | 'tree';
   tab: TasksTab;
   search: string;
   groupBy: TaskGroupBy;
@@ -66,7 +67,14 @@ export type TasksViewState = {
   dueDate?: TaskDueDateFilter;
   startDate?: TaskStartDateFilter;
   collapsedGroupIds: string[];
+  /** Parent tasks whose subtasks the tree layout hides. */
+  collapsedTaskIds: string[];
   collapsedSidebarSectionIds: string[];
+  /**
+   * The columns a person chose for the list and tree on this device; unset
+   * shows the defaults. A saved view has its own layout, outside this state.
+   */
+  columns?: ColumnLayout;
   /** Transient marker: never persist saved-view filter drafts in entry history. */
   savedViewActive?: boolean;
 };

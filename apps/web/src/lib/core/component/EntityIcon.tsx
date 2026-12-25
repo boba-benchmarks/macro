@@ -3,6 +3,7 @@ import {
   appearanceColor,
   type EntityAppearance,
 } from '@app/features/entity-appearance/core/appearance';
+import { companyLogoSrc } from './company-logo-src';
 import { ICON_SIZE_CLASSES } from './entity-icon-sizes';
 
 export { ICON_SIZE_CLASSES } from './entity-icon-sizes';
@@ -15,6 +16,8 @@ import {
   isBlockAlias,
   itemToBlockName,
 } from '@core/constant/allBlocks';
+import { isImageProxyUrl } from '@core/util/imageProxy';
+import { createNativeImageSrc } from '@core/util/nativeImageSrc';
 import type {
   ChannelEntity,
   DocumentEntity,
@@ -23,6 +26,7 @@ import type {
   ForeignEntity,
 } from '@entity';
 import AddressBookBold from '@icon/system/bold/address-book-bold.svg';
+import AppWindowBold from '@icon/system/bold/app-window-bold.svg';
 import BellSimpleBold from '@icon/system/bold/bell-simple-bold.svg';
 import BlueprintBold from '@icon/system/bold/blueprint-bold.svg';
 import BracketsCurlyBold from '@icon/system/bold/brackets-curly-bold.svg';
@@ -63,6 +67,7 @@ import TableBold from '@icon/system/bold/table-bold.svg';
 import UsersBold from '@icon/system/bold/users-bold.svg';
 import UsersThreeBold from '@icon/system/bold/users-three-bold.svg';
 import AddressBook from '@icon/system/regular/address-book.svg';
+import AppWindow from '@icon/system/regular/app-window.svg';
 import BellSimple from '@icon/system/regular/bell-simple.svg';
 import Blueprint from '@icon/system/regular/blueprint.svg';
 import BracketsCurly from '@icon/system/regular/brackets-curly.svg';
@@ -99,6 +104,7 @@ import PaintBrushBroad from '@icon/system/regular/paint-brush-broad.svg';
 import PenNib from '@icon/system/regular/pen-nib.svg';
 import PhoneCall from '@icon/system/regular/phone-call.svg';
 import SlidesIcon from '@icon/system/regular/presentation.svg';
+import Rows from '@icon/system/regular/rows.svg';
 import Shapes from '@icon/system/regular/shapes.svg';
 import Sparkle from '@icon/system/regular/sparkle.svg';
 import Spreadsheet from '@icon/system/regular/table.svg';
@@ -117,7 +123,7 @@ import { FileTypeMap } from '@service-storage/fileTypeMap';
 import type { ExternalChatProvider } from '@service-storage/generated/schemas/externalChatProvider';
 import type { FileType } from '@service-storage/generated/schemas/fileType';
 import { cn } from '@ui';
-import type { Component, JSX } from 'solid-js';
+import { type Component, createSignal, type JSX, Show } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 import { match } from 'ts-pattern';
 
@@ -151,6 +157,7 @@ export type EntityWithValidIcon =
   | 'initiative'
   | 'reminder'
   | 'external_chat'
+  | 'database_row'
   | 'saved_view';
 
 const ARCHIVE_EXTENSIONS = new Set(
@@ -224,6 +231,13 @@ export const ENTITY_ICON_CONFIGS: Record<EntityWithValidIcon, IconConfig> = {
     background: 'bg-blue/20',
     prettyName: 'Photoshop file',
   },
+  artifact: {
+    icon: AppWindow,
+    boldIcon: AppWindowBold,
+    foreground: 'text-accent',
+    background: 'bg-accent/20',
+    prettyName: 'Artifact',
+  },
   fig: {
     icon: FigmaLogo,
     boldIcon: FigmaLogoBold,
@@ -244,6 +258,13 @@ export const ENTITY_ICON_CONFIGS: Record<EntityWithValidIcon, IconConfig> = {
     foreground: 'text-code',
     background: 'bg-code/20',
     prettyName: 'Database',
+  },
+  database_row: {
+    icon: Rows,
+    boldIcon: Rows,
+    foreground: 'text-code',
+    background: 'bg-code/20',
+    prettyName: 'Database row',
   },
   form: {
     icon: ClipboardText,
@@ -576,6 +597,10 @@ function validateEntity(entity: string): EntityWithValidIcon {
 }
 
 export type EntityIconProps = {
+  /** Resolved company logo, supplied by the authorized entity projection. */
+  iconUrl?: string | null;
+  /** Custom image from the authorized company projection. */
+  customLogoFileId?: string | null;
   /** Shared per-entity presentation overrides; category icons omit this. */
   appearance?: EntityAppearance | null;
   /**
@@ -626,10 +651,15 @@ export function EntityIcon(props: EntityIconProps) {
   const config = () => getIconConfig(getName(), props.weight, props.provider);
   const sizeClass = () => ICON_SIZE_CLASSES[props.size ?? 'xs'];
   const isMonochrome = () => props.theme === 'monochrome';
+  const companyLogo = () => {
+    if (props.targetType !== 'crm_company') return;
+    return companyLogoSrc(props);
+  };
 
   return (
     <div
       class={cn(
+        'relative',
         sizeClass(),
         isMonochrome() ? 'text-current' : config().foreground,
         props.useBackground && config().background,
@@ -642,9 +672,46 @@ export function EntityIcon(props: EntityIconProps) {
       }}
     >
       {/* size-full: Safari needs a CSS size, not the SVG's % attributes. */}
-      <AppearanceGlyph appearance={props.appearance}>
-        <Dynamic component={config().icon} class="size-full" />
-      </AppearanceGlyph>
+      <Show
+        when={companyLogo()}
+        keyed
+        fallback={
+          <AppearanceGlyph appearance={props.appearance}>
+            <Dynamic component={config().icon} class="size-full" />
+          </AppearanceGlyph>
+        }
+      >
+        {(src) => {
+          const [state, setState] = createSignal<
+            'loading' | 'loaded' | 'failed'
+          >('loading');
+          const shownSrc = createNativeImageSrc(() => src, {
+            onError: () => setState('failed'),
+          });
+          return (
+            <>
+              <Show when={state() !== 'loaded'}>
+                <Dynamic component={config().icon} class="size-full" />
+              </Show>
+              <Show when={state() !== 'failed' && shownSrc()}>
+                {(shown) => (
+                  <img
+                    src={shown()}
+                    crossorigin={
+                      isImageProxyUrl(shown()) ? 'use-credentials' : 'anonymous'
+                    }
+                    alt=""
+                    class="absolute inset-0 size-full object-contain"
+                    classList={{ 'opacity-0': state() !== 'loaded' }}
+                    onLoad={() => setState('loaded')}
+                    onError={() => setState('failed')}
+                  />
+                )}
+              </Show>
+            </>
+          );
+        }}
+      </Show>
     </div>
   );
 }
@@ -719,6 +786,7 @@ type EntityIconData = { type: EntityData['type'] | 'saved_view' } & {
   hasIcsAttachment?: EmailEntity['hasIcsAttachment'];
   foreignSource?: ForeignEntity['foreignSource'];
   metadata?: ForeignEntity['metadata'];
+  initiativeId?: string | null;
 };
 
 /** The shared entity-to-icon mapping used by lists, previews, and drag images. */
@@ -748,7 +816,9 @@ export function getEntityIconType(entity: EntityIconData): EntityWithValidIcon {
     .with({ type: 'chat' }, () => 'chat')
     .with({ type: 'agent_session' }, () => 'agent')
     .with({ type: 'initiative' }, () => 'initiative')
-    .with({ type: 'project' }, () => 'project')
+    .with({ type: 'project' }, (e) =>
+      e.initiativeId ? 'initiative' : 'project'
+    )
     .with({ type: 'calendar_event' }, () => 'calendar')
     .with({ type: 'call' }, () => 'call')
     .with({ type: 'routine' }, () => 'routine')
@@ -784,9 +854,10 @@ export function getPreviewItemIconType(item: PreviewItem): EntityWithValidIcon {
   if (item.loading || item.access !== 'access') {
     return 'default';
   }
-  // A pipeline previews like an entity but is not one.
+  // Pipelines and database rows preview like entities but are not standalone entities.
   const { type } = item;
   if (type === 'crm_pipeline') return 'pipeline';
+  if (type === 'database_row') return 'database_row';
 
   return getEntityIconType({ ...item, type });
 }

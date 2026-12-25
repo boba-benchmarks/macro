@@ -7,10 +7,12 @@ import type {
   DatabaseView as DatabaseViewRecord,
   EditPipelineRequest,
   OpBatch,
+  PipelineSortField,
   StorageRow,
   StorageRowsQuery,
   TableDetail,
 } from '../../../generated/storage/types.gen';
+import { type MentionPart, wrapXml } from '../../mentions';
 import {
   type IterationOptions,
   iterate,
@@ -97,6 +99,37 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   readonly team = this.mappedField('teamId', (id) =>
     Team.byId(this.client, id),
   );
+
+  /**
+   * Link to this pipeline in the web app. It opens Customers on the pipeline.
+   *
+   * @readonly
+   */
+  webUrl(): string {
+    return `${this.client.webAppUrl}/app/companies/pipeline/${this.id}`;
+  }
+
+  /** Identity, loaded detail and link. Serialized handles carry their {@link webUrl}. */
+  override toJSON() {
+    return { ...super.toJSON(), url: this.webUrl() };
+  }
+
+  /**
+   * Chip linking to this pipeline. Mentioning it never shares the pipeline
+   * with a channel's members.
+   *
+   * @readonly
+   */
+  toMention(): MentionPart {
+    return {
+      tag: wrapXml('m-document-mention', {
+        documentId: this.id,
+        documentName: this.detail.peek()?.name ?? '',
+        blockName: 'pipeline',
+        blockParams: {},
+      }),
+    };
+  }
 
   /**
    * Rename this pipeline.
@@ -210,7 +243,8 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Require fields when entering a stage; an empty list removes that stage's rule.
+   * Require editable fields when entering a stage; an empty list removes the rule.
+   * The stage itself and formula, relation or read-only fields can't be required.
    *
    * @write
    * @idempotent
@@ -246,7 +280,7 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Read the backing table through the pipeline's authorization boundary.
+   * Read the authorized pipeline table.
    *
    * @readonly
    */
@@ -255,7 +289,7 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Saved card order through this pipeline's authorization boundary.
+   * Saved card order, read through this pipeline.
    *
    * @readonly
    * @mcp-exclude Takes a handle built from a listing record, which an MCP call can't reference.
@@ -303,7 +337,7 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Query pipeline rows, optionally restricting the query to typed row handles; `maxItems` caps the total.
+   * Query pipeline rows; `maxItems` caps the total.
    *
    * @readonly
    */
@@ -341,7 +375,9 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Add companies or contacts as entries (deals), filling fields by name: a
+   * Add companies or contacts as entries, filling fields by name.
+   *
+   * Values include a
    * stage by its label, a person as `'me'` or an email. A generic pipeline's
    * entries name no record, only fields. A record already in the pipeline is
    * not added again unless `allowDuplicates` (a separate second deal); its
@@ -382,7 +418,9 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Set fields of entries by name, all or nothing: a stage by its label, a
+   * Set entry fields by name, all or nothing.
+   *
+   * Values include a stage by its label, a
    * person as `'me'` or an email, `null` to empty. Name an entry, or a company
    * or contact with exactly one entry here. Pass `baseVersion` (from
    * {@link CrmPipeline.find}) to refuse the change if the pipeline changed
@@ -436,6 +474,8 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
+   * Delete entries by entry, company or contact.
+   *
    * Delete entries: each entry given, and every entry of each company or
    * contact given. The companies and contacts stay in the CRM. Returns the
    * deleted entries as they were.
@@ -543,13 +583,40 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
    * @destructive
    */
   async edit(
-    changes: EditPipelineRequest,
+    changes: Omit<EditPipelineRequest, 'viewSort'>,
   ): Promise<{ fields: PipelineField[]; version: number }> {
     const edited = await this.mutate((client) =>
       client.storage.editCrmPipeline({ path: { id: this.id }, body: changes }),
     );
     this.tableDetail.clear();
     return { fields: edited.fields, version: edited.version };
+  }
+
+  /**
+   * Sort a saved view by existing field names for everyone using it; All records is browser-local.
+   *
+   * Find the view through `(await pipeline.table()).views()`. Replaces its
+   * complete sort (`[]` clears it), preserving its filters and layout. A
+   * concurrent edit is refused; reread before retrying. Reopen the named view
+   * in the app, or read its detail afterwards, to confirm the saved order.
+   *
+   * @destructive
+   * @mcp-exclude Takes a view handle built from a pipeline table listing.
+   */
+  async setViewSort(
+    view: PipelineView,
+    sort: PipelineSortField[],
+  ): Promise<void> {
+    if (view.table.pipeline.id !== this.id)
+      throw new Error('View belongs to another pipeline');
+    await this.mutate((client) =>
+      client.storage.editCrmPipeline({
+        path: { id: this.id },
+        body: { viewSort: { viewId: view.id, sort } },
+      }),
+    );
+    this.tableDetail.clear();
+    view.table.pipeline.tableDetail.clear();
   }
 
   /**
@@ -576,7 +643,7 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Export up to 5000 entries as CSV; check `complete` before treating it as a full export.
+   * Export up to 5000 entries as CSV; check `complete` for a full export.
    *
    * Company and contact pipelines export Company and Domain (or Contact and
    * Email), then one column per field, with people as emails. Generic
@@ -597,7 +664,7 @@ export class CrmPipeline extends MacroEntity<AccessiblePipeline> {
   }
 
   /**
-   * Save up to 5000 entries as a CSV file; check `complete` before treating it as a full export.
+   * Save up to 5000 entries as a CSV file; check `complete` for a full export.
    *
    * Saved in the caller's Macro files, laid out as {@link CrmPipeline.exportCsv} returns it.
    *
@@ -772,13 +839,14 @@ export class PipelineView {
     readonly id: string,
   ) {}
 
-  /** A handle to a stored view within a pipeline table. */
+  /** Stored view handle by id. */
   static byId(table: PipelineTable, id: string): PipelineView {
     return new PipelineView(table, id);
   }
 
   /**
-   * The current view definition from the pipeline's shared schema cache.
+   * The current view definition. It is read from the pipeline's shared
+   * schema cache.
    *
    * @readonly
    */

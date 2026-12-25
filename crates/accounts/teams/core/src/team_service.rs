@@ -4,6 +4,7 @@ mod admission;
 mod builder_types;
 mod invite_link;
 pub mod invite_reminders;
+mod join_notification;
 mod subscription_terms;
 
 /// Concrete service outputs when replacing one builder dependency.
@@ -384,6 +385,7 @@ where
             Membership::Direct,
             SeatBilling::of_membership(added.seat_included),
             billing,
+            &join_method,
         )
         .await?;
 
@@ -2006,11 +2008,16 @@ where
             .await
             .map_err(JoinTeamError::TeamError)?;
         let mut team_member = accepted_invite.member.clone();
+        let join_method = TeamJoinMethod::InviteAccepted {
+            invite_id: accepted_invite.invite.id,
+            invited_by: accepted_invite.invite.invited_by.clone(),
+        };
         self.admit_member(
             &mut team_member,
             Membership::Invite(&accepted_invite),
             SeatBilling::of_membership(accepted_invite.seat_included),
             billing,
+            &join_method,
         )
         .await?;
 
@@ -2034,10 +2041,7 @@ where
             member_id: team_member.user_id.clone().into_owned(),
             teammate_ids,
             role: team_member.role,
-            join_method: TeamJoinMethod::InviteAccepted {
-                invite_id: accepted_invite.invite.id,
-                invited_by: accepted_invite.invite.invited_by,
-            },
+            join_method,
         }));
 
         Ok(team_member)
@@ -2700,11 +2704,25 @@ where
             .await
     }
 
-    #[tracing::instrument(skip(self), err)]
+    #[tracing::instrument(
+        skip_all,
+        fields(generic_domain = tracing::field::Empty),
+        err
+    )]
     async fn try_join_team_by_domain(
         &self,
         user_id: &MacroUserIdStr<'_>,
     ) -> Result<Option<TeamMember<'static>>, JoinTeamDirectlyError> {
+        // Anyone can get an address at a generic provider, so its domain
+        // never admits anyone, whatever a team stored: a team may have
+        // claimed the domain before the provider was listed.
+        let generic_domain =
+            is_generic_email_domain(user_id.email_part().lowercase().domain_part());
+        tracing::Span::current().record("generic_domain", generic_domain);
+        if generic_domain {
+            return Ok(None);
+        }
+
         let Some(team_id) = self.team_repository.get_team_id_by_domain(user_id).await? else {
             return Ok(None);
         };

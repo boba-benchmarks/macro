@@ -112,6 +112,9 @@ export type EntityItem<T extends QuickAccessEntity = QuickAccessEntity> =
     kind: 'entity';
     bucket: EntityBucket;
     data: T;
+    /** The member a typed search found this channel through, shown beside
+     * its name. */
+    matchedMember?: string;
   };
 
 export type UserItem = QuickAccessBase & {
@@ -202,11 +205,17 @@ export type QuickAccessListOptions<
   buckets: B;
   /** Search only this list; omitted values retain ordinary browse ordering. */
   searchTerm?: Accessor<string>;
+  /** Match each typed word only whole or as a run from a word's start, in
+   * the local ranking and the cache's search alike (Cmd+K and phone search).
+   * Other lists find a name holding the word's letters in order. */
+  unbrokenTermsOnly?: boolean;
   /** Disable this list without affecting other Quick Access consumers. */
   enabled?: Accessor<boolean>;
   /** While false, an enabled list keeps its in-memory rows but neither
    * searches the local cache nor rereads it on cache changes. */
   readsCache?: Accessor<boolean>;
+  /** Refresh optional document grants for a dependency picker, not ordinary search. */
+  documentPermissions?: Accessor<boolean>;
   /** Person scoring policy, applied before the native window limit. */
   peopleMode?: PeopleSearch['mode'];
   /** Orders the personal people window by contact list within each name

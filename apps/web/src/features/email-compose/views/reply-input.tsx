@@ -51,7 +51,6 @@ import {
   EmailScheduleBar,
   EmailScheduleSummary,
 } from '../components/email-schedule-summary';
-import { MacroSignatureButton } from '../components/macro-signature-button';
 import { MobileReplyToolbar } from '../components/mobile-reply-toolbar';
 import { SignaturePreview } from '../components/signature-preview';
 import type { EmailComposeContext } from '../context/compose-capabilities';
@@ -62,11 +61,16 @@ import { plainTextToHtml } from '../core/plain-text-to-html';
 import { registerCcBccHotkeys } from '../primitives/cc-bcc-hotkeys';
 import { registerDraftActionHotkeys } from '../primitives/draft-action-hotkeys';
 import { createDraftLoadRetry } from '../primitives/draft-load-retry';
+import { serverDraftSeedId } from '../primitives/draft-session';
 import { createDraftSyncStatus } from '../primitives/draft-sync-status';
 import { getScheduleSelection } from '../primitives/email-send-schedule';
 import { EMAIL_FORMAT_SHORTCUTS } from '../primitives/format-shortcuts';
 import { registerToggleAppendedThread } from '../primitives/prepare-email-body';
-import { createWrittenText } from '../primitives/written-text';
+import {
+  $writtenText,
+  createWrittenText,
+  replaceWrittenText,
+} from '../primitives/written-text';
 import { ReplyEnvelope } from './reply-envelope';
 
 false && fileFolderDrop;
@@ -77,6 +81,13 @@ import {
   createReplyComposer,
   type ReplyComposerOptions,
 } from '../primitives/reply-composer';
+
+export type ReplyEditor = {
+  text: () => string;
+  replace: (text: string) => void;
+  focus: () => void;
+  disabled: () => boolean;
+};
 
 type ReplyInputViewProps = Omit<
   ReplyComposerOptions,
@@ -89,13 +100,13 @@ type ReplyInputViewProps = Omit<
   | 'connectivity'
   | 'editorFiles'
   | 'viewerEmail'
-  | 'hasPaidAccess'
   | 'recordMention'
   | 'focusAfterReplyRequest'
   | 'initialSavedDraftId'
   | 'retriedLoad'
 > & {
   context: EmailComposeContext;
+  onEditorReady?: (editor: ReplyEditor) => void;
   onReloadDraft?: () => void;
   markdownDomRef?: (ref: HTMLDivElement) => void | HTMLDivElement;
   unframed?: boolean;
@@ -117,12 +128,7 @@ export function ReplyInputView(props: ReplyInputViewProps) {
     async (id) => await read!(id)
   );
   const retry = createDraftLoadRetry(refetch);
-  const initialSavedDraftId = () => {
-    const initial = saved();
-    return initial?.persistence === 'committed'
-      ? initial.draft?.db_id
-      : undefined;
-  };
+  const initialSavedDraftId = () => serverDraftSeedId(initialId, saved());
   const restoredHtml = () => {
     const draft = saved()?.draft;
     if (!draft) return props.preloadedHtml;
@@ -140,10 +146,7 @@ export function ReplyInputView(props: ReplyInputViewProps) {
           scheduleEnabled={props.context.presentation.scheduleEnabled}
         >
           <ReloadingDraft onMount={retry.holdLoading}>
-            <ReplyDraftSkeleton
-              mobile={!!props.mobileCompose}
-              watermark={!props.context.hasPaidAccess()}
-            />
+            <ReplyDraftSkeleton mobile={!!props.mobileCompose} />
           </ReloadingDraft>
         </PendingReply>
       }
@@ -192,6 +195,8 @@ function LoadedReplyInputView(
   const [editor, setEditor] = createSignal<LexicalEditor>();
   const state = createReplyComposer(
     {
+      generating: props.generating,
+      suppressAutofocus: props.suppressAutofocus,
       drafts: composeContext.drafts,
       operations: composeContext.operations,
       attachmentStorage: composeContext.attachmentStorage,
@@ -202,7 +207,6 @@ function LoadedReplyInputView(
       connectivity: composeContext.connectivity,
       editorFiles: composeContext.editorFiles,
       viewerEmail: composeContext.viewerEmail,
-      hasPaidAccess: composeContext.hasPaidAccess,
       recordMention: composeContext.recordMention,
       focusAfterReplyRequest: () => !composeContext.presentation.isTouch(),
       session: props.session,
@@ -226,6 +230,17 @@ function LoadedReplyInputView(
     { container: () => composeContainerRef, footer: () => bottomBarRef },
     getOrInitEmailFormContext
   );
+  props.onEditorReady?.({
+    text: () => editor()?.getEditorState().read($writtenText) ?? '',
+    replace: (text) => {
+      const current = editor();
+      if (!current) return;
+      replaceWrittenText(current, text);
+      state.scheduleDraftSave();
+    },
+    focus: () => editor()?.focus(),
+    disabled: state.rewriteDisabled,
+  });
   const sync = createDraftSyncStatus({
     drafts: composeContext.drafts,
     connectivity: composeContext.connectivity,
@@ -250,7 +265,7 @@ function LoadedReplyInputView(
     collectDraft,
     scheduleDraftSave,
     persistDraftOnSenderSwitch,
-    hasPaidAccess,
+    inboxSwitchBlocked,
     sendEmail,
     deleteDraftAndReset,
     handleAddAttachments,
@@ -259,6 +274,7 @@ function LoadedReplyInputView(
     scheduleState,
     selectedSendTime,
     scheduleActionLabel,
+    sendActionTooltip,
     scheduleOperation,
     cancelSchedule,
     checkScheduleStatus,
@@ -290,6 +306,9 @@ function LoadedReplyInputView(
         .join('\n\n'),
     });
   };
+  // Opening the send-time menu is a composer action before the user types,
+  // like Back: a newer copy of the draft must not remount the box under it.
+  const engageFromTimeMenu = () => props.onEngaged?.();
   // Leaving the full-screen reply (Back, Escape, a swipe, navigating away)
   // keeps what was written as its draft; deleting is the composer's trash or
   // the draft's card in the thread. A reply with nothing written has nothing
@@ -579,6 +598,56 @@ function LoadedReplyInputView(
     </Show>
   );
 
+  const QuoteControls = () => (
+    <>
+      <Show when={form.replyAppended() && quoteCollapsed()}>
+        <div class="shrink-0 flex items-center pt-1" data-corvu-no-drag="">
+          <Button
+            variant="ghost"
+            size="xs"
+            class="text-ink-extra-muted hover:text-ink-muted hover:bg-active"
+            onClick={(e: MouseEvent) => {
+              e.stopPropagation();
+              setQuoteCollapsed(false);
+              setComposerExpanded(true);
+            }}
+          >
+            <DotsThree class="size-3.5 shrink-0 pointer-events-none" />
+            Show {quotedContent()}
+          </Button>
+        </div>
+      </Show>
+      <Show
+        when={
+          props.replyingTo() &&
+          // The collapse pill above already covers this state
+          !(form.replyAppended() && quoteCollapsed())
+        }
+      >
+        <div
+          class="shrink-0 pt-1"
+          data-corvu-no-drag=""
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Tooltip label={quoteToggleLabel()}>
+            <KToggleButton
+              as={Button}
+              aria-label={quotedContent()}
+              variant="ghost"
+              size="icon-sm"
+              class="size-5 rounded bg-transparent p-0 text-ink-extra-muted hover:text-ink-muted"
+              pressed={form.replyAppended()}
+              disabled={editingDisabled()}
+              onChange={toggleQuotedText}
+            >
+              <DotsThree class="size-5 shrink-0" />
+            </KToggleButton>
+          </Tooltip>
+        </div>
+      </Show>
+    </>
+  );
+
   const discardLabel = () => (savedDraftId() ? 'Delete draft' : 'Discard');
 
   const AttachButton = () => (
@@ -707,9 +776,11 @@ function LoadedReplyInputView(
                 <EmailDateSelector
                   mobile
                   compact
+                  portalScope={composePortalScope()}
                   state={scheduleState()}
                   selectedTime={selectedSendTime()}
                   onSelectTime={handleSendTimeChange}
+                  onOpen={engageFromTimeMenu}
                   onCancelSchedule={cancelSchedule}
                   operation={scheduleOperation()}
                   disabled={schedulePickerDisabled()}
@@ -728,6 +799,7 @@ function LoadedReplyInputView(
           activeInboxId={activeInboxId}
           senderEmail={activeInboxEmail}
           onSenderChange={persistDraftOnSenderSwitch}
+          inboxSwitchBlocked={inboxSwitchBlocked}
           subject={form.subject}
           onSubjectChange={(subject) => {
             form.setSubject(subject);
@@ -774,8 +846,8 @@ function LoadedReplyInputView(
                 bottomBarRef?.scrollIntoView({ block: 'nearest' });
               });
             }}
-            onclick={() => {
-              editor()?.focus();
+            onclick={(event) => {
+              if (event.target === event.currentTarget) editor()?.focus();
             }}
             use:fileFolderDrop={{
               onDragStart: (valid) => setIsDragging(valid),
@@ -812,8 +884,8 @@ function LoadedReplyInputView(
               config={editorConfig}
               class={cn(
                 // shrink-0: the editor's min-h-8 otherwise lets this capped
-                // flex column squeeze its box below its text, and the
-                // watermark after the box is then drawn over the reply.
+                // flex column squeeze its box below its text, and what
+                // follows the box is then drawn over the reply.
                 'ph-no-capture cursor-text wrap-break-word text-base text-ink h-auto overflow-visible shrink-0',
                 // Quoted thread collapses behind the "⋯" pill below
                 // (rule lives in LexicalMarkdown/styles.css — Tailwind arbitrary
@@ -831,20 +903,12 @@ function LoadedReplyInputView(
               refFn={(el) => props.markdownDomRef?.(el)}
               onConnect={handleEditorConnect}
             />
-            <Show when={!hasPaidAccess()}>
-              <div class="text-ink/50 mt-[1lh]" data-watermark>
-                <MacroSignatureButton
-                  visible={
-                    !composeContext.presentation.viewerLoading() &&
-                    !composeContext.hasPaidAccess()
-                  }
-                  onUpgrade={composeContext.presentation.onUpgrade}
-                />
-              </div>
-            </Show>
             <Show when={isMobileCompose()}>
               <AttachmentsRow />
               <SignatureRow />
+              {/* The body fills the screen here, so below it is the screen's
+                bottom: the controls follow the signature, as on desktop. */}
+              <QuoteControls />
               {/* A send time takes the footer, as on desktop. */}
               <Show
                 when={
@@ -866,50 +930,8 @@ function LoadedReplyInputView(
           {/* Quoted-text controls live below the scroll area so they stay
             anchored to the composer bottom instead of scrolling with (and
             floating over) tall content. */}
-          <Show when={form.replyAppended() && quoteCollapsed()}>
-            <div class="shrink-0 flex items-center pt-1" data-corvu-no-drag="">
-              <Button
-                variant="ghost"
-                size="xs"
-                class="text-ink-extra-muted hover:text-ink-muted hover:bg-active"
-                onClick={(e: MouseEvent) => {
-                  e.stopPropagation();
-                  setQuoteCollapsed(false);
-                  setComposerExpanded(true);
-                }}
-              >
-                <DotsThree class="size-3.5 shrink-0 pointer-events-none" />
-                Show {quotedContent()}
-              </Button>
-            </div>
-          </Show>
-          <Show
-            when={
-              props.replyingTo() &&
-              // The collapse pill above already covers this state
-              !(form.replyAppended() && quoteCollapsed())
-            }
-          >
-            <div
-              class="shrink-0 pt-1"
-              data-corvu-no-drag=""
-              onClick={(e) => e.stopPropagation()}
-            >
-              <Tooltip label={quoteToggleLabel()}>
-                <KToggleButton
-                  as={Button}
-                  aria-label={quotedContent()}
-                  variant="ghost"
-                  size="icon-sm"
-                  class="size-5 rounded bg-transparent p-0 text-ink-extra-muted hover:text-ink-muted"
-                  pressed={form.replyAppended()}
-                  disabled={editingDisabled()}
-                  onChange={toggleQuotedText}
-                >
-                  <DotsThree class="size-5 shrink-0" />
-                </KToggleButton>
-              </Tooltip>
-            </div>
+          <Show when={!isMobileCompose()}>
+            <QuoteControls />
           </Show>
           <Show when={!isMobileCompose()}>
             {/* Below the scroll area so quoted email content can never overlap it */}
@@ -952,6 +974,7 @@ function LoadedReplyInputView(
                       state={scheduleState()}
                       selectedTime={selectedSendTime()}
                       onSelectTime={handleSendTimeChange}
+                      onOpen={engageFromTimeMenu}
                       onCancelSchedule={cancelSchedule}
                       operation={scheduleOperation()}
                       disabled={schedulePickerDisabled()}
@@ -965,7 +988,7 @@ function LoadedReplyInputView(
                   hidden={sendActionHidden()}
                   onClick={() => sendEmail()}
                   tooltip={{
-                    content: sendUnavailableReason() ?? scheduleActionLabel(),
+                    content: sendUnavailableReason() ?? sendActionTooltip(),
                     shortcut: sendUnavailableReason() ? undefined : 'cmd+enter',
                   }}
                   aria-label={scheduleActionLabel()}

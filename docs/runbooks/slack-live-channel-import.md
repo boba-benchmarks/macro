@@ -126,7 +126,7 @@ that production handling is implemented by this documentation-only task.
    process environment. Disable shell tracing; never print or persist secrets,
    authorization headers, account credentials, or raw user data.
 2. Match `PipedreamClient::access_token` in
-   `crates/integrations/connectors/outbound/src/pipedream/api.rs`: POST form-encoded
+   `crates/integrations/integrations/outbound/src/pipedream/api.rs`: POST form-encoded
    `grant_type=client_credentials`, `client_id`, and `client_secret` to
    `https://api.pipedream.com/v1/oauth/token`. Keep the bearer only in memory.
 3. GET `/v1/connect/apps/slack` and `/v1/connect/apps/slack_v2` with that bearer;
@@ -209,7 +209,7 @@ gates, not successful observations:
 
 1. Connect Slack through Pipedream development; verify the live slug, tool
    schemas, email availability, and pagination using the procedure above.
-2. Settings → Connections → Slack → Import channels → Find channels: compare
+2. Settings → Integrations → Slack → Import channels → Find channels: compare
    displayed match counts with the team roster, select two channels, import,
    then open both links and verify names, Team kind, and matched participants.
 3. Find channels again: verify no duplicate rows, refreshed counts on staged

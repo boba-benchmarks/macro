@@ -64,7 +64,7 @@ export type MergeSameAddressPerson = {
   archived: boolean;
 };
 
-/** A person merged away who is filed under another company than the one kept. */
+/** A person merged away from another company than the kept person's. */
 export type MergeOtherCompanyPerson = {
   contactId: string;
   name?: string | null;
@@ -98,6 +98,15 @@ export type MergeLinkedinConflict = {
   dropped: { recordId: string; url: string }[];
 };
 
+/**
+ * For a people merge, the roles that differ: the survivor's, else the first
+ * merged person's, is kept.
+ */
+export type MergeRoleConflict = {
+  kept: string;
+  dropped: { recordId: string; role: string }[];
+};
+
 /** The review an admin confirms before merging companies or people. */
 export type MergeReview = {
   revision: string;
@@ -119,6 +128,13 @@ export type MergeReview = {
   conflicts: MergeConflict[];
   /** Older servers omit it. */
   linkedinConflict?: MergeLinkedinConflict | null;
+  /** Older servers omit it. */
+  roleConflict?: MergeRoleConflict | null;
+  /**
+   * For a people merge, who leaves another company: the person kept stays
+   * under theirs. Older servers omit it.
+   */
+  leavingPeople?: MergeOtherCompanyPerson[] | null;
   emailSync: { survivorSyncs: boolean; keptOut: string[] };
   /** How many teammates' email sharing names a merged record. */
   sharingRules?: { teammates: number; keepFits: boolean } | null;
@@ -163,6 +179,7 @@ export type MergePeopleReview = Pick<
   | 'sharedPipelines'
   | 'conflicts'
   | 'linkedinConflict'
+  | 'roleConflict'
   | 'sharingRules'
 >;
 

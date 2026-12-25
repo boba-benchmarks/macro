@@ -14,6 +14,18 @@ fn test_get_entity_properties_schema_validation() {
         validated.description.contains("Get all properties"),
         "Description should contain expected text"
     );
+    assert!(
+        validated
+            .description
+            .contains("system Stage, Owner, Revenue and team single-select Deal Stage"),
+        "Description should name the exact frozen deal-field set: {}",
+        validated.description
+    );
+    assert!(
+        validated.description.contains("do not try to set them"),
+        "Description should retain write-freeze warning: {}",
+        validated.description
+    );
 }
 
 #[test]
@@ -26,6 +38,18 @@ fn test_set_entity_property_schema_validation() {
     assert!(
         validated.description.contains("Set or update a property"),
         "Description should contain expected text"
+    );
+    assert!(
+        validated
+            .description
+            .contains("system Stage, Owner, Revenue and team single-select Deal Stage"),
+        "Description should name the exact frozen deal-field set: {}",
+        validated.description
+    );
+    assert!(
+        validated.description.contains("do not try to set them"),
+        "Description should retain don't-set warning: {}",
+        validated.description
     );
 }
 
@@ -41,6 +65,7 @@ fn test_set_entity_property_schema_documents_delta_options() {
         schema_json.contains("remove_option_ids"),
         "schema should expose remove_option_ids"
     );
+    assert!(schema_json.contains("add_entity_ids") && schema_json.contains("remove_entity_ids"));
     assert!(
         validated.description.contains("atomically"),
         "description should steer to atomic add/remove over full replace"

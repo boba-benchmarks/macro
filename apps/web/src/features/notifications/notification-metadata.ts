@@ -3,11 +3,15 @@ import { providerIdentity } from '@app/features/external-chat/providers/identity
 import { t } from '@app/lib/i18n';
 import { isNamedForPeople } from '@channel/group-chat-name';
 import { stripLeadingReplyTargetMarkdown } from '@macro-inc/lexical-core';
-import type { AgentProvider } from '@service-notification/generated/schemas';
+import type {
+  AccountManagerNoticeStage,
+  AgentProvider,
+} from '@service-notification/generated/schemas';
 import { format } from 'date-fns';
 import { match, P } from 'ts-pattern';
 import { isEntityDiscussionEvent } from './entity-discussion';
 import { GITHUB_EVENT_TYPES } from './github-event-types';
+import { teamJoinMethod } from './team-member-joined';
 import type { UnifiedNotification } from './types';
 
 // Helper functions for derived notification data
@@ -67,6 +71,17 @@ export function reactionText(content: {
   const text = withoutReplyQuotes(content.messageContent).trim();
   if (!text) return `Reacted ${content.emoji} to your message`;
   return `Reacted ${content.emoji} to: ${text}`;
+}
+
+/** What an account manager notice says the agent did, after its name. */
+export function accountManagerNoticeAction(
+  stage: AccountManagerNoticeStage
+): string {
+  return match(stage)
+    .with('approved', () => 'was approved to manage your account')
+    .with('claimed', () => 'now has access to your account')
+    .with('first_used', () => 'started acting on your account')
+    .exhaustive(() => 'now has access to your account');
 }
 
 /**
@@ -144,6 +159,7 @@ export function getNotificationAction(n: UnifiedNotification): string {
         return `New ${providerIdentity(meta.content.provider).label} message in`;
       })
       .with('invite_to_team', () => 'invited you to')
+      .with('team_member_joined', () => 'joined')
       .with('task_assigned', () => 'assigned you a task')
       // Self-set, so there is no actor — the sentence reads "Reminder about X"
       // rather than "<someone> reminded you about X".
@@ -190,6 +206,14 @@ export function getNotificationAction(n: UnifiedNotification): string {
           .exhaustive(() => `${agent} sign-in expires soon`);
       })
       .with('ping', () => 'pinged you')
+      // The agent is the actor: "<agent> now has access to your account".
+      .with('account_manager_notice', () => {
+        const meta = n.notification_metadata;
+        if (meta.tag !== 'account_manager_notice') {
+          return 'now has access to your account';
+        }
+        return accountManagerNoticeAction(meta.content.stage);
+      })
       .with('runtime_access_removed', () => 'removed your access to')
       // The computer, or the agent teammate it runs, is the actor:
       // "<computer> is ready", "<agent> couldn't be set up".
@@ -230,6 +254,7 @@ export function getNotificationTargetName(
       .with({ tag: 'commented_on_document' }, (m) => m.content.documentName)
       .with({ tag: 'crm_discussion' }, (m) => m.content.recordName)
       .with({ tag: 'invite_to_team' }, (m) => m.content.teamName)
+      .with({ tag: 'team_member_joined' }, (m) => m.content.teamName)
       .with({ tag: 'task_assigned' }, (m) => m.content.taskName ?? undefined)
       .with(
         { tag: P.union(...GITHUB_EVENT_TYPES) },
@@ -269,6 +294,7 @@ export function getNotificationTargetName(
       .with({ tag: 'agent_sign_in_expiry' }, () => undefined)
       .with({ tag: 'computer_setup' }, () => undefined)
       .with({ tag: 'ping' }, () => undefined)
+      .with({ tag: 'account_manager_notice' }, () => undefined)
       .with(
         {
           tag: P.union(
@@ -391,6 +417,9 @@ export function getNotificationContent(
       .with({ tag: 'channel_invite' }, () => undefined)
       .with({ tag: 'channel_access_requested' }, () => undefined)
       .with({ tag: 'invite_to_team' }, () => undefined)
+      .with({ tag: 'team_member_joined' }, ({ content }) =>
+        teamJoinMethod(content)
+      )
       // The description the user wrote is the whole point of a reminder.
       .with({ tag: 'reminder' }, (m) => m.content.description)
       .with({ tag: 'calendar_event_reminder' }, (m) =>
@@ -432,6 +461,10 @@ export function getNotificationContent(
           .exhaustive();
         return `Its ${agent} sign-in ${when}. Sign in again in Settings → Machines.`;
       })
+      .with(
+        { tag: 'account_manager_notice' },
+        () => 'Review or revoke it in Settings → Account Managers.'
+      )
       .with({ tag: 'ping' }, (m) => m.content.body)
       .with({ tag: 'runtime_access_removed' }, (m) =>
         stoppedAgentsText(m.content.agents, m.content.runtimeName)
@@ -522,7 +555,10 @@ export function shouldShowNotificationTarget(n: UnifiedNotification): boolean {
       .with({ tag: 'crm_discussion' }, () => true)
       .with({ tag: 'channel_invite' }, () => true)
       .with({ tag: 'channel_access_requested' }, () => true)
-      .with({ tag: 'invite_to_team' }, () => true)
+      .with(
+        { tag: P.union('invite_to_team', 'team_member_joined') },
+        () => true
+      )
       // Shown so "Reminder" reads as being about something; a standalone
       // reminder resolves to no target name and renders without one anyway.
       .with({ tag: 'reminder' }, () => true)
@@ -534,6 +570,7 @@ export function shouldShowNotificationTarget(n: UnifiedNotification): boolean {
       .with({ tag: 'routine_run_finished' }, () => false)
       .with({ tag: 'agent_sign_in_expiry' }, () => false)
       .with({ tag: 'computer_setup' }, () => false)
+      .with({ tag: 'account_manager_notice' }, () => false)
       .with({ tag: 'ping' }, () => false)
       .with({ tag: 'runtime_access_removed' }, () => true)
       .with(

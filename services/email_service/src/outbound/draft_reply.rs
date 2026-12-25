@@ -1,11 +1,10 @@
 //! Draft reply's adapters: the agent harness writes the reply text, and
 //! `enable-email-draft-reply` decides who has the feature.
-use crate::config::Environment;
 use email_core::draft_reply::{
     DraftReplyRollout, ReplyRequest, ReplyWriteError, ReplyWriter, WrittenReply,
 };
 use feature_flags_core::FeatureFlags;
-use feature_flags_outbound::posthog::PostHogFeatureFlags;
+use feature_flags_outbound::FeatureFlagsClient;
 use macro_authorization_inbound::{INTERNAL_API_KEY_HEADER, INTERNAL_MACRO_USER_ID_HEADER};
 use macro_user_id::user_id::MacroUserIdStr;
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
@@ -16,7 +15,8 @@ use upstream_error::{UpstreamError, UpstreamFailure};
 mod test;
 
 /// The PostHog flag the web app gates Draft reply with too.
-pub const DRAFT_REPLY_FLAG: &str = "enable-email-draft-reply";
+pub const DRAFT_REPLY_FLAG: feature_flags_core::Flag =
+    feature_flags_core::flags::ENABLE_EMAIL_DRAFT_REPLY;
 /// The harness's internal reply route, under its service URL.
 const ROUTE: &str = "email_reply/draft";
 /// One completion over a thread; past this the person sees a timeout. The
@@ -33,6 +33,8 @@ struct WriteReplyBody<'a> {
     messages: &'a [email_core::draft_reply::ReplyContextMessage],
     model: Option<&'a str>,
     trigger: email_core::draft_reply::DraftReplyTrigger,
+    #[serde(flatten)]
+    input: &'a email_core::draft_reply::DraftReplyInput,
 }
 
 #[derive(serde::Deserialize)]
@@ -83,6 +85,7 @@ impl ReplyWriter for HarnessReplyWriter {
             messages: &request.messages,
             model: request.model.as_ref().map(|model| model.as_str()),
             trigger: request.trigger,
+            input: &request.input,
         };
         let mut headers = reqwest::header::HeaderMap::new();
         macro_tower_layers::inject_trace_headers(&mut headers);
@@ -158,30 +161,22 @@ pub(crate) fn read_answer(
     }
 }
 
-/// `enable-email-draft-reply` for one person. A local stack has it on for
-/// everyone, as the web app's dev builds do. A deployment asks PostHog, and a
-/// failed evaluation or a missing key is off.
+/// `enable-email-draft-reply` for one person, from PostHog; a failed
+/// evaluation is off.
 pub struct FlagDraftReplyRollout {
-    flags: Option<PostHogFeatureFlags>,
-    environment: Environment,
+    flags: FeatureFlagsClient,
 }
 
 impl FlagDraftReplyRollout {
-    /// Read the flag with `flags`, in `environment`.
-    pub fn new(flags: Option<PostHogFeatureFlags>, environment: Environment) -> Self {
-        Self { flags, environment }
+    /// Read the flag with `flags`.
+    pub fn new(flags: FeatureFlagsClient) -> Self {
+        Self { flags }
     }
 }
 
 impl DraftReplyRollout for FlagDraftReplyRollout {
     async fn enabled(&self, user: &MacroUserIdStr<'_>) -> bool {
-        if matches!(self.environment, Environment::Local) {
-            return true;
-        }
-        let Some(flags) = &self.flags else {
-            return false;
-        };
-        flags
+        self.flags
             .load(user)
             .await
             .inspect_err(|error| {

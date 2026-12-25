@@ -10,7 +10,6 @@ import {
 import { PostFaqItem } from '../../PostFaq';
 import type { PostMeta } from '../../registry';
 
-const EMAIL_VIDEO_ID = 'tnsxkywzTvY';
 const ARTICLE_PARAGRAPHS = [
   "On the surface, Macro and ClickUp have a lot in common. They're both all-in-one workspace tools that combine team communication, agents, docs, task management, CRM, and even video call features. ClickUp has more of those features — more views, more custom fields, more settings pages.",
   "But Macro's take on these tools is fundamentally different from ClickUp's. We built Macro to be fast and AI-first — the kind of workspace that also feels like an IDE if you want it to, with keyboard-first commands for people who live in shortcuts. Anyone on the team can open it and get work done; power users just get more speed out of it. If you want an AI-powered workspace with all your organization's context, including email, available to agents, Macro is built for that.",
@@ -118,12 +117,6 @@ export const postMeta: PostMeta = {
   tags: ['macro', 'clickup', 'comparison'],
   category: 'Comparison',
   hideFromHome: true,
-  heroVideo: {
-    id: EMAIL_VIDEO_ID,
-    title: 'Macro Email',
-    caption:
-      'A real email client inside the workspace \u2014 inbox, triage, and AI drafting without leaving Macro.',
-  },
   coverBrand: 'clickup',
   image: '/og/clickup-alternative.png',
   showTOC: true,
@@ -533,7 +526,7 @@ export default function MacroVsClickUpPost() {
               ClickUp's free plan is built for testing the product. You get
               unlimited tasks and members, but storage is capped at 60MB, and
               you get limited access to AI tools. Guest access in Macro is free,
-              with a "Sent with Macro" signature and limits on storage and AI.
+              with limits on storage and AI.
             </p>
           </PostFaqItem>
 

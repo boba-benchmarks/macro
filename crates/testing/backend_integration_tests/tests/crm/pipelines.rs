@@ -1,9 +1,15 @@
+#![recursion_limit = "256"]
+
 //! Pipeline policy and access boundaries, exercised through real domain services.
 
+#[path = "pipelines/activity.rs"]
+mod activity;
 #[path = "pipelines/commercial.rs"]
 mod commercial;
 #[path = "pipelines/entries.rs"]
 mod entries;
+#[path = "pipelines/held_reads.rs"]
+mod held_reads;
 #[path = "pipelines/references.rs"]
 mod references;
 
@@ -232,7 +238,7 @@ async fn private_defaults_team_sharing_and_revocation_cover_database_and_rows(po
         .table(access(&a, p.id, EntityType::CrmPipeline, OWNER).await)
         .await
         .unwrap();
-    assert_eq!(detail.columns.len(), 6);
+    assert_eq!(detail.columns.len(), 7);
     let columns = &detail.columns;
     assert_eq!(
         columns
@@ -245,7 +251,8 @@ async fn private_defaults_team_sharing_and_revocation_cover_database_and_rows(po
             "Outcome",
             "Owner",
             "Revenue",
-            "Revenue currency"
+            "Revenue currency",
+            "Last Interaction"
         ]
     );
     let stage = &columns[1].definition;
@@ -726,6 +733,80 @@ async fn contact_pipelines_and_lifecycle_preserve_crm_records(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn trash_lists_the_owners_trashed_pipelines_newest_first(pool: PgPool) {
+    let (s, _, a, team, _) = fixture(&pool).await;
+    let oldest = create(&s, team, PipelineRecordType::Company).await;
+    let shared = create(&s, team, PipelineRecordType::Company).await;
+    let newest = create(&s, team, PipelineRecordType::Contact).await;
+    let live = create(&s, team, PipelineRecordType::Company).await;
+    s.share(
+        access(&a, shared.id, EntityType::CrmPipeline, OWNER).await,
+        PipelineSharing::Team,
+    )
+    .await
+    .unwrap();
+    for (pipeline, days_ago) in [(&oldest, 2), (&shared, 1), (&newest, 0)] {
+        s.set_trashed(
+            access(&a, pipeline.id, EntityType::CrmPipeline, OWNER).await,
+            true,
+        )
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE crm_pipeline_entities SET trashed_at = now() - make_interval(days => $2) WHERE id = $1",
+            pipeline.id,
+            days_ago
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let trashed = |actor| s.trashed(team_receipt(team, actor));
+
+    let owned = trashed(OWNER).await.unwrap();
+    assert_eq!(
+        owned.iter().map(|p| p.pipeline.id).collect::<Vec<_>>(),
+        vec![newest.id, shared.id, oldest.id]
+    );
+    assert!(owned.iter().all(|p| p.grant == AccessLevel::Owner));
+    // The teammate could edit the shared pipeline, but only its owner restores it.
+    assert!(trashed(MEMBER).await.unwrap().is_empty());
+    assert!(
+        s.trashed(team_receipt(Uuid::now_v7(), OWNER))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    s.set_trashed(
+        access(&a, newest.id, EntityType::CrmPipeline, OWNER).await,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        trashed(OWNER)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.pipeline.id)
+            .collect::<Vec<_>>(),
+        vec![shared.id, oldest.id]
+    );
+    let mut listed = s
+        .list(team_receipt(team, OWNER))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.pipeline.id)
+        .collect::<Vec<_>>();
+    listed.sort();
+    let mut expected = vec![newest.id, live.id];
+    expected.sort();
+    assert_eq!(listed, expected);
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
 async fn pipeline_storage_is_available_without_email_consent(pool: PgPool) {
     let (s, _, _, team, _) = fixture(&pool).await;
     assert!(
@@ -845,6 +926,7 @@ async fn http_creation_listing_schema_and_records_use_pipeline_access(pool: PgPo
                     agent_id: None,
                     agent_via: None,
                     routine_id: None,
+                    artifact_id: None,
                     user_id: if jwt == "owner" { OWNER } else { OUTSIDER }.into(),
                     fusion_user_id: "test-fusion-user".into(),
                     organization_id: None,

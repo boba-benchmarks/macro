@@ -306,11 +306,16 @@ export function useItemRawName(
   return () => identity()?.rawName;
 }
 
+/** Read lightweight identity data while retaining explicit denial/deletion results. */
+export function useItemIdentityQuery(item: Accessor<ItemEntity>) {
+  return useItemPreviewQuery(item, RAW_NAME_STALE_TIME, false);
+}
+
 /** Reads lightweight identity fields without fetching document properties. */
 export function useItemIdentity(
   item: Accessor<ItemEntity>
 ): Accessor<AccessiblePreviewItem | undefined> {
-  const query = useItemPreviewQuery(item, RAW_NAME_STALE_TIME, false);
+  const query = useItemIdentityQuery(item);
   return () => {
     const data = query.data();
     return data && isAccessiblePreviewItem(data) ? data : undefined;
@@ -378,9 +383,9 @@ export function setPreviewName({
 }: {
   itemId: string;
   name: string;
-  // Calendar event previews carry required API-served event data, so the
-  // optimistic default constructor cannot fabricate one.
-  itemType?: Exclude<ItemType, 'calendar_event'>;
+  // Calendar event and database row previews carry required API-served data,
+  // so the optimistic default constructor cannot fabricate one.
+  itemType?: Exclude<ItemType, 'calendar_event' | 'database_row'>;
 }) {
   const item = { id: itemId, type: itemType } satisfies ItemEntity;
   if (isGraphqlPreviewItem(item)) {
@@ -411,7 +416,7 @@ export function setPreviewName({
     access: 'access',
     type: (itemType ?? prev?.type ?? DEFAULT_ITEM_TYPE) as Exclude<
       ItemType,
-      'calendar_event'
+      'calendar_event' | 'database_row'
     >,
   };
 
@@ -480,7 +485,7 @@ export function setPreviewOnCreate({
 }: {
   generation: string;
   itemId: string;
-  itemType: Exclude<ItemType, 'calendar_event'>;
+  itemType: Exclude<ItemType, 'calendar_event' | 'database_row'>;
   name?: string;
   fileType?: string;
   subType?: { type: 'task' | 'snippet' | 'skill'; is_completed?: boolean };

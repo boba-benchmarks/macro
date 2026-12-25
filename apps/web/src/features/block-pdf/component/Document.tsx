@@ -1,10 +1,18 @@
 import { PdfSkeleton } from './PdfSkeleton';
 import '../PdfViewer/pdf_viewer.css';
 
+import type { AnalyticsInterface } from '@app/lib/analytics/analytics';
+import { useAnalytics } from '@app/lib/analytics/analytics-context';
+import { recordDocumentPdfOpen } from '@app/observability/document-lifecycle';
 import type { PDFViewer } from '@block-pdf/PdfViewer';
+import {
+  type PdfCommentColumn,
+  pdfCommentColumnWidth,
+} from '@block-pdf/PdfViewer/comment-column';
 import { ZOOM_MAX, ZOOM_MIN } from '@block-pdf/PdfViewer/zoom';
 import { useGoToLocationHash } from '@block-pdf/signal/tab';
 import { usePdfCommentEffects } from '@block-pdf/store/comments/commentEffect';
+import { usePdfHasThreads } from '@block-pdf/store/comments/commentStore';
 import { getPdfPageRect } from '@block-pdf/util/pdfjsUtils';
 import {
   extractSelectionText,
@@ -23,6 +31,7 @@ import { Telemetry } from '@macro-inc/observability';
 import { createCallback } from '@solid-primitives/rootless';
 import { debounce } from '@solid-primitives/scheduled';
 import { cn } from '@ui';
+import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api';
 import {
   batch,
   createDeferred,
@@ -58,13 +67,33 @@ import { SimpleSearch } from './SimpleSearch';
 
 false && observedSize;
 
+/**
+ * Reports an opened PDF's size, never its name or id, and keeps it for the
+ * next document's report if WebContent is terminated with this one open.
+ */
+async function recordPdfOpen(
+  documentProxy: PDFDocumentProxy,
+  analytics: AnalyticsInterface
+) {
+  const { length } = await documentProxy.getDownloadInfo();
+  const opened = {
+    bytes: Number.isSafeInteger(length) && length >= 0 ? length : undefined,
+    pages: documentProxy.numPages,
+  };
+  recordDocumentPdfOpen(opened);
+  analytics.track('pdf_opened', opened);
+}
+
 const CSS = 96.0;
 const PDF = 72.0;
 const PDF_TO_CSS_UNITS = CSS / PDF;
 
-function InnerDocument() {
+function InnerDocument(props: { commentColumn: PdfCommentColumn }) {
   const pdfViewer = usePdfViewer();
   const isPopup = useIsPopup();
+  const comments = usePdfComments();
+  const showMarginComments = () =>
+    !isPopup && comments.presentation === 'margin';
   const viewer = isPopup ? pdfViewer.popup : pdfViewer.root;
   const getViewer = viewer.instance;
 
@@ -156,9 +185,12 @@ function InnerDocument() {
                   pageViewDiv={pageViewDiv}
                 />
               </Portal>
-              <Show when={!isPopup}>
+              <Show when={showMarginComments()}>
                 <Portal mount={container}>
-                  <RightMarginLayout pageIndex={pageIndex} />
+                  <RightMarginLayout
+                    pageIndex={pageIndex}
+                    column={props.commentColumn}
+                  />
                 </Portal>
               </Show>
             </>
@@ -181,6 +213,7 @@ function LoadingDocumentSkeleton() {
 }
 
 export function Document() {
+  const analytics = useAnalytics();
   const pdf = usePdfDocument();
   const pdfViewer = usePdfViewer();
   const comments = usePdfComments();
@@ -200,6 +233,14 @@ export function Document() {
     });
   };
   const blockElement = pdfViewer.rootElement;
+
+  const hasThreads = usePdfHasThreads();
+  const commentColumn = pdfViewer.root.commentColumn;
+  createEffect(() => {
+    getRootViewer()?.setHasCommentThreads(
+      comments.presentation === 'margin' && hasThreads()
+    );
+  });
 
   let rootViewer: PDFViewer | undefined;
   let popupViewer: PDFViewer | undefined;
@@ -283,6 +324,7 @@ export function Document() {
 
       rootPdfViewer.load(documentProxy);
       popupPdfViewer.load(documentProxy);
+      fireAndForget(recordPdfOpen(documentProxy, analytics), 'pdf-document');
 
       return documentId;
     }
@@ -488,6 +530,7 @@ export function Document() {
       documentSize,
       (currentSize, prevSize) => {
         const viewer = getRootViewer();
+        const column = viewer?.updateCommentColumn() ?? 'none';
         if (
           !viewer ||
           !initialized() ||
@@ -506,8 +549,9 @@ export function Document() {
         const { pageWidth, width } = pdfDimensions;
         let zoomScale =
           (currentSize.width / (pageWidth * PDF_TO_CSS_UNITS)) * ratio;
+        const columnWidth = pdfCommentColumnWidth(column);
         if (
-          currentSize.width > width + 30 &&
+          currentSize.width > width + 30 + columnWidth &&
           currentSize.width < prevSize.width
         ) {
           return;
@@ -589,10 +633,10 @@ export function Document() {
         >
           This is where the document should go!
         </div>
-        <InnerDocument />
+        <InnerDocument commentColumn={commentColumn()} />
         <Show when={!pdf.isNested()}>
           <ViewerPopupProvider isPopup>
-            <InnerDocument />
+            <InnerDocument commentColumn="none" />
           </ViewerPopupProvider>
         </Show>
       </ViewerPopupProvider>

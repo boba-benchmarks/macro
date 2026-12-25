@@ -44,9 +44,17 @@ type MobileSettingsSheetProps = {
   agentNotifications?: boolean;
   /** Whether search lists linked WhatsApp settings; see `searchSettings`. */
   whatsappLinked?: boolean;
+  /** Whether search lists the calendar time zone; see `searchSettings`. */
+  calendarTimeZone?: boolean;
+  /** Whether search lists calendar team sharing; see `searchSettings`. */
+  calendarTeamSharing?: boolean;
+  /** Whether search lists Agents › Defaults; see `searchSettings`. */
+  conversationDefaults?: boolean;
   name: string;
   email: string;
   avatar: JSX.Element;
+  /** Under the name and email: who else is acting as this account. */
+  accountNotice?: JSX.Element;
   onClose: () => void;
   onNavigate: (page?: SettingsTab) => void;
   onLogout: () => void;
@@ -64,6 +72,9 @@ export function MobileSettingsSheet(props: MobileSettingsSheetProps) {
       macroComputers: props.macroComputers,
       agentNotifications: props.agentNotifications,
       whatsappLinked: props.whatsappLinked,
+      calendarTimeZone: props.calendarTimeZone,
+      calendarTeamSharing: props.calendarTeamSharing,
+      conversationDefaults: props.conversationDefaults,
     })
   );
   let mainScrollTop = 0;
@@ -179,6 +190,11 @@ export function MobileSettingsSheet(props: MobileSettingsSheetProps) {
                     {props.email}
                   </span>
                 </button>
+                <Show when={props.accountNotice}>
+                  <div class="-mt-5 mb-7 flex justify-center px-6">
+                    {props.accountNotice}
+                  </div>
+                </Show>
                 <div class="flex flex-col gap-6 px-3">
                   <SearchBar
                     label={t('settingsNav.searchSettings')}

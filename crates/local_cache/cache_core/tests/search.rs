@@ -73,6 +73,7 @@ fn request(query: &str, limit: usize) -> SearchRequest {
         cursor: None,
         limit,
         now_ms: 1_000,
+        token_match: Default::default(),
     }
 }
 
@@ -307,6 +308,7 @@ fn optimistic_records_explicitly_overlay_the_durable_search_projection() {
             .begin_optimistic_write(
                 None,
                 BeginOptimisticWrite {
+                    task_dependency_recipe: None,
                     client_metadata: None,
                     uuid: "00000000-0000-4000-8000-000000000020",
                     query: RENAME,

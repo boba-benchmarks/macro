@@ -214,6 +214,19 @@ export const CACHE_OWNER_EVENTS = [
 export type CacheOwnerEvent = (typeof CACHE_OWNER_EVENTS)[number];
 
 /**
+ * What showed a page its coordinator restarted: a second ready frame on its
+ * port, the coordinator's liveness lock freed, the coordinator's own notice
+ * that it closed, or a ping nobody answered.
+ */
+export const CACHE_RESTART_REASONS = [
+  'ready-again',
+  'ended',
+  'closed',
+  'unanswered',
+] as const;
+export type CacheRestartReason = (typeof CACHE_RESTART_REASONS)[number];
+
+/**
  * Why a cache failed closed, leaving its tabs on the network: the engine gave
  * up waiting for the owner lock, another build holds the database and could
  * not be asked to yield (no BroadcastChannel) or declined, the database files
@@ -401,6 +414,24 @@ export type CacheTelemetryObservation = {
   proofMs?: number;
   /** A write whose view proof failed, reported even when the write was fast. */
   proofFailed?: boolean;
+  /** For a write run in slices: its prepare, the slices before its commit
+   * (projection passes and the stage), the longest of them, its commit, and
+   * the time spent answering reads between them. */
+  prepareMs?: number;
+  slices?: number;
+  longestSliceMs?: number;
+  writeCommitMs?: number;
+  readsBetweenMs?: number;
+  /** Why a `coordinator-restarted` page reconnects. The page records this
+   * and the four fields below itself, so the worker relay never carries them. */
+  restartReason?: CacheRestartReason;
+  /** Restarts since a connection last lasted `COORDINATOR_HEALTHY_MS`. */
+  restartCount?: number;
+  /** How long a page waits, after a restart, before it reconnects. */
+  backoffMs?: number;
+  /** How long the connection a restart ended had lasted since its handshake. */
+  uptimeMs?: number;
+  pageHidden?: boolean;
 };
 
 /** The only cohort/browser/backend dimensions permitted on exported events. */
@@ -704,6 +735,37 @@ function sanitizeObservation(
       ? { proofMs: boundedNumber(input.proofMs, 3_600_000) }
       : {}),
     ...(input.proofFailed === true ? { proofFailed: true } : {}),
+    ...(boundedNumber(input.prepareMs, 3_600_000) !== undefined
+      ? { prepareMs: boundedNumber(input.prepareMs, 3_600_000) }
+      : {}),
+    ...(boundedNumber(input.slices) !== undefined
+      ? { slices: boundedNumber(input.slices) }
+      : {}),
+    ...(boundedNumber(input.longestSliceMs, 3_600_000) !== undefined
+      ? { longestSliceMs: boundedNumber(input.longestSliceMs, 3_600_000) }
+      : {}),
+    ...(boundedNumber(input.writeCommitMs, 3_600_000) !== undefined
+      ? { writeCommitMs: boundedNumber(input.writeCommitMs, 3_600_000) }
+      : {}),
+    ...(boundedNumber(input.readsBetweenMs, 3_600_000) !== undefined
+      ? { readsBetweenMs: boundedNumber(input.readsBetweenMs, 3_600_000) }
+      : {}),
+    ...(input.restartReason !== undefined &&
+    CACHE_RESTART_REASONS.includes(input.restartReason)
+      ? { restartReason: input.restartReason }
+      : {}),
+    ...(boundedNumber(input.restartCount, 1_000_000) !== undefined
+      ? { restartCount: boundedNumber(input.restartCount, 1_000_000) }
+      : {}),
+    ...(boundedNumber(input.backoffMs, 3_600_000) !== undefined
+      ? { backoffMs: boundedNumber(input.backoffMs, 3_600_000) }
+      : {}),
+    ...(boundedNumber(input.uptimeMs, 31_536_000_000) !== undefined
+      ? { uptimeMs: boundedNumber(input.uptimeMs, 31_536_000_000) }
+      : {}),
+    ...(typeof input.pageHidden === 'boolean'
+      ? { pageHidden: input.pageHidden }
+      : {}),
   };
 }
 
@@ -1165,6 +1227,11 @@ export function isCacheTelemetryObservation(
       'queueWaitMs',
       'proofMs',
       'proofFailed',
+      'prepareMs',
+      'slices',
+      'longestSliceMs',
+      'writeCommitMs',
+      'readsBetweenMs',
     ].includes(key)
   );
 }

@@ -8,18 +8,20 @@ import {
 import { buildFlatTaskSoupInput } from '@app/features/tasks-view/queries/task-query';
 import { usePending } from '@app/observability/flow';
 import { useUserId } from '@core/context/user';
+import { deepEqual } from '@core/util/compareUtils';
 import { fireAndForget } from '@core/util/fireAndForget';
 import { type EntityData, isTaskEntity } from '@entity';
+import { buildGraphqlEntitiesSoupInput } from '@queries/soup/graphql/entity-input';
 import { type SoupEntityFilter, useSoupItemsQuery } from '@queries/soup/items';
 import type { SoupInitialInput } from '@service-storage/graphql/generated/graphql';
 import { addDays } from 'date-fns';
 import { type Accessor, createEffect, createMemo } from 'solid-js';
+import { type CalendarTaskRange, dueWindowState } from '../core/calendar-task';
+import type { SidebarTaskQuery } from '../primitives/create-sidebar-tasks';
 import {
-  type CalendarTaskRange,
-  dueWindowState,
-  taskDueWindows,
-} from '../core/calendar-task';
-import { createTasksDueInRange } from '../primitives/create-tasks-due-in-range';
+  createCalendarTaskDues,
+  type DueWindowSource,
+} from '../primitives/create-tasks-due-in-range';
 import {
   type CalendarTaskItem,
   calendarTaskOf,
@@ -69,11 +71,48 @@ function viewContext(
 }
 
 /** The list's own membership, for rows the cache inserts into it. */
-function calendarTaskFilter(context: TaskViewContext): SoupEntityFilter {
-  return (entity) => isTaskEntity(entity) && taskMatchesView(entity, context);
+function calendarTaskFilter(
+  context: TaskViewContext,
+  ids?: readonly string[]
+): SoupEntityFilter {
+  const included = ids ? new Set(ids) : undefined;
+  return (entity) =>
+    isTaskEntity(entity) &&
+    taskMatchesView(entity, context) &&
+    (!included || included.has(entity.id));
 }
 
-function soupInput(context: TaskViewContext, limit?: number): SoupInitialInput {
+function withTaskIdFilter(
+  input: SoupInitialInput,
+  ids: readonly string[]
+): SoupInitialInput {
+  const lookup = buildGraphqlEntitiesSoupInput(
+    ids.map((entityId) => ({ entityType: 'TASK', entityId }))
+  );
+  const documentFilter =
+    lookup && 'initial' in lookup
+      ? lookup.initial?.filters?.documentFilter
+      : undefined;
+  if (!documentFilter) return input;
+  return {
+    ...input,
+    filters: {
+      ...input.filters,
+      documentFilter: {
+        and: {
+          left: input.filters!.documentFilter!,
+          right: documentFilter,
+        },
+      },
+    },
+  };
+}
+
+function soupInput(
+  context: TaskViewContext,
+  limit?: number,
+  ids?: readonly string[]
+): SoupInitialInput {
   const input = buildFlatTaskSoupInput({
     tab: context.tab,
     userId: context.userId,
@@ -82,7 +121,8 @@ function soupInput(context: TaskViewContext, limit?: number): SoupInitialInput {
     sort: OPEN_TASK_SORT,
     dueDate: context.dueDate,
   });
-  return limit ? { ...input, limit } : input;
+  const scoped = ids ? withTaskIdFilter(input, ids) : input;
+  return limit ? { ...scoped, limit } : scoped;
 }
 
 function calendarTasksOf(
@@ -100,26 +140,57 @@ function calendarTasksOf(
  * My open tasks for the calendar's side panel, soonest due first, then the
  * ones with no due date.
  */
-export function useCalendarOpenTasks() {
+export function useCalendarOpenTasks(
+  options: Accessor<SidebarTaskQuery> = () => ({})
+) {
   const enabled = useCalendarTasksFlag();
   const userId = useUserId();
   const context = createMemo(() => {
     const id = userId();
-    return enabled() && id
-      ? viewContext(id, DEFAULT_TASK_FACET_SELECTION)
+    const requested = options();
+    return enabled() &&
+      id &&
+      requested.enabled !== false &&
+      requested.ids?.length !== 0
+      ? {
+          ...viewContext(id, DEFAULT_TASK_FACET_SELECTION),
+          tab: requested.ids ? ('team-tasks' as const) : ('my-tasks' as const),
+          dueDate: requested.dueDate,
+        }
       : undefined;
+  });
+  const filter = createMemo(() => {
+    const current = context();
+    return current ? calendarTaskFilter(current, options().ids) : undefined;
   });
   const query = useSoupItemsQuery(
     () => {
       const current = context();
-      return current ? soupInput(current, SIDE_PANEL_PAGE) : undefined;
+      if (!current) return undefined;
+      const { ids } = options();
+      // Undated tasks all have a null due-sort key; updated-at is its existing
+      // tiebreaker and avoids joining a property that cannot have a value here.
+      const undated =
+        current.dueDate &&
+        'hasDate' in current.dueDate &&
+        !current.dueDate.hasDate;
+      const input = buildFlatTaskSoupInput({
+        ...current,
+        groupBy: 'none',
+        sort: undated ? [{ id: 'updated_at' }] : OPEN_TASK_SORT,
+      });
+      const scoped = ids ? withTaskIdFilter(input, ids) : input;
+      return {
+        ...scoped,
+        limit: options().pageSize ?? SIDE_PANEL_PAGE,
+      };
     },
     () => {
       const current = context();
       return {
         enabled: current !== undefined,
         ignoresNotifications: true,
-        meta: current ? { itemFilter: calendarTaskFilter(current) } : undefined,
+        meta: current ? { itemFilter: filter() } : undefined,
       };
     }
   );
@@ -140,7 +211,10 @@ export function useCalendarOpenTasks() {
       }
       return {
         userId: id,
-        tasks: calendarTasksOf(query.data?.entities ?? [], current),
+        tasks: calendarTasksOf(
+          (query.data?.entities ?? []).filter(filter() ?? (() => false)),
+          current
+        ),
       };
     },
     { tasks: [] }
@@ -148,12 +222,14 @@ export function useCalendarOpenTasks() {
   const tasks = () => owned().tasks;
   return {
     tasks,
-    loading: () => query.isPending && tasks().length === 0,
-    error: () => (query.isFetchNextPageError ? null : query.error),
-    hasMore: () => query.hasNextPage,
-    loadingMore: () => query.isFetchingNextPage,
-    loadMore: () => query.fetchNextPage(),
-    refetch: () => query.refetch(),
+    loading: () =>
+      context() !== undefined && query.isPending && tasks().length === 0,
+    error: () =>
+      !context() || query.isFetchNextPageError ? null : query.error,
+    hasMore: () => context() !== undefined && query.hasNextPage,
+    loadingMore: () => context() !== undefined && query.isFetchingNextPage,
+    loadMore: () => (context() ? query.fetchNextPage() : Promise.resolve()),
+    refetch: () => (context() ? query.refetch() : Promise.resolve()),
   };
 }
 
@@ -166,26 +242,45 @@ const sameWindow = (
 
 function useDueWindowQuery(
   window: Accessor<CalendarTaskRange | undefined>,
-  userId: Accessor<string | undefined>
-) {
+  userId: Accessor<string | undefined>,
+  ids?: Accessor<readonly string[]>
+): DueWindowSource<CalendarTaskItem> {
+  const requestedIds = createMemo(
+    () => (ids ? [...new Set(ids())].sort() : undefined),
+    undefined,
+    { equals: deepEqual }
+  );
   const context = createMemo(() => {
     const id = userId();
     const current = window();
-    return id && current
-      ? viewContext(id, DUE_FLAG_FACETS, current)
-      : undefined;
+    const restricted = requestedIds();
+    if (!id || !current || restricted?.length === 0) return undefined;
+    return {
+      ...viewContext(id, DUE_FLAG_FACETS, current),
+      tab: restricted ? ('team-tasks' as const) : ('my-tasks' as const),
+    };
+  });
+  const filter = createMemo(() => {
+    const current = context();
+    return current ? calendarTaskFilter(current, requestedIds()) : undefined;
   });
   const query = useSoupItemsQuery(
     () => {
       const current = context();
-      return current ? soupInput(current, WINDOW_LIMIT) : undefined;
+      if (!current) return undefined;
+      const restricted = requestedIds();
+      return soupInput(
+        current,
+        restricted ? restricted.length : WINDOW_LIMIT,
+        restricted
+      );
     },
     () => {
       const current = context();
       return {
         enabled: current !== undefined,
         ignoresNotifications: true,
-        meta: current ? { itemFilter: calendarTaskFilter(current) } : undefined,
+        meta: current ? { itemFilter: filter() } : undefined,
       };
     }
   );
@@ -196,50 +291,77 @@ function useDueWindowQuery(
     if (state() === 'more' && !query.isFetching)
       fireAndForget(query.fetchNextPage(), 'calendar.tasks');
   });
-  const tasks = createMemo<CalendarTaskItem[] | undefined>(() => {
+  // Keep already-loaded chunk tasks visible while a resized chunk loads for
+  // the same viewer and window, filtering out any removed id immediately.
+  const owned = createMemo<{
+    userId?: string;
+    window?: CalendarTaskRange;
+    tasks?: CalendarTaskItem[];
+  }>((previous) => {
     const current = context();
-    if (!current || state() !== 'ready') return;
-    return calendarTasksOf(query.data?.entities ?? [], current).filter(
-      (task) => !task.canceled
-    );
-  });
-  return { context, tasks, failed };
+    const matches = filter();
+    const currentWindow = window();
+    const restricted = requestedIds();
+    if (!current || !matches) return {};
+
+    const currentState = state();
+    if (currentState === 'ready') {
+      return {
+        userId: current.userId,
+        window: currentWindow,
+        tasks: calendarTasksOf(
+          (query.data?.entities ?? []).filter(matches),
+          current
+        ).filter((task) => !task.canceled),
+      };
+    }
+
+    if (
+      restricted &&
+      currentState !== 'failed' &&
+      previous.userId === current.userId &&
+      sameWindow(previous.window, currentWindow) &&
+      previous.tasks
+    ) {
+      const allowed = new Set(restricted);
+      return {
+        ...previous,
+        tasks: previous.tasks.filter((task) => allowed.has(task.id)),
+      };
+    }
+
+    return { userId: current.userId, window: currentWindow };
+  }, {});
+  return {
+    active: () => context() !== undefined,
+    tasks: () => owned().tasks,
+    failed,
+  };
 }
 
 /**
- * My tasks due on the days of a calendar page, for their due flags. Pages
- * read the shared windows covering them, so neighbouring pages reuse one
- * read. Nothing shows until every window covering the page has answered in
- * full, every page of it.
+ * Tasks in the calendar's Tasks list due on the days of a calendar page, for
+ * their due flags: the viewer's own tasks plus chunked by-id reads for
+ * hand-added and planned tasks. Pages read the shared windows covering them,
+ * so neighbouring pages reuse one read. Nothing shows until every primary
+ * window covering the page has answered in full; extra reads merge in without
+ * delaying or blanking my own flags.
  */
 export function useCalendarTaskDues(
   range: Accessor<CalendarTaskRange | undefined>,
-  surface: CalendarTaskSurface
+  surface: CalendarTaskSurface,
+  extraIds?: Accessor<readonly string[]>
 ) {
   const enabled = useCalendarTasksFlag();
   const userId = useUserId();
-  const windows = createMemo(() => {
-    const current = range();
-    return enabled() && current ? taskDueWindows(current) : [];
+  const dues = createCalendarTaskDues({
+    range,
+    enabled,
+    extraIds,
+    readWindow: (window, ids) => useDueWindowQuery(window, userId, ids),
   });
-  const first = createMemo(() => windows()[0], undefined, {
-    equals: sameWindow,
-  });
-  const second = createMemo(() => windows()[1], undefined, {
-    equals: sameWindow,
-  });
-  const reads = [first, second].map((window) =>
-    useDueWindowQuery(window, userId)
-  );
-  const active = () => reads.filter((read) => read.context() !== undefined);
-  const failed = () => active().some((read) => read.failed());
-  const pending = () =>
-    !failed() && active().some((read) => read.tasks() === undefined);
-  usePending('calendar.tasks.load', pending, {
+  usePending('calendar.tasks.load', dues.pending, {
     'calendar.tasks.surface': surface,
   });
-  const tasks = createTasksDueInRange(range, () =>
-    active().map((read) => read.tasks)
-  );
-  return { tasks, pending, failed };
+  return dues;
 }

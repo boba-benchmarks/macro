@@ -124,6 +124,29 @@ pub const MACRO_PROMPT_MESSAGES: &str = "macro.genai.prompt.messages";
 /// Macro-specific: the bytes of a model call's conversation, tool results
 /// excepted.
 pub const MACRO_PROMPT_HISTORY_BYTES: &str = "macro.genai.prompt.history.bytes";
+/// Macro-specific: a short hash of the conversation a model call sent, item
+/// by item, without cache markers.
+pub const MACRO_PROMPT_HISTORY_HASH: &str = "macro.genai.prompt.history.hash";
+/// Macro-specific: the same hash over this call's first items, as many as the
+/// previous call of the session sent. Equal to that call's
+/// [`MACRO_PROMPT_HISTORY_HASH`] when the conversation only grew.
+pub const MACRO_PROMPT_HISTORY_PREFIX_HASH: &str = "macro.genai.prompt.history.prefix_hash";
+/// Macro-specific: whether a model call read back what the previous call of
+/// its session cached: `hit`, `partial_miss` or `miss`.
+pub const MACRO_PROMPT_CACHE_OUTCOME: &str = "macro.genai.prompt_cache.outcome";
+/// Macro-specific: the provider's own reason for a cache miss (OpenAI
+/// `prompt_cache_diagnostics`, Anthropic `diagnostics.cache_miss_reason`).
+pub const MACRO_PROMPT_CACHE_PROVIDER_REASON: &str = "macro.genai.prompt_cache.provider_reason";
+/// Macro-specific: what changed since the previous call of the session, on a
+/// miss: `model_changed`, `tools_changed`, `history_changed`, ... or
+/// `unexplained` when no request-side change was detected (e.g. provider
+/// routing, eviction, or TTL).
+pub const MACRO_PROMPT_CACHE_DERIVED_REASON: &str = "macro.genai.prompt_cache.derived_reason";
+/// Macro-specific: the system prompt section whose hash changed since the
+/// previous call of the session (`memory`, `session_note`, ...).
+pub const MACRO_PROMPT_CACHE_CHANGED_SECTION: &str = "macro.genai.prompt_cache.changed_section";
+/// Macro-specific: the tier or speed the provider says it served a call at.
+pub const MACRO_RESPONSE_SERVICE_TIER: &str = "macro.genai.response.service_tier";
 /// Macro-specific: how many tool results a model call sent.
 pub const MACRO_PROMPT_TOOL_RESULTS: &str = "macro.genai.prompt.tool_results.count";
 /// Macro-specific: the bytes of the tool results a model call sent.
@@ -140,6 +163,9 @@ pub const MACRO_TOOL_RESULT_BYTES: &str = "macro.genai.tool.result_bytes";
 /// Macro-specific: whether the model read only the beginning of a tool's
 /// result because the whole of it was too long.
 pub const MACRO_TOOL_RESULT_CUT: &str = "macro.genai.tool.result_cut";
+/// Macro-specific: the loaded catalog tool actually dispatched when the model
+/// called it through `CallLoadedTool`.
+pub const MACRO_TOOL_TARGET: &str = "macro.genai.tool.target";
 /// Macro-specific: the MCP server a tool was reached through, when it was.
 pub const MACRO_MCP_SERVER: &str = "macro.genai.mcp.server";
 

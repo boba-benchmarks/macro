@@ -25,13 +25,22 @@ import type {
   EmailPrivacyChange,
   ExcludedThreads,
 } from '../core/email-privacy';
+import type { DeletedRecords } from '../core/mailbox-removal';
 import type { MergeCommands, MergeRecordType } from '../core/merge';
 import type { CrmActivityTab } from '../core/navigation';
 import type { Pipeline } from '../core/pipeline';
 import type { PipelineEntryRecord } from '../core/pipeline-entry';
-import type { CrmRecordScope, CrmTaskRecord } from '../core/record';
 import type {
-  BlockedDomainsSource,
+  CompanyRecordScope,
+  ContactRecordScope,
+  CrmRecordScope,
+  CrmTaskRecord,
+} from '../core/record';
+import type {
+  RecordPrivacyAnswer,
+  RecordPrivacyKind,
+} from '../core/record-privacy';
+import type {
   CompanyContactsFilter,
   CompanyContactsSource,
   CompanyImporter,
@@ -50,6 +59,8 @@ import type {
   ListsSource,
   MailboxRemovalSource,
   PersonalViewsSource,
+  RecordPrivacyCommands,
+  RecordPrivacySource,
   TeamConfigSource,
   TeamSource,
   TeamViewsSource,
@@ -63,6 +74,7 @@ import type {
   PipelineSharing,
   PipelinesSource,
   PipelineTransfer,
+  PipelineTrashSource,
 } from './pipelines';
 
 /** The record a Share sends, as its message names it. */
@@ -75,13 +87,20 @@ export type CrmShareRecord = {
 export type CrmContext = {
   /** Admitted record data; pending/error stay gated. Pipeline grants are separate. */
   canAccess: Accessor<boolean>;
+  phoneNumbers: Accessor<{ enabled: boolean; loading: boolean }>;
+  /** Delete for companies and people. */
+  recordDeletion: Accessor<{ enabled: boolean; loading: boolean }>;
   accessState: Accessor<'pending' | 'allowed' | 'denied' | 'error'>;
   retryAccess(): Promise<unknown>;
-  createEmailPolicy(): EmailPolicySource;
+  /** Reads access again as CRM or a record opens, unless the last answer is recent. */
+  recheckAccess?(): void;
+  createEmailPolicy(linkId?: Accessor<string | undefined>): EmailPolicySource;
   /** Removing what only one mailbox added, and the CRM Trash. */
   createMailboxRemoval(): MailboxRemovalSource;
   /** Opens the app's add-inbox flow; never changes CRM email consent. */
   connectMailbox(): void;
+  /** Opens the team’s Blocked domains list in CRM settings. */
+  openBlockedDomains(): void;
   /** Owner-scoped email reference, available independently of CRM viewing access. */
   EmailThreadMention: Component<{
     threadId: string;
@@ -96,6 +115,8 @@ export type CrmContext = {
     update: CrmMutation<EmailPrivacyChange, EmailPrivacy>;
   };
   createPipelines(teamId: Accessor<string | undefined>): PipelinesSource;
+  /** The current team's pipelines the viewer trashed, for the CRM Trash. */
+  createPipelineTrash(): PipelineTrashSource;
   createLastPipeline(): LastPipeline;
   PipelineEditor: PipelineEditor;
   PipelineEntries: PipelineEntriesView;
@@ -111,6 +132,8 @@ export type CrmContext = {
     record: Accessor<PipelineEntryRecord>
   ): AddToPipelineSource;
   PipelineSharing: PipelineSharing;
+  /** Opens the share dialog the pipeline's Sharing button opens; resolves once it closes. */
+  sharePipeline(pipeline: Pipeline): Promise<void>;
   /** CRM settings' Who can use CRM; renders nothing for viewers who can't change it. */
   MemberAccess: Component;
   createPipelineTransfer(pipeline: Pipeline): PipelineTransfer;
@@ -128,31 +151,65 @@ export type CrmContext = {
     type: 'company' | 'contact';
     id: string;
   }): Promise<boolean>;
+  copyWebsiteLink(url: string): Promise<boolean>;
   createNavigation(): {
     splitId: string | undefined;
     openWithSplit(
       target: { type: 'company' | 'contact' | 'email'; id: string },
       options?: { activate?: boolean; preferNewSplit?: boolean }
     ): void;
-    showCompanies(): void;
+    /** Whether there is room for another split. */
+    canOpenInNewSplit(): boolean;
+    /** Opens a pipeline in a new split, or a new tab where the app has tabs. */
+    openPipeline(pipelineId: string, options: { newTab?: boolean }): void;
+    /** Whether the app has tabs to open a pipeline in. */
+    canOpenInNewTab(): boolean;
+    /** Focuses the active split, for a menu that opened one once it closes. */
+    focusActiveSplit(): void;
+    /**
+     * On desktop, brings up another split already showing the pipeline;
+     * false when none does.
+     */
+    focusShownPipeline(pipelineId: string): boolean;
     /** Open any soup row (email, file, call, ...) in a split. */
     openEntity(
       entity: import('@entity').EntityData,
       options?: { newSplit?: boolean }
     ): void;
+    /**
+     * Leaves every page that shows a deleted company or person as its Back
+     * does, and drops them from every split's history. Resolves once they
+     * have left.
+     */
+    leaveDeleted(deleted: DeletedRecords): Promise<void>;
   };
   listsEnabled(): Accessor<boolean>;
+  /** Whether the viewer may make records private, or share them again. */
+  privateRecordsEnabled(): Accessor<boolean>;
+  createRecordPrivacy(
+    record: Accessor<{ kind: RecordPrivacyKind; id: string }>,
+    enabled: Accessor<boolean>
+  ): RecordPrivacySource;
+  changeRecordPrivacy(): RecordPrivacyCommands;
+  /** A fresh read of who sees a record, for a check before another change. */
+  readRecordPrivacy(record: {
+    kind: RecordPrivacyKind;
+    id: string;
+  }): Promise<RecordPrivacyAnswer>;
 
-  feedback: { success(message: string): void; failure(message: string): void };
+  feedback: {
+    success(message: string, options?: { subtext?: string }): void;
+    failure(message: string): void;
+  };
   /** `pageSize` threads a page; a preview asks for only what it shows. */
   createCompanyEmails(
-    domains: Accessor<string[]>,
+    record: Accessor<CompanyRecordScope | undefined>,
     scope: Accessor<CrmEmailScope>,
     signal: Accessor<CrmEmailSignal>,
     pageSize?: number
   ): ItemListSource;
   createContactEmails(
-    emails: Accessor<string[]>,
+    record: Accessor<ContactRecordScope | undefined>,
     scope: Accessor<CrmEmailScope>,
     signal: Accessor<CrmEmailSignal>,
     pageSize?: number
@@ -204,10 +261,16 @@ export type CrmContext = {
   createRecordReferences(
     scope: Accessor<CrmRecordScope | undefined>
   ): ItemListSource;
-  /** The record's Tasks tab, scoped to tasks associated with it. */
-  RecordTasks: Component<{ scope: CrmRecordScope }>;
-  /** The record's Projects tab, scoped to projects linked to it. */
-  RecordProjects: Component<{ scope: CrmRecordScope }>;
+  /**
+   * The record's Tasks tab, scoped to tasks associated with it; `onFailure`
+   * runs once each time its list starts failing and on its Try again.
+   */
+  RecordTasks: Component<{ scope: CrmRecordScope; onFailure?: () => void }>;
+  /** The record's Projects tab, scoped to projects linked to it; as Tasks. */
+  RecordProjects: Component<{
+    scope: CrmRecordScope;
+    onFailure?: () => void;
+  }>;
   /** The record's Activity section in its side panel. */
   RecordActivity: Component<{
     record: { type: 'company' | 'contact'; id: string };
@@ -310,7 +373,6 @@ export type CrmContext = {
   createContactSource(id: Accessor<string>): ContactSource;
   createTeamSource(): TeamSource;
   createTeamConfigSource(): TeamConfigSource;
-  createBlockedDomains(): BlockedDomainsSource;
   createCapabilities(): CrmCapabilities;
   createPersonalViews(): PersonalViewsSource;
   createTeamViews(): TeamViewsSource;
@@ -326,6 +388,8 @@ export type CrmContext = {
     { id?: string }
   >;
   renameCompany(): CrmMutation<{ companyId: string; name: string }>;
+  changeCompanyLogo(): CrmMutation<{ companyId: string; file: File | null }>;
+  chooseCompanyLogo(onChoose: (file: File) => void): void;
   renameContact(): CrmMutation<{
     contactId: string;
     companyId?: string | null;
@@ -339,9 +403,18 @@ export type CrmContext = {
     { contact: CrmContact; companyId: string | null },
     CrmContact
   >;
+  editContactPhones(): CrmMutation<
+    { contactId: string; phones: string[] },
+    CrmContact
+  >;
   /** Null removes the link. */
   editContactLinkedin(): CrmMutation<
     { contactId: string; url: string | null },
+    CrmContact
+  >;
+  /** Null removes the role. */
+  editContactRole(): CrmMutation<
+    { contactId: string; role: string | null },
     CrmContact
   >;
   editCompanyDomain(): CrmMutation<{
@@ -351,7 +424,6 @@ export type CrmContext = {
   }>;
   hideCompany(): CrmMutation<{ companyId: string; hidden: boolean }>;
   hideContact(): CrmMutation<{ contactId: string; hidden: boolean }>;
-  setEmailSync(): CrmMutation<{ companyId: string; emailSync: boolean }>;
 };
 const Context = createContext<CrmContext>();
 export const CrmProvider = Context.Provider;

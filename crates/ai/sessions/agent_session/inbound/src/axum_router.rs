@@ -89,6 +89,9 @@ pub mod sharing;
 /// Routes associating pull requests with sessions.
 pub mod pull_requests;
 
+/// The agent and model the caller's new conversations start on.
+pub mod agent_defaults;
+
 /// Auto-archive defaults and per-session choices.
 pub mod auto_archive;
 
@@ -102,6 +105,9 @@ mod owned_purge;
 
 /// Session-correlated activity read surface.
 pub mod activity;
+
+/// Live subagent runs read and stop surface.
+pub mod subagents;
 
 /// Shared state for the agent session router: the agent session service plus
 /// the authorization state the request extractors authenticate against.
@@ -408,8 +414,12 @@ impl IntoResponse for AgentSessionApiError {
                 .into_response(),
             Self::Domain(
                 AgentSessionError::InvalidSharing(message)
-                | AgentSessionError::InvalidActivityQuery(message),
+                | AgentSessionError::InvalidActivityQuery(message)
+                | AgentSessionError::InvalidAgentDefaults(message),
             ) => (StatusCode::BAD_REQUEST, message).into_response(),
+            Self::Domain(error @ AgentSessionError::SharingRefused) => {
+                (StatusCode::FORBIDDEN, error.to_string()).into_response()
+            }
             Self::Domain(AgentSessionError::SharingChanged) => (
                 StatusCode::CONFLICT,
                 "sharing changed; reload and try again",
@@ -941,7 +951,7 @@ impl From<AgentSessionPreview> for AgentSessionPreviewDto {
 /// cannot open, so access is answered per id in the body rather than
 /// enforced on the request. The caller learns the fields a chip shows for
 /// sessions they may view, and only existence for the rest.
-#[tracing::instrument(skip_all, fields(actor = %caller.acting_entity()), err(Debug))]
+#[tracing::instrument(skip_all, err(Debug))]
 pub async fn preview_agent_sessions_handler<
     T: AgentSessionService,
     Access: EntityAccessService,
@@ -1121,7 +1131,6 @@ pub(crate) fn control_principal(
 #[tracing::instrument(
     skip_all,
     fields(
-        actor = %caller.acting_entity(),
         session_id = %session_id,
         agent.action.name = req.action.as_ref(),
     ),
@@ -1227,7 +1236,7 @@ pub async fn get_agent_session_queue_handler<
 /// Replace a queued prompt's text before it dispatches.
 #[tracing::instrument(
     skip_all,
-    fields(actor = %caller.acting_entity(), session_id = %session_id, %action_id),
+    fields(session_id = %session_id, %action_id),
     err(Debug)
 )]
 pub async fn edit_queued_action_handler<
@@ -1287,7 +1296,7 @@ pub async fn edit_queued_action_handler<
 /// action that already went out answers 404.
 #[tracing::instrument(
     skip_all,
-    fields(actor = %caller.acting_entity(), session_id = %session_id, %action_id),
+    fields(session_id = %session_id, %action_id),
     err(Debug)
 )]
 pub async fn remove_queued_action_handler<
@@ -1336,7 +1345,7 @@ pub async fn remove_queued_action_handler<
 /// cancels the turn in flight, so this entry dispatches when that turn ends.
 #[tracing::instrument(
     skip_all,
-    fields(actor = %caller.acting_entity(), session_id = %session_id, %action_id),
+    fields(session_id = %session_id, %action_id),
     err(Debug)
 )]
 pub async fn steer_queued_action_handler<
@@ -1456,7 +1465,7 @@ pub async fn put_agent_session_sandbox_size_handler<
     )
 )]
 /// Read the caller's default sandbox size for new `@coder` sessions.
-#[tracing::instrument(skip_all, fields(actor = %caller.acting_entity()), err(Debug))]
+#[tracing::instrument(skip_all, err(Debug))]
 pub async fn get_agent_sandbox_size_handler<
     T: AgentSessionService,
     Access: EntityAccessService,
@@ -1487,7 +1496,7 @@ pub async fn get_agent_sandbox_size_handler<
 /// Set the caller's default sandbox size for the next `@coder` mention.
 #[tracing::instrument(
     skip_all,
-    fields(actor = %caller.acting_entity(), size = %req.size),
+    fields(size = %req.size),
     err(Debug)
 )]
 pub async fn put_agent_sandbox_size_handler<
@@ -1546,7 +1555,7 @@ impl From<CodingPreferencesBody> for CodingPreferences {
     )
 )]
 /// Read what the caller's new coding sessions are told to do beyond their assignment.
-#[tracing::instrument(skip_all, fields(actor = %caller.acting_entity()), err(Debug))]
+#[tracing::instrument(skip_all, err(Debug))]
 pub async fn get_agent_coding_preferences_handler<
     T: AgentSessionService,
     Access: EntityAccessService,
@@ -1578,7 +1587,6 @@ pub async fn get_agent_coding_preferences_handler<
 #[tracing::instrument(
     skip_all,
     fields(
-        actor = %caller.acting_entity(),
         create_tasks = req.create_tasks,
         open_pull_requests = req.open_pull_requests,
     ),
@@ -2014,6 +2022,19 @@ pub struct CreateAgentSessionRequest {
     )]
     #[schema(ignore)]
     pub origin: trigger_context::TriggerOrigin,
+    /// Existing ACP session id on the calling harness's runtime to adopt
+    /// immediately via `session/load`. Honored only from a harness on an
+    /// external (`workspace`) session; rejected with `400` from users, bots,
+    /// or managed requests. Internal to runtimes, so not part of the public API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub acp_session_id: Option<String>,
+    /// Optional initial user-facing session name for an external session
+    /// (trimmed; empty values are ignored). Internal to runtimes, so not part
+    /// of the public API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub name: Option<String>,
 }
 
 /// The triggering mention on a create request.
@@ -2085,6 +2106,8 @@ pub enum CreateSessionApiError {
     UnknownBot,
     /// The caller may not open sessions for this bot.
     NotYourBot,
+    /// The harness is deleted or not authorized to open sessions.
+    HarnessForbidden,
     /// The bot is not an agent bot.
     NotAnAgentBot,
     /// The bot's sessions are opened by the trigger pipeline, not this route.
@@ -2098,6 +2121,10 @@ pub enum CreateSessionApiError {
     UnparseableOwner,
     /// The workspace is not an acceptable path.
     InvalidWorkspace(&'static str),
+    /// `acpSessionId` was supplied by a non-harness caller or on a managed session.
+    AcpSessionIdNotAllowed,
+    /// `acpSessionId` failed syntax or length validation.
+    InvalidAcpSessionId(&'static str),
     /// The request mixed the managed and external shapes.
     MixedSessionShape,
     /// The thread named neither a parent nor a channel.
@@ -2133,6 +2160,10 @@ impl IntoResponse for CreateSessionApiError {
                 StatusCode::FORBIDDEN,
                 "you may not open sessions for this bot".to_owned(),
             ),
+            Self::HarnessForbidden => (
+                StatusCode::FORBIDDEN,
+                "this harness is not authorized to open sessions".to_owned(),
+            ),
             Self::NotAnAgentBot => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "this bot does not run an agent".to_owned(),
@@ -2157,6 +2188,11 @@ impl IntoResponse for CreateSessionApiError {
                 "owner is not a user id".to_owned(),
             ),
             Self::InvalidWorkspace(reason) => (StatusCode::UNPROCESSABLE_ENTITY, reason.to_owned()),
+            Self::AcpSessionIdNotAllowed => (
+                StatusCode::BAD_REQUEST,
+                "acpSessionId is only allowed when a harness adopts an external session".to_owned(),
+            ),
+            Self::InvalidAcpSessionId(reason) => (StatusCode::BAD_REQUEST, reason.to_owned()),
             Self::MixedSessionShape => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "a managed session may take an id, prompt, persona and instructions; naming a \
@@ -2221,6 +2257,10 @@ impl IntoResponse for CreateSessionApiError {
             Self::Domain(error @ AgentSessionError::TeamAgentComputer) => {
                 (StatusCode::CONFLICT, error.to_string())
             }
+            Self::Domain(AgentSessionError::InvalidName(message)) => {
+                (StatusCode::BAD_REQUEST, message.to_owned())
+            }
+            Self::Domain(AgentSessionError::Handshake(reason)) => (StatusCode::BAD_GATEWAY, reason),
             Self::Domain(error) => {
                 tracing::error!(error = ?error, "failed to open an agent session");
                 (
@@ -2323,23 +2363,43 @@ fn verbatim_root(input: &str) -> IResult<&str, &str> {
     .parse(input)
 }
 
-/// Resolve which bot the session runs for, from the principal and the body.
-fn resolve_bot(
+/// Resolve which bot an external session runs for, from the principal and body.
+///
+/// A bot caller always runs as itself; a user caller must name a bot; a harness
+/// caller may name any bot bound to it, or omit `botId` to resolve (or
+/// idempotently provision) its owner's default personal coding bot. Passing an
+/// explicit `botId` never auto-provisions a bot.
+async fn resolve_external_bot<Bots: BotDirectory>(
     caller: &UserBotOrHarnessAuthorization,
     body_bot: Option<Uuid>,
+    bots: &Bots,
 ) -> Result<BotId, CreateSessionApiError> {
     match caller {
         UserBotOrHarnessAuthorization::Bot(bot) => match body_bot {
             Some(named) if named != bot.bot_id.as_uuid() => Err(CreateSessionApiError::NotYourBot),
             _ => Ok(bot.bot_id),
         },
-        // A harness serves many bots, so nothing is implied by the token: the
-        // body must say which bound agent this session runs for.
-        UserBotOrHarnessAuthorization::User(_) | UserBotOrHarnessAuthorization::Harness(_) => {
-            body_bot
-                .map(BotId::new_from_uuid)
-                .ok_or(CreateSessionApiError::BotRequired)
-        }
+        UserBotOrHarnessAuthorization::User(_) => body_bot
+            .map(BotId::new_from_uuid)
+            .ok_or(CreateSessionApiError::BotRequired),
+        UserBotOrHarnessAuthorization::Harness(harness) => match body_bot {
+            Some(named) => Ok(BotId::new_from_uuid(named)),
+            None => {
+                let macro_authorization_core::models::HarnessAuthorizationOwner::User { user_id } =
+                    &harness.owner;
+                let owner = MacroUserIdStr::try_from(user_id.clone()).map_err(|error| {
+                    CreateSessionApiError::Domain(AgentSessionError::Unknown(anyhow::anyhow!(
+                        "harness owner is not a valid user id: {error}"
+                    )))
+                })?;
+                bots.resolve_or_create_harness_default_bot(harness.harness_id, owner)
+                    .await
+                    .map_err(|error| match error {
+                        AgentSessionError::Forbidden => CreateSessionApiError::HarnessForbidden,
+                        other => CreateSessionApiError::from(other),
+                    })
+            }
+        },
     }
 }
 
@@ -2499,11 +2559,22 @@ async fn create_agent_session<
         None => None,
     };
 
+    // Adopting an existing live ACP session is strictly harness-only and only
+    // valid on external sessions (`workspace.is_some()`).
+    if request.acp_session_id.is_some()
+        && (!matches!(
+            caller.authorization,
+            UserBotOrHarnessAuthorization::Harness(_)
+        ) || request.workspace.is_none())
+    {
+        return Err(CreateSessionApiError::AcpSessionIdNotAllowed);
+    }
+
     // No workspace means the managed shape. A bot id selects a managed
     // persona; the domain resolver owns its user/team/channel authorization
     // policy. External-only fields remain invalid on this shape.
     let Some(workspace) = request.workspace else {
-        if request.thread.is_some() || request.owner.is_some() {
+        if request.thread.is_some() || request.owner.is_some() || request.name.is_some() {
             return Err(CreateSessionApiError::MixedSessionShape);
         }
         let owner = resolve_owner(&caller.authorization, None, state.non_user_owners)?;
@@ -2619,6 +2690,8 @@ async fn create_agent_session<
         let session = state
             .opener
             .open_managed_session(OpenManagedSession {
+                parent_session_id: None,
+                reasoning_effort: None,
                 billing: Default::default(),
                 id: request.id.map(AgentSessionId::new_from_uuid),
                 repo_url: request.repo_url,
@@ -2655,7 +2728,45 @@ async fn create_agent_session<
     if first_prompt.is_some() || request.repo_branch.is_some() || request.model.is_some() {
         return Err(CreateSessionApiError::MixedSessionShape);
     }
-    let bot_id = resolve_bot(&caller.authorization, request.bot_id)?;
+    let acp_session_id = request
+        .acp_session_id
+        .as_deref()
+        .map(agent_session_core::model::validate_acp_session_id)
+        .transpose()
+        .map_err(CreateSessionApiError::InvalidAcpSessionId)?;
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(agent_session_core::model::validate_agent_session_name)
+        .transpose()?
+        .map(str::to_owned);
+    // Validate request inputs before resolving or provisioning a harness
+    // default bot so rejected 422 requests never mutate bot state.
+    validate_workspace(&workspace)?;
+    let owner = resolve_owner(&caller.authorization, request.owner, state.non_user_owners)?;
+    let thread = request
+        .thread
+        .map(|thread| {
+            let parent = thread
+                .parent
+                .or(thread
+                    .channel_id
+                    .map(messages_core::models::MessageParent::Channel))
+                .ok_or(CreateSessionApiError::ThreadParentRequired)?;
+            Ok::<_, CreateSessionApiError>(SessionThread {
+                reuse_origin_message: thread.reuse_origin_message,
+                parent,
+                thread_id: thread.thread_id.unwrap_or(thread.message_id),
+                message_id: thread.message_id,
+                content: thread.content,
+            })
+        })
+        .transpose()?;
+
+    let bot_id =
+        resolve_external_bot(&caller.authorization, request.bot_id, state.bots.as_ref()).await?;
 
     let BotFacts {
         has_agent,
@@ -2694,28 +2805,6 @@ async fn create_agent_session<
     if on_team_agent_computer {
         return Err(AgentSessionError::TeamAgentComputer.into());
     }
-
-    validate_workspace(&workspace)?;
-    let owner = resolve_owner(&caller.authorization, request.owner, state.non_user_owners)?;
-
-    let thread = request
-        .thread
-        .map(|thread| {
-            let parent = thread
-                .parent
-                .or(thread
-                    .channel_id
-                    .map(messages_core::models::MessageParent::Channel))
-                .ok_or(CreateSessionApiError::ThreadParentRequired)?;
-            Ok::<_, CreateSessionApiError>(SessionThread {
-                reuse_origin_message: thread.reuse_origin_message,
-                parent,
-                thread_id: thread.thread_id.unwrap_or(thread.message_id),
-                message_id: thread.message_id,
-                content: thread.content,
-            })
-        })
-        .transpose()?;
     let session = match state
         .opener
         .open_external_session(OpenExternalAgentSession {
@@ -2733,6 +2822,8 @@ async fn create_agent_session<
                     trigger_context::TriggerOrigin::Unknown
                 }
             },
+            acp_session_id,
+            name,
         })
         .await
     {

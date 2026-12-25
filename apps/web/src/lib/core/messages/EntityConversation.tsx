@@ -12,6 +12,7 @@ import { fireAndForget } from '@core/util/fireAndForget';
 import { thrownResultErrorHasCode } from '@core/util/result';
 import CaretDown from '@icon/system/regular/caret-down.svg';
 import CaretRight from '@icon/system/regular/caret-right.svg';
+import { queryReadyGate } from '@queries/gate';
 import { useMessageLink } from '@queries/messages/document-messages';
 import {
   newMessageId,
@@ -33,6 +34,7 @@ import {
   type JSX,
   Show,
 } from 'solid-js';
+import { createConversationTimelineWindow } from './comment-link';
 import { MessageLoadError } from './MessageLoadError';
 import { MessageThread } from './MessageThread';
 import type { MessageData } from './types';
@@ -119,7 +121,7 @@ export type EntityConversationProps = {
   label?: string;
   /** The composer is rendered elsewhere, such as a floating mobile accessory. */
   hideComposer?: boolean;
-  /** Render nothing while there is no root to show. */
+  /** Hide empty writable discussions; keep view-only access notices visible. */
   hideWhenEmpty?: boolean;
   children?: (conversation: ConversationPresentation) => JSX.Element;
 };
@@ -147,16 +149,13 @@ function conversationRoots(pages: MessageTimelinePage[] | undefined) {
 }
 export function EntityConversation(props: EntityConversationProps) {
   const [expanded, setExpanded] = createSignal(true);
-  const target = useMessageLink(
-    () => props.parent,
-    () => props.targetId
-  );
   // A copied link may name a reply or an anchored root; the window is a root window.
-  const query = useMessageTimelineQuery(
-    () => props.parent,
-    target.rootId,
-    target.resolved
-  );
+  const { target, query } = createConversationTimelineWindow({
+    parent: () => props.parent,
+    targetId: () => props.targetId,
+    useLink: useMessageLink,
+    useTimeline: useMessageTimelineQuery,
+  });
   const unavailable = () =>
     ['UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND'].some(
       (code) =>
@@ -167,8 +166,8 @@ export function EntityConversation(props: EntityConversationProps) {
     thrownResultErrorHasCode(query.error, 'NOT_FOUND');
   // Until the link resolves, the shared latest page would flash before the window jumps.
   const messages = () =>
-    target.resolved() && !query.isPending && !unavailable()
-      ? conversationRoots(query.data?.pages)
+    target.resolved() && queryReadyGate(query) && !unavailable()
+      ? conversationRoots(query.data.pages)
       : [];
   const messagesById = createMemo(
     () => new Map(messages().map((message) => [message.id, message]))
@@ -238,6 +237,11 @@ export function EntityConversation(props: EntityConversationProps) {
           {t('common.loadNewerMessages')}
         </button>
       </Show>
+      <Show when={!props.canWrite && !unavailable() && query.isSuccess}>
+        <p class="mt-4 text-xs text-ink-muted">
+          {t('common.discussionViewOnly')}
+        </p>
+      </Show>
     </StaticMarkdownContext>
   );
   return (
@@ -247,6 +251,7 @@ export function EntityConversation(props: EntityConversationProps) {
         <Show
           when={
             !props.hideWhenEmpty ||
+            !props.canWrite ||
             messages().length > 0 ||
             query.isError ||
             unavailable()

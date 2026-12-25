@@ -1,6 +1,6 @@
 use crate::links::get::{
-    SearchInbox, fetch_inbox_details_for_macro_id, fetch_inboxes_for_macro_id, fetch_link_by_email,
-    fetch_link_by_macro_id_and_email_address, fetch_owned_link_for_message,
+    InboxDetails, SearchInbox, fetch_inbox_details_for_macro_id, fetch_inboxes_for_macro_id,
+    fetch_link_by_email, fetch_link_by_macro_id_and_email_address, fetch_owned_link_for_message,
     fetch_owned_link_for_thread, fetch_readable_owned_inboxes, fetch_search_inboxes_for_macro_id,
 };
 use email_types::email::db;
@@ -358,12 +358,39 @@ async fn fetch_inbox_details_joins_settings_backfill_and_photo(
     )
     .await;
 
+    for (address, signature) in [
+        ("support@corp.test", "<p>support</p>"),
+        ("billing@corp.test", "<p>billing</p>"),
+    ] {
+        sqlx::query!(
+            "INSERT INTO email_alias_signatures (link_id, email_address, signature) VALUES ($1, $2, $3)",
+            link_id,
+            address,
+            signature,
+        )
+        .execute(&pool)
+        .await?;
+    }
+
     let details = fetch_inbox_details_for_macro_id(&pool, &macro_id(CHILD)).await?;
     assert_eq!(details.len(), 1);
     let inbox = &details[0];
     assert_eq!(inbox.link.id, link_id);
     assert!(inbox.settings.signature_on_replies_forwards);
     assert_eq!(inbox.settings.signature.as_deref(), Some("<p>sig</p>"));
+    let aliases: Vec<_> = inbox
+        .settings
+        .alias_signatures
+        .iter()
+        .map(|alias| (alias.email_address.as_str(), alias.signature.as_str()))
+        .collect();
+    assert_eq!(
+        aliases,
+        [
+            ("billing@corp.test", "<p>billing</p>"),
+            ("support@corp.test", "<p>support</p>")
+        ]
+    );
     assert!(!inbox.settings.read_receipts_enabled);
     assert_eq!(
         inbox.latest_backfill_status,
@@ -435,6 +462,101 @@ async fn fetch_inbox_details_reads_google_scopes_from_side_table(
 }
 
 #[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn fetch_inbox_details_reports_removal_to_owner_and_delegate(
+    pool: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    insert_user(&pool, CHILD, "sharedbox@corp.test").await;
+    insert_user(&pool, PRIMARY, "primary@corp.test").await;
+    let (link_id, _, _) =
+        insert_inbox_with_thread_and_message(&pool, CHILD, "sharedbox@corp.test").await;
+    insert_delegation(&pool, PRIMARY, CHILD, link_id).await;
+    let removing = |details: Vec<InboxDetails>| -> Vec<bool> {
+        details.iter().map(|inbox| inbox.removing).collect()
+    };
+
+    assert_eq!(
+        removing(fetch_inbox_details_for_macro_id(&pool, &macro_id(CHILD)).await?),
+        [false]
+    );
+
+    sqlx::query!(
+        "UPDATE email_links SET disconnect_requested_at = now() WHERE id = $1",
+        link_id,
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        removing(fetch_inbox_details_for_macro_id(&pool, &macro_id(CHILD)).await?),
+        [true]
+    );
+    assert_eq!(
+        removing(fetch_inbox_details_for_macro_id(&pool, &macro_id(PRIMARY)).await?),
+        [true]
+    );
+
+    sqlx::query!(
+        "UPDATE email_links SET disconnect_requested_at = NULL, deleting_at = now() WHERE id = $1",
+        link_id,
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        removing(fetch_inbox_details_for_macro_id(&pool, &macro_id(CHILD)).await?),
+        [true]
+    );
+
+    Ok(())
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn fetch_inbox_details_says_whether_a_promoted_inbox_is_shared_with_anyone_else(
+    pool: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    insert_user(&pool, CHILD, "sharedbox@corp.test").await;
+    insert_user(&pool, PRIMARY, "primary@corp.test").await;
+    insert_user(&pool, STRANGER, "stranger@corp.test").await;
+    let (link_id, _, _) =
+        insert_inbox_with_thread_and_message(&pool, CHILD, "sharedbox@corp.test").await;
+    insert_delegation(&pool, PRIMARY, CHILD, link_id).await;
+    let sharing = |details: Vec<InboxDetails>| -> Vec<(bool, bool)> {
+        details
+            .iter()
+            .map(|inbox| (inbox.promoted_shared, inbox.delegated_to_others))
+            .collect()
+    };
+
+    assert_eq!(
+        sharing(fetch_inbox_details_for_macro_id(&pool, &macro_id(PRIMARY)).await?),
+        [(false, false)]
+    );
+    assert_eq!(
+        sharing(fetch_inbox_details_for_macro_id(&pool, &macro_id(CHILD)).await?),
+        [(false, true)],
+        "the owner sees the delegate as someone else with access"
+    );
+
+    sqlx::query!(
+        "INSERT INTO promoted_shared_mailboxes (macro_id) VALUES ($1)",
+        CHILD,
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        sharing(fetch_inbox_details_for_macro_id(&pool, &macro_id(PRIMARY)).await?),
+        [(true, false)],
+        "the only delegate of a promoted inbox is the last one with access"
+    );
+
+    insert_delegation(&pool, STRANGER, CHILD, link_id).await;
+    assert_eq!(
+        sharing(fetch_inbox_details_for_macro_id(&pool, &macro_id(PRIMARY)).await?),
+        [(true, true)]
+    );
+
+    Ok(())
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
 async fn fetch_inbox_details_includes_delegated_inbox_with_optional_fields_absent(
     pool: Pool<Postgres>,
 ) -> anyhow::Result<()> {
@@ -453,6 +575,7 @@ async fn fetch_inbox_details_includes_delegated_inbox_with_optional_fields_absen
     assert_eq!(inbox.link.id, link_id);
     assert!(!inbox.settings.signature_on_replies_forwards);
     assert!(inbox.settings.signature.is_none());
+    assert!(inbox.settings.alias_signatures.is_empty());
     assert!(inbox.latest_backfill_status.is_none());
     assert!(inbox.photo_url.is_none());
 

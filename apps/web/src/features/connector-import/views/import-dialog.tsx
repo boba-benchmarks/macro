@@ -1,7 +1,10 @@
 import { LogoStack } from '@app/features/sidebar-promotion/components/logo-stack';
+import { t } from '@app/lib/i18n';
 import { toast } from '@core/component/Toast/Toast';
+import { connectFailureMessage } from '@core/connectors/connect-failure';
 import { fireAndForget } from '@core/util/fireAndForget';
 import CaretRightIcon from '@icon/system/regular/caret-right.svg';
+import { appConnectorKey } from '@queries/connectors';
 import { ActionDialogShell, Dialog } from '@ui';
 import { createSignal, For, type JSX, Show } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
@@ -89,8 +92,17 @@ function ImportDialogBody(props: {
         },
         props.container()
       );
-    } catch {
-      toast.failure(`Couldn't connect ${provider.name}`);
+    } catch (error) {
+      toast.failure(
+        connectFailureMessage(
+          {
+            error,
+            key: appConnectorKey(provider.appSlug),
+            name: provider.name,
+          },
+          t('connectorImport.connectFailed', { name: provider.name })
+        )
+      );
     } finally {
       setConnecting(undefined);
     }
@@ -132,7 +144,7 @@ function ImportDialogBody(props: {
           </ActionDialogShell.Header>
           <ul
             class="rounded-2xl bg-ink/3 px-3 py-1"
-            aria-label={`Apps to ${props.config.action.toLowerCase()} from`}
+            aria-label={props.config.appsLabel}
           >
             <For each={props.config.providers}>
               {(provider) => (

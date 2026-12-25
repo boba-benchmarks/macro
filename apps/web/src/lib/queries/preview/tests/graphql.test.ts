@@ -37,6 +37,7 @@ import {
   graphqlRecordToPreview,
   isGraphqlPreviewItem,
   readCachedGraphqlItemPreviewFromHost,
+  readCachedGraphqlPreviewsFromHost,
   setGraphqlPreviewFileType,
   setGraphqlPreviewName,
   setGraphqlPreviewOnCreate,
@@ -91,6 +92,34 @@ function cacheHost(
 }
 
 describe('GraphQL item previews', () => {
+  it.each([
+    { iconUrl: 'https://example.com/logo.png', customLogoFileId: null },
+    {
+      iconUrl: 'https://static.example/file/logo-1',
+      customLogoFileId: 'logo-1',
+    },
+    { iconUrl: null, customLogoFileId: null },
+  ])(
+    'preserves the effective company logo in minimal previews: $iconUrl',
+    ({ iconUrl, customLogoFileId }) => {
+      const record = {
+        __typename: 'GraphqlSoupCrmCompany',
+        id: 'company-1',
+        displayName: 'Example company',
+        companyName: 'Example company',
+        domains: ['example.com'],
+        iconUrl,
+        customLogoFileId,
+      } satisfies ItemPreviewFieldsFragment;
+      expect(graphqlRecordToPreview(record)).toMatchObject({
+        type: 'crm_company',
+        access: 'access',
+        iconUrl,
+        customLogoFileId,
+      });
+    }
+  );
+
   it('discards a document cache preview that arrives after its authority epoch changed', async () => {
     let resolve!: (
       records: Array<{ recordKey: string; record: unknown }>
@@ -180,6 +209,7 @@ describe('GraphQL item previews', () => {
       fileType: 'md',
       subType: null,
       properties: [],
+      taskDependencies: null,
       viewerPermission: {
         __typename: 'GraphqlAccessLevelPermission',
         accessLevel: 'EDIT',
@@ -431,6 +461,72 @@ describe('GraphQL item previews', () => {
       'properties'
     );
   });
+
+  it.each([1_000, 2_000])(
+    'keeps offline company titles from a pre-logo cache bounded at %i records',
+    async (population) => {
+      const records = new Map(
+        Array.from({ length: population }, (_, index) => [
+          `GraphqlSoupCrmCompany:company-${index}`,
+          {
+            __typename: 'GraphqlSoupCrmCompany' as const,
+            id: `company-${index}`,
+            displayName: `Company ${index}`,
+            companyName: `Company ${index}`,
+            domains: ['example.com'],
+          },
+        ])
+      );
+      const complete = {
+        __typename: 'GraphqlSoupCrmCompany' as const,
+        id: 'current',
+        displayName: 'Current',
+        companyName: 'Current',
+        domains: ['example.com'],
+        iconUrl: 'https://example.com/logo.png',
+        customLogoFileId: null,
+      };
+      const reads: ReadRecordsByKeysArgs[] = [];
+      const host = cacheHost(async (args) => {
+        reads.push(args);
+        return args.keys.flatMap((recordKey) => {
+          if (recordKey === 'GraphqlSoupCrmCompany:current') {
+            return [{ recordKey, record: complete }];
+          }
+          // The real cache omits a row missing any selected scalar.
+          const record = records.get(recordKey);
+          return record && !args.document.includes('customLogoFileId')
+            ? [{ recordKey, record }]
+            : [];
+        });
+      });
+      const items: ItemEntity[] = Array.from({ length: 50 }, (_, index) => ({
+        id: `company-${index}`,
+        type: 'crm_company',
+      }));
+      items.push(
+        { id: 'current', type: 'crm_company' },
+        { id: 'denied', type: 'crm_company' }
+      );
+      const previews = await readCachedGraphqlPreviewsFromHost(host, items);
+      expect(previews.size).toBe(51);
+      expect(previews.get('GraphqlSoupCrmCompany:company-0')).toMatchObject({
+        name: 'Company 0',
+        loading: false,
+        iconUrl: undefined,
+        customLogoFileId: undefined,
+      });
+      expect(previews.get('GraphqlSoupCrmCompany:current')).toMatchObject({
+        iconUrl: complete.iconUrl,
+      });
+      expect(previews.has('GraphqlSoupCrmCompany:denied')).toBe(false);
+      expect(reads.map((read) => read.keys.length)).toEqual([52, 51]);
+      expect(reads[1].keys).not.toContain('GraphqlSoupCrmCompany:current');
+      await expect(
+        readCachedGraphqlItemPreviewFromHost(host, items[0])
+      ).resolves.toMatchObject({ name: 'Company 0', loading: false });
+    }
+  );
 
   it('only rejoins a batch when entity identity changes', async () => {
     const options = trackPreviewBatches();
@@ -854,6 +950,118 @@ describe('GraphQL item previews', () => {
     }
   });
 
+  it('maps a database row record with title, coordinates, and parent appearance', () => {
+    const record = {
+      __typename: 'GraphqlSoupDatabaseRow',
+      id: 'row-1',
+      displayName: 'Enterprise Renewal',
+      tableId: 'table-1',
+      databaseId: 'database-1',
+      tableName: 'Deals',
+      databaseName: 'CRM',
+      databaseAppearance: {
+        icon: { kind: 'emoji', value: '💼' },
+        color: 'blue',
+      },
+    } satisfies ItemPreviewFieldsFragment;
+
+    expect(graphqlRecordToPreview(record)).toEqual({
+      id: 'row-1',
+      type: 'database_row',
+      access: 'access',
+      loading: false,
+      rawName: 'Enterprise Renewal',
+      name: 'Enterprise Renewal',
+      tableId: 'table-1',
+      databaseId: 'database-1',
+      tableName: 'Deals',
+      databaseName: 'CRM',
+      appearance: { icon: { kind: 'emoji', value: '💼' }, color: 'blue' },
+    });
+
+    expect(
+      graphqlRecordToPreview({
+        ...record,
+        displayName: null,
+        databaseAppearance: null,
+      })
+    ).toMatchObject({
+      type: 'database_row',
+      rawName: '',
+      name: 'Untitled row',
+      appearance: null,
+    });
+
+    expect(
+      graphqlRecordToPreview({ ...record, databaseId: '' })
+    ).toBeUndefined();
+    expect(graphqlRecordToPreview({ ...record, tableId: '' })).toBeUndefined();
+  });
+
+  it('clears a stale cached database row preview when the server answers without it', async () => {
+    const read = vi.fn(async () => [
+      {
+        recordKey: 'GraphqlSoupDatabaseRow:revoked-row',
+        record: {
+          __typename: 'GraphqlSoupDatabaseRow' as const,
+          id: 'revoked-row',
+          displayName: 'Stale row title',
+          tableId: 'table-1',
+          databaseId: 'database-1',
+          tableName: 'Deals',
+          databaseName: 'CRM',
+          databaseAppearance: null,
+        },
+      },
+    ]);
+    getGraphqlSoupCacheHostMock.mockReturnValue(cacheHost(read));
+    const [result, setResult] = createStore({
+      data: undefined as ItemPreviewQuery | undefined,
+      error: null,
+      isError: false,
+      isFetched: false,
+      isFetching: true,
+      isLoading: true,
+      isEnabled: true,
+      stale: false,
+      refetch: vi.fn(async () => undefined),
+    });
+    createUrqlQueryMock.mockReturnValue(result);
+
+    const { query, dispose } = createRoot((dispose) => ({
+      query: createGraphqlItemPreviewQuery(() => ({
+        id: 'revoked-row',
+        type: 'database_row',
+      })),
+      dispose,
+    }));
+
+    try {
+      await vi.advanceTimersByTimeAsync(30);
+      await vi.waitFor(() => {
+        expect(query.data()).toMatchObject({
+          type: 'database_row',
+          name: 'Stale row title',
+        });
+      });
+      expect(query.shouldFallback()).toBe(false);
+
+      // Authoritative network response omits the revoked/deleted row.
+      setResult({
+        data: { user: { id: 'viewer', soup: { items: [] } } },
+        isFetched: true,
+        isFetching: false,
+        isLoading: false,
+        stale: false,
+      });
+
+      expect(query.data()).toBeUndefined();
+      expect(query.shouldFallback()).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
+
   it('keeps unsupported and enriched preview variants off GraphQL', () => {
     expect(
       isGraphqlPreviewItem({ id: 'event-1', type: 'calendar_event' })
@@ -866,5 +1074,8 @@ describe('GraphQL item previews', () => {
       })
     ).toBe(false);
     expect(isGraphqlPreviewItem({ id: 'doc-1', type: 'document' })).toBe(true);
+    expect(isGraphqlPreviewItem({ id: 'row-1', type: 'database_row' })).toBe(
+      true
+    );
   });
 });

@@ -112,16 +112,24 @@ pub enum EmailSyncStatus {
     MailboxUnavailable,
     /// Synchronization is disabled for the inbox.
     Inactive,
+    /// The inbox is disconnected and its data is being deleted in the
+    /// background; it disappears once that finishes.
+    Removing,
 }
 
 impl EmailSyncStatus {
     /// Derive the user-facing state from persisted synchronization facts.
     pub fn derive(
+        removing: bool,
         is_sync_active: bool,
         needs_reauth: bool,
         mailbox_unavailable: bool,
         latest_backfill_status: Option<EmailBackfillStatus>,
     ) -> Self {
+        if removing {
+            return Self::Removing;
+        }
+
         if !is_sync_active {
             return Self::Inactive;
         }
@@ -149,6 +157,18 @@ pub struct UserEmailLinkSettings {
     pub signature_on_replies_forwards: bool,
     /// Saved, sanitized signature HTML, when configured.
     pub signature: Option<String>,
+    /// The inbox's send-as aliases that have their own signature, by address.
+    /// An alias left out sends `signature`.
+    pub alias_signatures: Vec<UserEmailAliasSignature>,
+}
+
+/// The saved signature of one send-as alias of an inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserEmailAliasSignature {
+    /// The alias's address, in lower case.
+    pub email_address: String,
+    /// Saved, sanitized signature HTML.
+    pub signature: String,
 }
 
 /// Persisted facts required to build an enriched user-scoped email link.
@@ -169,6 +189,9 @@ pub struct EmailInboxDetails {
     pub provider: UserProvider,
     /// Whether ongoing provider synchronization is enabled.
     pub is_sync_active: bool,
+    /// Whether the inbox was disconnected and its background deletion has not
+    /// finished yet.
+    pub removing: bool,
     /// Whether the provider grant must be reauthorized.
     pub needs_reauth: bool,
     /// Whether the provider serves no mailbox for the account.
@@ -248,6 +271,7 @@ impl UserEmailLink {
             provider: details.provider,
             is_sync_active: details.is_sync_active,
             sync_status: EmailSyncStatus::derive(
+                details.removing,
                 details.is_sync_active,
                 details.needs_reauth,
                 details.mailbox_unavailable,

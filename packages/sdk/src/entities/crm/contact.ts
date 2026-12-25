@@ -1,4 +1,8 @@
-import type { GetContactResponses } from '../../../generated/storage/types.gen';
+import type {
+  CrmRecordVisibility,
+  CrmRecordVisibilityResponse,
+  GetContactResponses,
+} from '../../../generated/storage/types.gen';
 import type { RichMessage } from '../../mentions';
 import { unwrap } from '../../utils';
 import type { MacroClient } from '../../utils/client';
@@ -61,9 +65,10 @@ export class Contact extends PropertiedEntity<ContactDetail> {
 
   /**
    * The properties service identifies CRM contacts as `CONTACT`. A contact
-   * takes the team's custom properties, such as a phone number; a deal's
-   * Stage, Owner and Revenue live on pipeline entries, and the LinkedIn profile
-   * is the contact's own field ({@link linkedinUrl}).
+   * takes the team's custom properties; a deal's
+   * Stage, Owner and Revenue live on pipeline entries, and the LinkedIn profile,
+   * role and phone numbers are the contact's own fields ({@link linkedinUrl},
+   * {@link role}, {@link phones}).
    */
   protected readonly propertyEntityType = 'CONTACT';
 
@@ -75,12 +80,12 @@ export class Contact extends PropertiedEntity<ContactDetail> {
     );
   }
 
-  /** A handle to a CRM contact by id. Details load on first access. */
+  /** Contact handle by id. Details load on first access. */
   static byId(client: MacroClient, id: string): Contact {
     return new Contact(client, id);
   }
 
-  /** Build a contact from an API record (pre-seeded, no fetch). */
+  /** Contact from an API record (pre-seeded, no fetch). */
   static from(client: MacroClient, data: ContactDetail): Contact {
     return new Contact(client, data.id, data);
   }
@@ -99,6 +104,15 @@ export class Contact extends PropertiedEntity<ContactDetail> {
     'linkedinUrl',
     (url) => url ?? undefined,
   );
+
+  /**
+   * The person's role at their company, such as `Owner`; absent when nobody
+   * set one.
+   */
+  readonly role = this.mappedField('role', (role) => role ?? undefined);
+
+  /** Normalized phone numbers and readable labels. */
+  readonly phones = this.mappedField('phones', (phones) => phones ?? []);
 
   /** Every address the contact is known by: the primary first, then the rest oldest first. */
   readonly emails = this.mappedField('emails', (emails) => emails ?? []);
@@ -142,7 +156,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   readonly lastInteraction = this.field('lastInteraction');
 
   /**
-   * Hide the contact from CRM listings. Display-only; reversible with {@link unhide}.
+   * Hide from CRM listings. Display-only; reversible with {@link unhide}.
    *
    * @write
    * @idempotent
@@ -152,7 +166,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Un-hide the contact, restoring it to CRM listings.
+   * Restore the contact to CRM listings.
    *
    * @write
    * @idempotent
@@ -171,7 +185,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Rename the contact for the caller's current team.
+   * Rename contact for current team.
    *
    * @write
    * @idempotent
@@ -186,7 +200,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Set the contact's LinkedIn profile link; anything but a profile is refused.
+   * Set the LinkedIn profile link.
    *
    * Accepts the link as pasted (`linkedin.com/in/name`, with or without
    * `https://` or `www.`) and stores it as `https://www.linkedin.com/in/<slug>`.
@@ -205,7 +219,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Remove the contact's LinkedIn link.
+   * Remove the LinkedIn link.
    *
    * @destructive
    * @idempotent
@@ -219,8 +233,117 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Make an address the contact's primary, adding it when the contact does not
-   * hold it yet. The previous primary stays on the contact.
+   * Set the person's role, such as `Owner`.
+   *
+   * Free text of up to 100 characters, such as `Head of Sales`, stored trimmed
+   * with each run of spaces or line breaks made one space. Blank or longer text
+   * is refused with a 400.
+   *
+   * @write
+   * @idempotent
+   */
+  async setRole(role: string): Promise<void> {
+    await this.mutate((c) =>
+      c.storage.setCrmContactRole({
+        path: { contact_id: this.id },
+        body: { role },
+      }),
+    );
+  }
+
+  /**
+   * Remove the person's role.
+   *
+   * @destructive
+   * @idempotent
+   */
+  async clearRole(): Promise<void> {
+    await this.mutate((c) =>
+      c.storage.removeCrmContactRole({
+        path: { contact_id: this.id },
+      }),
+    );
+  }
+
+  /** Read phone numbers.
+   * @readonly
+   */
+  async readPhones(): Promise<NonNullable<ContactDetail['phones']>> {
+    const contact = unwrap(
+      await this.client.storage.getCrmContactPhones({
+        path: { contact_id: this.id },
+      }),
+    );
+    return contact.phones ?? [];
+  }
+
+  /** Replace phone numbers; include country codes.
+   * @experimental enable-crm-phone-numbers
+   * @write
+   * @idempotent
+   */
+  async setPhones(phones: string[]): Promise<void> {
+    await this.mutate((c) =>
+      c.storage.setCrmContactPhones({
+        path: { contact_id: this.id },
+        body: { phones },
+      }),
+    );
+  }
+
+  /** Clear phone numbers.
+   * @experimental enable-crm-phone-numbers
+   * @destructive
+   * @idempotent
+   */
+  async clearPhones(): Promise<void> {
+    await this.setPhones([]);
+  }
+
+  /**
+   * Whether the contact is private or shared with the team, whether you may
+   * change it at all (`authoring`), and if so whether you could make it private
+   * (`eligibility`). A contact under a private company is private (`inherited`).
+   *
+   * @internal
+   * @readonly
+   */
+  async visibility(): Promise<CrmRecordVisibilityResponse> {
+    return unwrap(
+      await this.client.storage.getCrmContactVisibility({
+        path: { contact_id: this.id },
+      }),
+    );
+  }
+
+  /**
+   * Make the contact private to you, or share it with the team again. Only
+   * whoever added it, or whose email alone found it, may make it private
+   * (409 with the reason otherwise); only its owner may share it again.
+   * A contact under a private company follows the company.
+   * Refused (403) while private records are off for you.
+   *
+   * @internal
+   * @experimental enable-crm-private-records
+   * @write
+   * @idempotent
+   * @mcp-exclude Only the person's own request may change who sees a record; the server refuses programs acting for them.
+   * @agent-exclude The server refuses a program acting with the person's access.
+   */
+  async setVisibility(
+    to: CrmRecordVisibility,
+  ): Promise<CrmRecordVisibilityResponse> {
+    return unwrap(
+      await this.client.storage.setCrmContactVisibility({
+        path: { contact_id: this.id },
+        body: { visibility: to },
+      }),
+    );
+  }
+
+  /**
+   * Make an address primary. It is added when the contact does
+   * not hold it yet, and the previous primary stays on the contact.
    *
    * @write
    * @idempotent
@@ -235,7 +358,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Add a further address the contact is known by. It must not belong to
+   * Add an address the contact is known by. It must not belong to
    * another contact in the team, and becomes the primary only when the contact
    * has none.
    *
@@ -252,7 +375,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Remove one of the contact's addresses. Nothing else is deleted: the contact
+   * Remove an address. Nothing else is deleted: the contact
    * stops showing that address's email history. Removing the primary promotes
    * the oldest address left. The last address on a domain of the contact's
    * company cannot be removed while the contact is linked to it.
@@ -270,9 +393,9 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Link a contact without a company, or switch the company of a contact
-   * whose primary address is on a personal provider. Rejected for a contact
-   * on its company's domain.
+   * Link or switch the company. A contact without a company takes
+   * one, and one whose primary address is on a personal provider can switch;
+   * a contact on its company's domain is rejected.
    *
    * @write
    * @idempotent
@@ -287,8 +410,8 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * Remove the contact's company link, leaving a contact without a company.
-   * Rejected for a contact on its company's domain.
+   * Unlink the company. The contact is left without a company;
+   * one on its company's domain is rejected.
    *
    * @write
    * @idempotent
@@ -307,7 +430,7 @@ export class Contact extends PropertiedEntity<ContactDetail> {
   }
 
   /**
-   * The comment threads on this contact, newest thread first.
+   * Comment threads, newest first.
    *
    * @readonly
    */
@@ -317,21 +440,24 @@ export class Contact extends PropertiedEntity<ContactDetail> {
 
   /**
    * Add a comment. Starts a new thread, or replies to an existing one when
-   * `threadId` (the thread's root comment id) is given.
+   * `threadId` (the thread's root comment id) is given; `silent: true`
+   * notifies nobody.
    *
    * @param body - Plain text, or a rich body composed with {@link msg}.
+   * @param opts.silent - Send no push, email or inbox entry to anyone; the
+   *   comment still appears in the discussion.
    *
    * @write
    */
   async comment(
     body: string | RichMessage,
-    opts?: { threadId?: string },
+    opts?: { threadId?: string; silent?: boolean },
   ): Promise<DiscussionComment> {
     return postDiscussionComment(this.client, this.commentParent, body, opts);
   }
 
   /**
-   * A handle to one of this contact's comments by id.
+   * Comment handle by id.
    *
    * @readonly
    */

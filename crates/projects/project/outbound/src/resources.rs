@@ -14,7 +14,7 @@ use {
 };
 use {properties_core::PropertiesErr, properties_core::PropertiesService};
 use {
-    system_properties_core::model::StatusOption, system_properties_core::model::SystemPropertyKey,
+    system_properties_core::model::{StatusCategory, SystemPropertyKey},
     system_properties_core::service::SystemPropertiesService,
 };
 
@@ -334,6 +334,8 @@ where
                 for (key, properties) in values {
                     let mut snapshot = InitiativePropertySnapshot::default();
                     for property in properties {
+                        let completed =
+                            property.has_selected_group(StatusCategory::Completed.as_group());
                         match (
                             SystemPropertyKey::from_uuid(property.definition.id),
                             property.value,
@@ -343,8 +345,7 @@ where
                                 Some(PropertyValue::SelectOption(options)),
                             ) => {
                                 snapshot.status = options.first().copied();
-                                snapshot.completed =
-                                    snapshot.status == Some(StatusOption::COMPLETED_UUID);
+                                snapshot.completed = completed;
                             }
                             (
                                 Some(SystemPropertyKey::Priority),
@@ -371,6 +372,60 @@ where
                 }
             }
             Ok(output)
+        })
+    }
+    fn edit_folder(
+        &self,
+        auth: EntityAccessAuth,
+        folder_id: uuid::Uuid,
+    ) -> ResourceFuture<'_, EntityAccessReceipt<EditAccessLevel>> {
+        Box::pin(async move {
+            let folder_id_str = folder_id.to_string();
+            let result = match &auth {
+                EntityAccessAuth::Authenticated(user) => {
+                    self.access
+                        .generate_entity_access_receipt::<EditAccessLevel>(
+                            user,
+                            None,
+                            &folder_id_str,
+                            EntityType::Project,
+                        )
+                        .await
+                }
+                EntityAccessAuth::Bot(bot) => {
+                    let scope = match bot.scope() {
+                        BotReceiptScope::User { acting_user } => {
+                            BotAccessScope::user(acting_user.clone())
+                        }
+                        BotReceiptScope::Team { team_id } => {
+                            BotAccessScope::Team { team_id: *team_id }
+                        }
+                        BotReceiptScope::Channel { .. } => {
+                            return Err(InitiativeError::Unauthorized);
+                        }
+                    };
+                    self.access
+                        .generate_bot_entity_access_receipt::<EditAccessLevel>(
+                            bot.bot_id(),
+                            scope,
+                            &folder_id_str,
+                            EntityType::Project,
+                        )
+                        .await
+                }
+                EntityAccessAuth::Unauthenticated => return Err(InitiativeError::Unauthorized),
+                EntityAccessAuth::Internal => EntityAccessReceipt::try_new(
+                    auth,
+                    Entity {
+                        entity_id: folder_id_str,
+                        entity_type: EntityType::Project,
+                    },
+                    EntityPermission::AccessLevel {
+                        access_level: AccessLevel::Owner,
+                    },
+                ),
+            };
+            result.map_err(InitiativeError::from)
         })
     }
 }

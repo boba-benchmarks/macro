@@ -1,7 +1,7 @@
 # teammates_admin: the operator guide
 
-`teammates_admin` is the one operator CLI for agent teammates. Every area but
-`channels` sends one typed command to the harness's control plane
+`teammates_admin` is the one operator CLI for agent teammates. Most areas
+send one typed command to the harness's control plane
 (`POST /internal/admin`), which records it in an append-only audit log before
 it runs ([design](../design/teammates-control-plane.md)). This guide shows each
 area with one real example, taken read-only or as a dry run on dev on
@@ -16,18 +16,22 @@ environment you name. The config holds `TEAMMATES_OPERATOR_KEY`. Never print it.
 
 ```sh
 cargo build -p teammates_admin
-alias teammates_admin="doppler run --project agent-harness-service --config dev -- \
-  $PWD/target/debug/teammates_admin"
-teammates_admin --env dev status
+export PATH="$PWD/target/debug:$PATH"
+doppler run --project agent-harness-service --config dev -- teammates_admin --env dev status
 ```
 
-- `--env local|dev|prod` is required: nothing defaults to an environment. Use
-  the matching config (`dev` or `prd`).
+Use the same Doppler prefix for the control-plane examples below.
+
+- Put `--env local|dev|prod` before the subcommand. Use
+  the matching config (`dev` or `prd`). The CLI uses the built-in service
+  endpoints for the selected environment and ignores ambient service URL overrides.
 - **Prod needs explicit approval** for anything that changes state. Its reads
   are safe but still go through the prod config, so ask before you load it.
-- Output is a table. Add `--json` for scripts.
-- Every command that changes something asks you to type the id it acts on
-  (`--yes` skips that). Where it offers `--dry-run`, run that first.
+- Results go to stdout. Add `--json` for a single newline-terminated JSON document.
+  Prompts, progress and errors go to stderr.
+- A write asks you to type its target. Both stdin and stderr must be terminals.
+  For automation, pass `--yes`. Where a command offers `--dry-run`, it previews
+  without confirmation.
 - Exit codes (`cli::Exit`):
 
   | Code | Meaning |
@@ -44,6 +48,19 @@ teammates_admin --env dev status
   | 9 | area not built yet |
   | 10 | not confirmed |
   | 11 | something holds it for now (a runtime update holds the computer): retry shortly |
+
+## Brain migrations
+
+These commands read the agent git index. Use a file holding the internal API
+key for the selected environment.
+
+```sh
+teammates_admin --env dev brain-migrations status 'macro|agent@example.com' --internal-api-key-file /path/to/key
+teammates_admin --env dev brain-migrations unanswered 12 --internal-api-key-file /path/to/key
+```
+
+`status` prints the migration number, decision, time, decision maker and reason. `unanswered`
+prints one ID per line. Add `--json` for an array of results.
 
 ## Areas
 
@@ -63,7 +80,8 @@ PROXIES
 usable 5 (leased 2, free 3), bad 0, lapsed 0, waiting 0 (0 asking)
 ```
 
-A section it can't read says why, and the run exits 8.
+Failed sections are marked unavailable in the result. The CLI explains why
+on stderr and exits 8.
 
 ### agents
 
@@ -122,12 +140,17 @@ its computer) and `clear-hold <update id>` (clear the hold of one that ended
 `pause`, `resume` and `pin`. Both are covered in the
 [rollout runbook](firecracker-computers-rollout.md).
 
-- A command that changes what computers run asks for the channel name,
-  computer id, update id or target version typed again.
+- Channel writes ask for the channel name or computer ID. Runtime writes ask
+  for the computer ID, update ID or target version.
 - `set-desired` sends the desired version it read (or `--expected`) and is
   refused if it changed since; a channel `edit` made from stale settings is
   refused the same way.
-- `update` reads its `{version, digest, url}` request file and never prints it.
+- `update` reads its `{version, digest, url}` request file and keeps its contents
+  private. With `--wait`, it prints the final outcome of an accepted update
+  or the immediate refusal if the update was rejected.
+- `--env prod runtime publish` is available with the `release` feature. It
+  plans a release to the shared catalog. Publishing requires `--bundle` and
+  confirmation. The release workflow passes `--yes` for that step.
 
 ```console
 $ teammates_admin --env dev runtime desired

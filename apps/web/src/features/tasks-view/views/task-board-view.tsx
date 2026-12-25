@@ -1,4 +1,5 @@
 import { TaskTimerCount } from '@app/features/time-tracking/task-timer-count';
+import { t } from '@app/lib/i18n';
 import { useInfiniteScrollSentinel } from '@app/lib/primitives/infinite-scroll-sentinel';
 import { toast } from '@core/component/Toast/Toast';
 import { fireAndForget } from '@core/util/fireAndForget';
@@ -7,6 +8,7 @@ import { startDueEditorFor } from '@property/editors/popover/start-due-editor-fo
 import { SYSTEM_PROPERTY_IDS } from '@property/identifiers';
 import type { Property } from '@property/types';
 import { formatStartDueCompact, startDueOf } from '@property/utils/start-due';
+import { propertyNameInSentence } from '@property/utils/system-labels';
 import { hasValue, isDateProperty } from '@property/utils/typeGuards';
 import { Button } from '@ui/components/Button';
 import { Skeleton } from '@ui/components/Skeleton';
@@ -65,6 +67,7 @@ export function TaskBoardView(props: {
     setState,
     calendar,
     filterByAssignee,
+    filterByProject,
   } = useTasksView();
   const grouping = () => toTaskBoardGrouping(state.groupBy);
   const scope = () =>
@@ -91,13 +94,13 @@ export function TaskBoardView(props: {
   const [readError, setReadError] = createSignal<string>();
   const loading = source.boardLoading ?? source.isLoading;
   const dropLabel = () => {
-    if (state.search.trim()) return 'Move here';
+    if (state.search.trim()) return t('tasksView.moveHere');
 
     const sort =
       TASK_SORT_OPTIONS.find(
         (option) => option.id === (state.sort[0]?.id ?? 'updated_at')
-      )?.label ?? 'Updated';
-    return `Board sorted by ${sort}`;
+      )?.label ?? t('viewMenus.updated');
+    return t('tasksView.boardSortedBy', { sort });
   };
   const startDateEnabled = () => props.data.startDatesEnabled();
   const cardPropertyIds = () =>
@@ -176,14 +179,16 @@ export function TaskBoardView(props: {
               <TaskBoardProperty
                 property={property()}
                 taskId={task().id}
+                blocked={id === SYSTEM_PROPERTY_IDS.STATUS && task().isBlocked}
                 canEdit={
                   !readOnly() && props.data.canEditProperty(task().id, id)
                 }
                 iconOnly={iconOnly}
-                onFilterByUser={
-                  id === SYSTEM_PROPERTY_IDS.ASSIGNEES
-                    ? filterByAssignee
-                    : undefined
+                onFilterByEntity={
+                  {
+                    [SYSTEM_PROPERTY_IDS.ASSIGNEES]: filterByAssignee,
+                    [SYSTEM_PROPERTY_IDS.PROJECT]: filterByProject,
+                  }[id]
                 }
                 dueDateUrgency={
                   id === SYSTEM_PROPERTY_IDS.DUE_DATE
@@ -206,7 +211,9 @@ export function TaskBoardView(props: {
                     await props.data.saveProperty(task().id, value, apiValues);
                   } catch (error) {
                     toast.failure(
-                      `Could not update ${value.displayName.toLowerCase()}`
+                      t('tasksView.updatePropertyFailed', {
+                        property: propertyNameInSentence(value),
+                      })
                     );
                     throw error;
                   }
@@ -225,9 +232,6 @@ export function TaskBoardView(props: {
   ) => (
     <>
       <TaskBoard.CardHeader>
-        <div data-kanban-no-drag class="flex shrink-0 items-center">
-          {renderProperty(task, readOnly, SYSTEM_PROPERTY_IDS.STATUS, true)}
-        </div>
         <button
           type="button"
           class="min-w-0 break-words text-left text-sm font-medium leading-6 text-ink hover:underline"
@@ -239,14 +243,14 @@ export function TaskBoardView(props: {
             props.onOpen(task(), event);
           }}
         >
-          {task().name || 'Untitled task'}
+          {task().name || t('entityActions.taskUntitled')}
         </button>
         <TaskTimerCount taskId={task().id} />
-        <div data-kanban-no-drag class="flex shrink-0 items-center">
-          {renderProperty(task, readOnly, SYSTEM_PROPERTY_IDS.ASSIGNEES, true)}
-        </div>
       </TaskBoard.CardHeader>
       <TaskBoard.CardFields>
+        <div data-kanban-no-drag class="flex shrink-0 items-center">
+          {renderProperty(task, readOnly, SYSTEM_PROPERTY_IDS.STATUS, true)}
+        </div>
         <div data-kanban-no-drag class="contents">
           <For each={cardPropertyIds()}>
             {(id) => {
@@ -257,6 +261,9 @@ export function TaskBoardView(props: {
             }}
           </For>
         </div>
+        <div data-kanban-no-drag class="ms-auto flex shrink-0 items-center">
+          {renderProperty(task, readOnly, SYSTEM_PROPERTY_IDS.ASSIGNEES, true)}
+        </div>
       </TaskBoard.CardFields>
     </>
   );
@@ -264,26 +271,29 @@ export function TaskBoardView(props: {
   return (
     <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <Show when={loading()}>
-        <Skeleton.Board label="Loading tasks" class="min-h-0 flex-1" />
+        <Skeleton.Board
+          label={t('tasksView.loadingTasks')}
+          class="min-h-0 flex-1"
+        />
       </Show>
       <Show when={source.error() || readError()}>
         <div
           role="alert"
           class="flex items-center gap-2 px-4 py-2 text-sm text-failure"
         >
-          Could not load all tasks.
+          {t('tasksView.loadAllFailed')}
           <Button
             variant="ghost"
             size="sm"
             onClick={() => fireAndForget(read(source.refresh), 'tasks-view')}
           >
-            Retry
+            {t('common.retry')}
           </Button>
         </div>
       </Show>
       <Show when={props.data.definitionError()}>
         <div role="alert" class="px-4 py-2 text-sm text-failure">
-          Could not load task properties. Moving tasks is unavailable.
+          {t('tasksView.propertiesLoadFailed')}
           <Button
             variant="ghost"
             size="sm"
@@ -291,7 +301,7 @@ export function TaskBoardView(props: {
               fireAndForget(read(props.data.retryDefinitions), 'tasks-view')
             }
           >
-            Retry
+            {t('common.retry')}
           </Button>
         </div>
       </Show>
@@ -335,8 +345,12 @@ export function TaskBoardView(props: {
                 <Show when={props.onCreate}>
                   <div class="ml-auto flex shrink-0">
                     <Button
-                      aria-label={`Add task to ${column().label}`}
-                      tooltip={`Add task to ${column().label}`}
+                      aria-label={t('tasksView.addTaskTo', {
+                        column: column().label,
+                      })}
+                      tooltip={t('tasksView.addTaskTo', {
+                        column: column().label,
+                      })}
                       size="icon-sm"
                       variant="ghost"
                       onClick={() => props.onCreate?.(column().id)}
@@ -350,7 +364,7 @@ export function TaskBoardView(props: {
               <TaskBoard.Cards
                 empty={
                   <p class="px-2 py-6 text-center text-xs text-ink-extra-muted">
-                    No matching tasks
+                    {t('viewMenus.noTaskSearchResults')}
                   </p>
                 }
                 footer={
@@ -437,14 +451,14 @@ function TaskBoardColumnContinuation(props: {
       <Show
         when={props.failed}
         fallback={
-          <Skeleton.Root label="Loading more tasks" class="w-full">
+          <Skeleton.Root label={t('tasksView.loadingMoreTasks')} class="w-full">
             <Skeleton.Box radius="lg" class="h-20 w-full" />
           </Skeleton.Root>
         }
       >
-        <span>Couldn’t load more tasks.</span>
+        <span>{t('tasksView.loadMoreFailed')}</span>
         <Button size="sm" variant="secondary" onClick={() => props.onLoad()}>
-          Retry
+          {t('common.retry')}
         </Button>
       </Show>
     </div>
@@ -465,10 +479,13 @@ function TaskBoardColumnHeader(props: {
     const loaded = props.column.tasks.length;
 
     if (props.column.count === undefined) {
-      return `${loaded} loaded tasks`;
+      return t('tasksView.loadedTasksCount', { count: loaded });
     }
 
-    return `${loaded} loaded of ${props.column.count} tasks`;
+    return t('tasksView.loadedOfTasks', {
+      count: props.column.count,
+      loaded,
+    });
   };
 
   return (

@@ -687,6 +687,9 @@ body.tauri-ios {
   --z-index-custom-cursor-tooltip: 210;
   /* Toasts sit above everything (incl. full-screen modals) so they stay visible. */
   --z-index-toast-region:  250;
+  /* Tooltips on a toast-region surface (incoming call cards) must stack above
+     that surface; plain `z-tool-tip` would sit behind it. */
+  --z-index-toast-tooltip: 260;
 
   /* Soft drop shadow for floating menus/popovers (use the `shadow-menu` utility). */
   --shadow-menu: 0 8px 24px -16px rgb(0 0 0 / 0.24), 0 2px 8px -6px rgb(0 0 0 / 0.18);
@@ -895,6 +898,9 @@ html:lang(th) {
 /* scuffed: might wan to use signals for this */
 @custom-variant touch (&:where(html[data-touch-device="true"] *));
 @custom-variant not-touch (&:where(html:not([data-touch-device="true"]) *));
+/* Focus that arrived by keyboard: a key pressed after clicking a control leaves
+   it unmarked. Declared before `keyboard` so callers' `keyboard:` overrides win. */
+@custom-variant keyboard-focus (:where(html:not([data-modality="mouse"]):not([data-modality="touch"]):not([data-focus-modality="mouse"]):not([data-focus-modality="touch"])) &);
 /* Text-entry controls match :focus-visible after taps too; exclude pointer intent. */
 @custom-variant keyboard (:where(html:not([data-modality="mouse"]):not([data-modality="touch"])) &);
 
@@ -1398,8 +1404,8 @@ html[data-theme-light='true'] :is(.glass-input, .elevated-surface) {
   }
 }
 
-/* The only skeleton fill. The fixed attachment phase-syncs every bar on
-   screen into one sweep; iOS Safari ignores `fixed` and sweeps per element. */
+/* The fixed attachment aligns the sweep across the viewport. Both endpoints
+   put the highlight outside the viewport, so the fill rests at its base color. */
 @utility skeleton {
   background: linear-gradient(
       90deg,
@@ -1407,13 +1413,13 @@ html[data-theme-light='true'] :is(.glass-input, .elevated-surface) {
       var(--color-skeleton-sweep) 50%,
       var(--color-skeleton) 60%
     )
-    0 0 / 200vw 100% fixed;
-  animation: skeleton-sweep var(--skeleton-duration) linear infinite;
+    50vw 0 / 200vw 100% fixed;
+  animation: skeleton-sweep var(--skeleton-duration) linear 1;
 }
 
 @keyframes skeleton-sweep {
-  from { background-position: 100vw 0; }
-  to   { background-position: -100vw 0; }
+  from { background-position: 50vw 0; }
+  to   { background-position: -150vw 0; }
 }
 
 /* `Skeleton.Root`: layout from the first frame, invisible for the delay, then
@@ -1681,6 +1687,78 @@ a {
   }
 }
 
+/* Fades a vertical scroll container's top or bottom edge while its content
+   continues past that edge. The container's own scroll timeline drives each
+   fade: the top one grows over the first --scroll-fade-size of scroll and the
+   bottom one shrinks over the last. A container that doesn't overflow has an
+   inactive timeline, so it shows no fade; neither does a browser without
+   scroll-driven animations.
+
+   A finished animation keeps its value when its timeline goes inactive, so a
+   scrolled list filtered until it fits would stay faded. --scroll-fade-on
+   scales both fades by an animation that ends past the last scroll position:
+   it never finishes, so it drops to 0 with the overflow. */
+@property --scroll-fade-on {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --scroll-fade-top {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-bottom {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes scroll-fade-on {
+  from,
+  to {
+    --scroll-fade-on: 1;
+  }
+}
+
+@keyframes scroll-fade-top {
+  to {
+    --scroll-fade-top: var(--scroll-fade-size);
+  }
+}
+
+@keyframes scroll-fade-bottom {
+  from {
+    --scroll-fade-bottom: var(--scroll-fade-size);
+  }
+}
+
+@utility scroll-fade-y {
+  @supports (animation-timeline: scroll()) {
+    --scroll-fade-size: calc(var(--spacing) * 6);
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      black calc(var(--scroll-fade-top) * var(--scroll-fade-on)),
+      black calc(100% - var(--scroll-fade-bottom) * var(--scroll-fade-on)),
+      transparent
+    );
+    /* Longhands, not the shorthand: minifying the shorthand writes a 0s
+       duration, which ends a scroll-driven animation at once. */
+    animation-name: scroll-fade-on, scroll-fade-top, scroll-fade-bottom;
+    animation-duration: auto;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: scroll(self y);
+    animation-range:
+      0 calc(100% + 1px),
+      0 var(--scroll-fade-size),
+      calc(100% - var(--scroll-fade-size)) 100%;
+  }
+}
+
 /* Shared text-field styling so inputs look the same across every settings tab.
    Apply to an <input>; pair with a width utility (e.g. `w-full`) as needed. */
 @utility settings-input {
@@ -1841,6 +1919,14 @@ a {
 
 @utility macro-message-padding {
   @container (width < 936px) { padding-inline: calc(var(--spacing) * 4); }
+}
+
+@utility markdown-wide-gutter {
+  padding-inline: clamp(1.5rem, calc((100% - 48rem) / 2), 4rem);
+}
+
+@utility markdown-reading-column {
+  max-width: 48rem;
 }
 
 @utility macro-message-margin {

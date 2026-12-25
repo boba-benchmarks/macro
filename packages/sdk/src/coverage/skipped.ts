@@ -210,9 +210,12 @@ export const cognitionExcluded = [
   'addConnectorServer',
   'browseConnectorCatalog',
   'completeConnectorConnect',
+  'finishConnectorCallback',
   'connectorOauthCallback',
   'connectorOauthClientMetadata',
+  'forgetPreviousApps',
   'listConnectors',
+  'listPreviousApps',
   'removeConnector',
   'startConnectorConnect',
   'updateConnector',
@@ -248,6 +251,8 @@ export const cognitionExcluded = [
   // Proposes SQL for the web app's in-browser engine to execute.
   'generateDatabaseQuery',
   'setPricingHandler',
+  // Display-only message translation belongs to the web reader.
+  'translateMessage',
   'updateToolCall',
   'updateToolResponse',
 ] as const satisfies readonly (keyof CognitionSdk)[];
@@ -300,6 +305,9 @@ export const emailExcluded = [
   'listBackfillGmail',
   'patchSettings',
   'putDraftReplySettings',
+  // Mail asks for this as labels are looked at; changed labels reach SDK
+  // readers through the label list they already read.
+  'refreshLabels',
   'resyncLink',
 ] as const satisfies readonly (keyof EmailSdk)[];
 
@@ -329,7 +337,10 @@ export const notificationBacklog =
   [] as const satisfies readonly (keyof NotificationSdk)[];
 
 export const propertiesExcluded = [
+  // Task completion policy controls belong to the app's Settings page.
+  'getTaskSettings',
   'mergeTag',
+  'patchTaskSettings',
   'promoteTag',
 ] as const satisfies readonly (keyof PropertiesSdk)[];
 
@@ -366,6 +377,8 @@ export const scheduledActionBacklog = [
 
 export const searchExcluded = [
   'simpleUnifiedSearch',
+  // Autocomplete suggestions for Mail search's from: and to: operators.
+  'suggestEmailCorrespondents',
 ] as const satisfies readonly (keyof SearchSdk)[];
 
 export const searchBacklog = [] as const satisfies readonly (keyof SearchSdk)[];
@@ -381,6 +394,23 @@ export const staticFilesBacklog =
   [] as const satisfies readonly (keyof StaticFilesSdk)[];
 
 export const storageExcluded = [
+  // Agent permission settings are the person's: the web app edits them, and
+  // agents reach their own permissions only through the code-mode gate.
+  'chooseAgentPermissionPolicy',
+  'editAgentPermissionEntries',
+  'getAgentPermissionCatalog',
+  'getAgentPermissionPolicy',
+  // A person's account manager history answers only their own session: the
+  // web app's Settings page reads it, never a program.
+  'listAccountManagerActivity',
+  'listAccountManagerHistory',
+  // A team admin's account-manager setting (who is managed, on or off) is
+  // changed in the app's team settings, never by a program or a manager key.
+  'getTeamAccountManagers',
+  'setTeamAccountManagers',
+  // The web frame's content token: a page URL for one viewer, renewed every
+  // few minutes. Programs read an artifact's files with `files()` instead.
+  'viewArtifact',
   // Superseded in the SDK by createCrmPipelineWithFields, which also takes
   // stages and fields.
   'createCrmPipeline',
@@ -394,6 +424,12 @@ export const storageExcluded = [
   // Opening a host to a team takes its owner's own session: an agent can ask for
   // access but never grant it.
   'setHarnessTeamAccess',
+  // Changing what an account manager's grant reaches takes the managed
+  // person's own signed-in session; API keys and programs are refused.
+  'setAccountManagerScopes',
+  // Renewing an account manager's access takes the managed person's own
+  // session: an API key, a Macro API token or a manager's key is refused.
+  'renewAccountManagerGrant',
   // Asking to join a channel-shared event, and its sharer's request list,
   // are web-app actions.
   'listJoinRequests',
@@ -451,6 +487,8 @@ export const storageExcluded = [
   'getDocumentLocationV3',
   'getDocumentProcessingResult',
   'getDocumentViewsHandler',
+  // Image bytes for the web app's `<img>` tags on a pull request page.
+  'getGithubPullRequestImage',
   'getHistoryHandler',
   'getInstructionsHandler',
   'getItemsSoup',
@@ -479,7 +517,6 @@ export const storageExcluded = [
   'guestCallChatReactMessage',
   'guestCallChatRead',
   'guestCallChatReadThread',
-  'handler',
   'healthHandler',
   'ingestTranscript',
   'initializeUserDocuments',

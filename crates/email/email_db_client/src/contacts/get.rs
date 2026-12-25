@@ -5,16 +5,16 @@ use crate::parse::db_to_service::map_db_contact_to_service;
 use chrono::{DateTime, Utc};
 use email_types::service::address;
 use email_types::{db, service};
-use email_utils::{dedupe_emails, is_generic_email};
+use email_utils::is_generic_email;
 use sqlx::PgPool;
 use sqlx::types::Uuid;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub type ThreadContactsMap = HashMap<Uuid, Vec<(String, Option<String>)>>;
 
 /// `(email, name, first_at, last_at)` for a contact's known activity
 /// range on a link — what the `populate_crm_for_user` historical seed
-/// hands to `PopulateCrmContact`.
+/// turns into CRM population requests.
 pub type CrmContactRange = (String, Option<String>, DateTime<Utc>, DateTime<Utc>);
 
 /// fetch message sender from db
@@ -83,8 +83,8 @@ struct RecipientQueryResult {
 }
 
 /// One row per sent-message recipient on `link_id`, with the
-/// `(email, name, first_at, last_at)` shape ready to fan out to
-/// `PopulateCrmContact`. `first_at` / `last_at` are
+/// `(email, name, first_at, last_at)` shape ready to turn into CRM
+/// population requests. `first_at` / `last_at` are
 /// `MIN(internal_date_ts)` / `MAX(internal_date_ts)` over the contact's
 /// matching messages — so a single populate job per contact carries
 /// the full known activity range. `email` is lowercased; `name` comes
@@ -608,115 +608,197 @@ pub async fn fetch_contacts_by_link_id(
     Ok(db_contacts.into_iter().map(Into::into).collect())
 }
 
-/// Every non-automated address in the link's synced address book: contacts the
-/// user saved in Google plus the "other contacts" Google builds from mail. Unlike
-/// [`fetch_contacts_emails_by_link_id`] this does not require the user to have
-/// emailed the address.
-#[tracing::instrument(skip(pool), err)]
-pub async fn fetch_address_book_emails_by_link_id(
-    pool: &PgPool,
-    link_id: Uuid,
-) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT DISTINCT
-            LOWER(email_address) AS "email!"
-        FROM
-            email_contacts
-        WHERE
-            link_id = $1
-        ORDER BY
-            1
-        "#,
-        link_id
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| row.email)
-        .filter(|email| !is_generic_email(email))
-        .collect())
-}
-
-/// The non-automated addresses the link has sent the most messages to, most
-/// emailed first, at most `limit` of them.
-#[tracing::instrument(skip(pool), err)]
-pub async fn fetch_top_sent_contact_emails_by_link_id(
-    pool: &PgPool,
-    link_id: Uuid,
-    limit: usize,
-) -> anyhow::Result<Vec<String>> {
-    // Automated addresses are dropped after the query, so read a wider window
-    // than the caller asked for.
-    let window = i64::try_from(limit.saturating_mul(5)).unwrap_or(i64::MAX);
-    let rows = sqlx::query!(
-        r#"
-        SELECT
-            LOWER(c.email_address) AS "email!"
-        FROM
-            email_messages m
-        JOIN
-            email_message_recipients mr ON m.id = mr.message_id
-        JOIN
-            email_contacts c ON mr.contact_id = c.id
-        WHERE
-            m.link_id = $1
-            AND m.is_sent = TRUE
-            AND m.is_draft = FALSE
-        GROUP BY
-            LOWER(c.email_address)
-        ORDER BY
-            COUNT(DISTINCT m.id) DESC,
-            LOWER(c.email_address)
-        LIMIT $2
-        "#,
-        link_id,
-        window
-    )
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| row.email)
-        .filter(|email| !is_generic_email(email))
-        .take(limit)
-        .collect())
-}
-
-/// returns all non-generic email addresses the passed link has sent emails to.
+/// Every distinct non-generic address the link has sent mail to, lowercased
+/// and as written (a plus-tagged address is its own contact). Messages in spam
+/// or trash now are left out: Gmail's by their SPAM or TRASH label, Outlook's
+/// and IMAP's by their mailbox state.
+///
+/// It reads the whole mailbox's sent mail once per backfill, about a second
+/// for 60k sent messages with a warm cache. The timeout leaves room for a
+/// cold cache under stale statistics, where the label probes are random reads,
+/// while still stopping a runaway read.
 #[tracing::instrument(skip(pool), err)]
 pub async fn fetch_contacts_emails_by_link_id(
     pool: &PgPool,
     link_id: Uuid,
 ) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT DISTINCT
-            c.email_address as "email_address!"
-        FROM
-            email_messages m
-        JOIN
-            email_message_recipients mr ON m.id = mr.message_id
-        JOIN
-            email_contacts c ON mr.contact_id = c.id
-        WHERE
-            m.link_id = $1
-            AND m.is_sent = TRUE
-            AND mr.contact_id IS NOT NULL
-        ORDER BY
-            c.email_address
-        "#,
+    let mut tx = pool.begin().await?;
+    sqlx::query!("SET LOCAL statement_timeout = '600s'")
+        .execute(&mut *tx)
+        .await?;
+
+    let is_gmail = sqlx::query_scalar!(
+        r#"SELECT provider = 'GMAIL' AS "is_gmail!" FROM email_links WHERE id = $1"#,
         link_id
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
 
-    let deduped = dedupe_emails(rows.into_iter().map(|row| row.email_address).collect());
-    Ok(deduped
+    // Each provider keeps spam and trash in one place, so each reads only
+    // that. Gmail's labels are probed through their index, which keeps the
+    // sent messages an index-only read; Outlook and IMAP need each message's
+    // mailbox state. A single query reading both would fetch every Gmail
+    // message's row, which made a cold read several times slower.
+    let emails = if is_gmail {
+        sqlx::query_scalar!(
+            r#"
+            SELECT DISTINCT
+                c.email_address as "email_address!"
+            FROM
+                email_messages m
+            JOIN
+                email_message_recipients mr ON m.id = mr.message_id
+            JOIN
+                email_contacts c ON mr.contact_id = c.id
+            WHERE
+                m.link_id = $1
+                AND m.is_sent = TRUE
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM email_message_labels ml
+                    WHERE ml.message_id = m.id
+                      AND ml.label_id = ANY (ARRAY(
+                          SELECT l.id
+                          FROM email_labels l
+                          WHERE l.link_id = $1
+                            AND l.provider_label_id IN ('SPAM', 'TRASH')
+                      ))
+                )
+            "#,
+            link_id
+        )
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar!(
+            r#"
+            SELECT DISTINCT
+                c.email_address as "email_address!"
+            FROM
+                email_messages m
+            JOIN
+                email_message_recipients mr ON m.id = mr.message_id
+            JOIN
+                email_contacts c ON mr.contact_id = c.id
+            WHERE
+                m.link_id = $1
+                AND m.is_sent = TRUE
+                AND NOT COALESCE(
+                    m.mailbox_state @> '{"in_trash": true}'
+                        OR m.mailbox_state @> '{"in_junk": true}',
+                    false
+                )
+            "#,
+            link_id
+        )
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    tx.commit().await?;
+
+    let emails: BTreeSet<String> = emails
         .into_iter()
-        .filter(|e| !is_generic_email(e))
-        .collect())
+        .map(|email| email.trim().to_ascii_lowercase())
+        .filter(|email| !is_generic_email(email))
+        .collect();
+    Ok(emails.into_iter().collect())
+}
+
+/// Upper bound on distinct lowercased addresses resolved in one display-name lookup.
+const MAX_CONTACT_NAME_LOOKUP_EMAILS: usize = 200;
+
+/// Upper bound on distinct inbox links resolved in one display-name lookup.
+const MAX_CONTACT_NAME_LOOKUP_LINKS: usize = 25;
+
+/// Hard cap on `|link_ids| * |emails|` lateral B-tree probes per lookup.
+const MAX_CONTACT_NAME_LOOKUP_PAIRS: usize = 500;
+
+/// One display-name entry stored in `email_contacts` for an inbox link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactDisplayNameRow {
+    pub link_id: Uuid,
+    pub email: String,
+    pub name: String,
+}
+
+/// Fetches non-null display names from `email_contacts` for `link_ids` and
+/// `emails`, matched case-insensitively through `idx_email_contacts_link_id_lower_email`.
+#[tracing::instrument(
+    skip_all,
+    fields(
+        links = link_ids.len(),
+        emails = emails.len(),
+        rows = tracing::field::Empty,
+    ),
+    err
+)]
+pub async fn fetch_contact_names_by_link_ids_and_emails(
+    pool: &PgPool,
+    link_ids: &[Uuid],
+    emails: &[String],
+) -> anyhow::Result<Vec<ContactDisplayNameRow>> {
+    if link_ids.is_empty() || emails.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_links = HashSet::with_capacity(link_ids.len());
+    let unique_links: Vec<Uuid> = link_ids
+        .iter()
+        .copied()
+        .filter(|id| seen_links.insert(*id))
+        .take(MAX_CONTACT_NAME_LOOKUP_LINKS)
+        .collect();
+    if unique_links.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_emails = (MAX_CONTACT_NAME_LOOKUP_PAIRS / unique_links.len())
+        .clamp(1, MAX_CONTACT_NAME_LOOKUP_EMAILS);
+    let mut seen_emails = HashSet::with_capacity(max_emails);
+    let lower_emails: Vec<String> = emails
+        .iter()
+        .map(|email| email.trim().to_lowercase())
+        .filter(|email| !email.is_empty() && seen_emails.insert(email.clone()))
+        .take(max_emails)
+        .collect();
+    if lower_emails.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query!("SET LOCAL statement_timeout = '3s'")
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query_as!(
+        ContactDisplayNameRow,
+        r#"
+        WITH pairs AS MATERIALIZED (
+            SELECT l.link_id, e.email
+            FROM UNNEST($1::uuid[]) AS l(link_id)
+            CROSS JOIN UNNEST($2::text[]) AS e(email)
+        )
+        SELECT
+            c.link_id AS "link_id!",
+            LOWER(c.email_address) AS "email!",
+            COALESCE(c.name, '') AS "name!"
+        FROM pairs p
+        CROSS JOIN LATERAL (
+            SELECT c.link_id, c.email_address, c.name, c.updated_at, c.id
+            FROM email_contacts c
+            WHERE c.link_id = p.link_id
+              AND LOWER(c.email_address) = p.email
+              AND COALESCE(c.name, '') <> ''
+            OFFSET 0
+        ) c
+        ORDER BY c.updated_at DESC, c.id DESC
+        "#,
+        &unique_links,
+        &lower_emails,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    tracing::Span::current().record("rows", rows.len());
+    Ok(rows)
 }

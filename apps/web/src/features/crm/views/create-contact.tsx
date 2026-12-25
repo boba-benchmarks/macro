@@ -1,6 +1,5 @@
 import { toast } from '@core/component/Toast/Toast';
 import { fireAndForget } from '@core/util/fireAndForget';
-import { ThrownResultError } from '@core/util/result';
 import EnvelopeIcon from '@icon/system/regular/envelope.svg';
 import XIcon from '@icon/system/regular/x.svg';
 import { Button, Dialog, EntityComposer, Panel } from '@ui';
@@ -9,8 +8,11 @@ import {
   type CompanyOption,
   CompanySelect,
 } from '../components/company-select';
+import { useCompanySelectSearch } from './company-select-search';
+import { contactCreationError } from './contact-creation-error';
 import {
   useCreateContactMutation,
+  useIsTeamAdmin,
   useQuickAccessCrmCompaniesQuery,
 } from './use-crm';
 
@@ -21,21 +23,6 @@ const INVALID_EMAIL = 'Enter an email like jane@example.com, or leave it empty';
 const MAX_NAME_CHARS = 200;
 const NAME_TOO_LONG = `Use a name of ${MAX_NAME_CHARS} characters or fewer`;
 
-export function contactCreationError(cause: unknown): string {
-  if (cause instanceof ThrownResultError) {
-    if (cause.errors.some((e) => e.code === 'CONFLICT')) {
-      return 'A contact with this email already exists.';
-    }
-    if (cause.errors.some((e) => e.code === 'FORBIDDEN')) {
-      return "CRM isn't enabled for your team.";
-    }
-    if (cause.errors.some((e) => e.code === 'BAD_REQUEST')) {
-      return 'Check the name and email, then try again.';
-    }
-  }
-  return 'Failed to create contact. Try again.';
-}
-
 /** Explicitly select any company, including one without a domain. */
 function ContactCompanySelect(props: {
   mount: HTMLElement | undefined;
@@ -44,6 +31,7 @@ function ContactCompanySelect(props: {
   onChange: (company: CompanyOption) => void;
 }) {
   const suggestions = useQuickAccessCrmCompaniesQuery();
+  const search = useCompanySelectSearch();
   const options = createMemo(() =>
     suggestions.companies().map((company) => ({
       id: company.id,
@@ -55,6 +43,7 @@ function ContactCompanySelect(props: {
     <CompanySelect
       id="new-contact-company"
       companies={options()}
+      search={search}
       value={props.value}
       onChange={props.onChange}
       loading={suggestions.query.isLoading}
@@ -69,8 +58,10 @@ export function CreateContactModal(props: {
   target?: { company?: { companyId: string } };
   onClose(): void;
   onCreated(id: string): void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const createContactMutation = useCreateContactMutation();
+  const isTeamAdmin = useIsTeamAdmin();
   const [name, setName] = createSignal('');
   const [email, setEmail] = createSignal('');
   const [pickedCompany, setPickedCompany] = createSignal<CompanyOption>();
@@ -131,7 +122,7 @@ export function CreateContactModal(props: {
       else toast.success('Contact queued for creation');
     } catch (cause) {
       console.error('Failed to create contact', cause);
-      setError(contactCreationError(cause));
+      setError(contactCreationError(cause, isTeamAdmin()));
     }
   }
 
@@ -139,6 +130,7 @@ export function CreateContactModal(props: {
     <Dialog
       open={props.target !== undefined}
       onOpenChange={(open) => !open && close()}
+      onCloseAutoFocus={props.onCloseAutoFocus}
       contentRef={(element) => setDialog(element)}
     >
       <Panel hideBorder class="bg-transparent rounded-[inherit] *:max-h-[75vh]">
@@ -162,7 +154,8 @@ export function CreateContactModal(props: {
               }
             }}
           >
-            <EntityComposer.Root>
+            {/* In the dialog's depth-0 Panel: nested layers measure from a split's depth. */}
+            <EntityComposer.Root depth={1}>
               <EntityComposer.Header>
                 <Dialog.Title class="sr-only">New contact</Dialog.Title>
                 <EntityComposer.Title class="mb-0 min-w-0 flex-1 self-center">
@@ -188,7 +181,6 @@ export function CreateContactModal(props: {
                   variant="ghost"
                   tabIndex={-1}
                   aria-label="Close"
-                  tooltip="Close"
                   size="icon-md"
                   disabled={createContactMutation.isPending}
                   onClick={close}

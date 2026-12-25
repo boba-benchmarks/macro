@@ -157,7 +157,8 @@ export class Initiative
 
   /**
    * Tasks in this initiative. For their names, pass them to
-   * `macro.tasks.summaries` (one request) instead of calling `name()` on each.
+   * `macro.tasks.summaries` (one request per 100 tasks) instead of calling
+   * `name()` on each.
    */
   readonly tasks = this.mappedField('taskIds', (ids) =>
     ids.map((id) => Task.byId(this.client, id)),
@@ -198,15 +199,23 @@ export class Initiative
   }
 
   /**
-   * Start a new thread in the discussion; reply to a thread with
-   * {@link DiscussionComment.reply} on one of its comments.
+   * Start a new thread in the discussion; pass `silent: true` to notify nobody.
+   * Reply to a thread with {@link DiscussionComment.reply} on one of its
+   * comments.
    *
    * @param body - Plain text, or a rich body composed with {@link msg}.
+   * @param opts.silent - Send no push, email or inbox entry to anyone; the
+   *   comment still appears in the discussion.
    *
    * @write
    */
-  async comment(body: string | RichMessage): Promise<DiscussionComment> {
-    return postDiscussionComment(this.client, this.commentParent, body);
+  async comment(
+    body: string | RichMessage,
+    opts?: { silent?: boolean },
+  ): Promise<DiscussionComment> {
+    return postDiscussionComment(this.client, this.commentParent, body, {
+      silent: opts?.silent,
+    });
   }
 
   /**

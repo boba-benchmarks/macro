@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { Macro } from '@macro-inc/sdk';
 import sharp from 'sharp';
 import { invoke } from '../../../../test/invoke.ts';
+import { nativeLibraryPathVariable } from '../../../context/children.ts';
 import { keyHeader, startRelay } from '../../../context/relay.ts';
 import { type Fetched, type Shrink, textLimit, viewed } from '../attachment.ts';
 import {
@@ -10,7 +13,14 @@ import {
   fetchAttachment,
   readCapped,
 } from '../attachment-fetch.ts';
-import { longEdge, sharpShrink } from '../image.ts';
+import {
+  ImageFitTimeoutError,
+  imageWorkerPath,
+  longEdge,
+  sharpShrink,
+  subprocessShrink,
+  wasmRefusedExitCode,
+} from '../image.ts';
 import { chatModule } from '../index.ts';
 
 const noShrink: Shrink = async (bytes) => ({
@@ -57,10 +67,173 @@ test('a small image with transparency stays its size, as PNG', async () => {
   expect((await sharp(shrunk.bytes).metadata()).width).toBe(64);
 });
 
-test('bytes that are no image throw', async () => {
-  await expect(
-    sharpShrink(new TextEncoder().encode('not an image'))
-  ).rejects.toBeDefined();
+test('a tall screenshot PNG shrinks inside the long edge, preserving PNG with alpha and using JPEG without', async () => {
+  const tallAlpha = await sharp({
+    create: {
+      width: 1200,
+      height: 3000,
+      channels: 4,
+      background: { r: 20, g: 120, b: 220, alpha: 0.7 },
+    },
+  })
+    .png()
+    .toBuffer();
+  const shrunkAlpha = await sharpShrink(tallAlpha);
+  expect(shrunkAlpha.mimeType).toBe('image/png');
+  expect(shrunkAlpha.resized).toBe(true);
+  const alphaMeta = await sharp(shrunkAlpha.bytes).metadata();
+  expect([alphaMeta.width, alphaMeta.height]).toEqual([627, longEdge]);
+
+  const tallOpaque = await sharp({
+    create: {
+      width: 1200,
+      height: 3000,
+      channels: 3,
+      background: { r: 20, g: 120, b: 220 },
+    },
+  })
+    .png()
+    .toBuffer();
+  const shrunkOpaque = await sharpShrink(tallOpaque);
+  expect(shrunkOpaque.mimeType).toBe('image/jpeg');
+  expect(shrunkOpaque.resized).toBe(true);
+  const opaqueMeta = await sharp(shrunkOpaque.bytes).metadata();
+  expect([opaqueMeta.width, opaqueMeta.height]).toEqual([627, longEdge]);
+});
+
+test('a JPEG with EXIF orientation is rotated upright and fitted inside the long edge', async () => {
+  // Raw pixels are 3000x1200 with EXIF Orientation 6 (90 deg CW): upright is 1200x3000 -> 627x1568.
+  const rotated = await sharp({
+    create: {
+      width: 3000,
+      height: 1200,
+      channels: 3,
+      background: { r: 40, g: 180, b: 90 },
+    },
+  })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+  const shrunk = await sharpShrink(rotated);
+  expect(shrunk.mimeType).toBe('image/jpeg');
+  expect(shrunk.resized).toBe(true);
+  const meta = await sharp(shrunk.bytes).metadata();
+  expect([meta.width, meta.height]).toEqual([627, longEdge]);
+});
+
+test('a capability script without LD_LIBRARY_PATH still shrinks cleanly via the forwarded native library path', async () => {
+  const tall = await sharp({
+    create: {
+      width: 1200,
+      height: 3000,
+      channels: 4,
+      background: { r: 80, g: 90, b: 100, alpha: 0.5 },
+    },
+  })
+    .png()
+    .toBuffer();
+  const forwarded =
+    process.env.LD_LIBRARY_PATH ?? process.env[nativeLibraryPathVariable];
+  const shrink = subprocessShrink({
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      ...(forwarded === undefined
+        ? {}
+        : { [nativeLibraryPathVariable]: forwarded }),
+    },
+  });
+  const shrunk = await shrink(tall);
+  expect(shrunk.mimeType).toBe('image/png');
+  expect(shrunk.resized).toBe(true);
+  const meta = await sharp(shrunk.bytes).metadata();
+  expect([meta.width, meta.height]).toEqual([627, longEdge]);
+});
+
+test('when Bun refuses WASM (exit 86), the worker falls back to Node and runs image-worker.mjs even under node_modules', async () => {
+  const node = Bun.which('node');
+  if (node === null) return;
+
+  const tall = await sharp({
+    create: {
+      width: 1200,
+      height: 3000,
+      channels: 4,
+      background: { r: 60, g: 130, b: 200, alpha: 0.6 },
+    },
+  })
+    .png()
+    .toBuffer();
+
+  // Deployed runtime bundles resolve the worker under node_modules/@macro-inc/teammate/.
+  // Node 24 refuses to strip TypeScript types under node_modules, so the worker must be .mjs.
+  const nodeModulesWorker = join(
+    import.meta.dir,
+    '../../../../../../node_modules/@macro-inc/teammate/behavior/capabilities/chat/image-worker.mjs'
+  );
+  const workerPath = existsSync(nodeModulesWorker)
+    ? nodeModulesWorker
+    : imageWorkerPath;
+
+  const fallback = subprocessShrink({
+    command: [process.execPath, '-e', `process.exit(${wasmRefusedExitCode})`],
+    workerPath,
+    nodeBinary: node,
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+  });
+  const shrunk = await fallback(tall);
+  expect(shrunk.mimeType).toBe('image/png');
+  expect(shrunk.resized).toBe(true);
+  const meta = await sharp(shrunk.bytes).metadata();
+  expect([meta.width, meta.height]).toEqual([627, longEdge]);
+});
+
+test('bytes that are no image throw and viewed reports undecodable', async () => {
+  const bad = new TextEncoder().encode('not an image');
+  await expect(sharpShrink(bad)).rejects.toBeDefined();
+  expect(await viewed({ kind: 'image', bytes: bad }, sharpShrink)).toEqual({
+    viewed: {
+      kind: 'not_viewable',
+      reason: "the image couldn't be decoded",
+    },
+    outcome: 'undecodable',
+  });
+});
+
+test('a wedged child that blocks its event loop and ignores SIGTERM is SIGKILLed at the deadline', async () => {
+  // Mirrors a WASM pthread Atomics.wait deadlock: main JS thread is frozen and
+  // SIGTERM handlers cannot fire, so only a parent-side SIGKILL can end it.
+  const wedged = subprocessShrink({
+    command: [
+      process.execPath,
+      '-e',
+      "process.on('SIGTERM', () => {}); const buf = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(buf, 0, 0);",
+    ],
+    timeoutMs: 250,
+  });
+
+  await expect(wedged(new Uint8Array([1, 2, 3]))).rejects.toBeInstanceOf(
+    ImageFitTimeoutError
+  );
+
+  const shown = await viewed(
+    { kind: 'image', bytes: new Uint8Array([1, 2, 3]) },
+    wedged
+  );
+  expect(shown).toEqual({
+    viewed: {
+      kind: 'not_viewable',
+      reason: 'the image took over 0.25s to fit',
+    },
+    outcome: 'timeout',
+  });
+});
+
+test('a fit that finishes in time still returns the image', async () => {
+  const quick = await subprocessShrink({ timeoutMs: 20_000 })(
+    await transparent()
+  );
+  expect(quick.mimeType).toBe('image/png');
 });
 
 test('an image is shown, with the untrusted note', async () => {
@@ -87,8 +260,10 @@ test("an image that can't be decoded is said so", async () => {
       throw new Error('bad');
     }
   );
-  expect(shown.outcome).toBe('undecodable');
-  expect(shown.viewed.kind).toBe('not_viewable');
+  expect(shown).toEqual({
+    viewed: { kind: 'not_viewable', reason: "the image couldn't be decoded" },
+    outcome: 'undecodable',
+  });
 });
 
 test('text is wrapped as untrusted and cut at the limit', async () => {
@@ -223,7 +398,7 @@ test("a static image is read as the agent, through the relay a script's SDK goes
   }
 });
 
-test('a static image that fails to download throws', async () => {
+test("a static image Macro won't hand over is tried every way, and says what was tried", async () => {
   const relay = startRelay({
     gate: async () => undefined,
     targets: { 'static-files': 'http://127.0.0.1:1' },
@@ -235,9 +410,16 @@ test('a static image that fails to download throws', async () => {
       auth: { type: 'user', apiKey: relay.token },
       hosts: { 'static-files': `${relay.url}/static-files` },
     });
-    await expect(
-      fetchAttachment(macro, { type: 'static/image', id: 'i1' }, noEmail)
-    ).rejects.toThrow('502');
+    expect(
+      await fetchAttachment(macro, { type: 'static/image', id: 'i1' }, noEmail)
+    ).toEqual({
+      kind: 'unreachable',
+      reason: 'the image could not be fetched from Macro',
+      tried: [
+        "downloaded it from Macro's file store: the image could not be fetched (502)",
+        "read its record from Macro's file store: the record could not be read (502)",
+      ],
+    });
   } finally {
     relay.stop();
   }
@@ -424,4 +606,119 @@ test('viewAttachment shows what chat fetched, and records only its kind and outc
       'chat.attachment.outcome': 'text',
     },
   ]);
+});
+
+test('a download whose request never starts (its auth headers hang) is stopped at its deadline too', async () => {
+  await expect(
+    download(() => new Promise<Response>(() => undefined), 'image', 50)
+  ).rejects.toThrow('the image took over 0.05s to download');
+});
+
+/**
+ * Macro's file store for one static image, served for real: its first
+ * download fails, its record says whether it was uploaded, and a second
+ * download succeeds or fails as asked. Says which ways were taken.
+ */
+const flakyImage = (record: {
+  readonly uploaded: boolean;
+  readonly secondTry: 'ok' | 'fails';
+}) => {
+  const ways: string[] = [];
+  let downloads = 0;
+  const files = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch: (request) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === '/api/file/metadata/i1') {
+        ways.push('record');
+        return Response.json({
+          content_type: 'image/png',
+          file_id: 'i1',
+          file_name: 'shot.png',
+          is_uploaded: record.uploaded,
+        });
+      }
+      downloads += 1;
+      ways.push(`download ${downloads}`);
+      return downloads === 1 || record.secondTry === 'fails'
+        ? new Response('no', { status: 503 })
+        : new Response(new Uint8Array([4, 2]));
+    },
+  });
+  const macro = new Macro({
+    auth: { type: 'user', apiKey: 'agent-key' },
+    hosts: { 'static-files': `http://127.0.0.1:${files.port}` },
+  });
+  return { macro, ways, stop: () => files.stop(true) };
+};
+
+test('an image that fails once is downloaded again once its record says it is there, and one never uploaded is said so', async () => {
+  const recovers = flakyImage({ uploaded: true, secondTry: 'ok' });
+  expect(
+    await fetchAttachment(
+      recovers.macro,
+      { type: 'static/image', id: 'i1' },
+      noEmail
+    )
+  ).toEqual({ kind: 'image', bytes: new Uint8Array([4, 2]) });
+  expect(recovers.ways).toEqual(['download 1', 'record', 'download 2']);
+  recovers.stop();
+
+  const stays = flakyImage({ uploaded: true, secondTry: 'fails' });
+  expect(
+    await fetchAttachment(
+      stays.macro,
+      { type: 'static/image', id: 'i1' },
+      noEmail
+    )
+  ).toEqual({
+    kind: 'unreachable',
+    reason: 'the image could not be fetched from Macro',
+    tried: [
+      "downloaded it from Macro's file store: the image could not be fetched (503)",
+      "read its record from Macro's file store: image/png, uploaded",
+      'downloaded it again: the image could not be fetched (503)',
+    ],
+  });
+  stays.stop();
+
+  const never = flakyImage({ uploaded: false, secondTry: 'ok' });
+  expect(
+    await fetchAttachment(
+      never.macro,
+      { type: 'static/image', id: 'i1' },
+      noEmail
+    )
+  ).toEqual({
+    kind: 'unreachable',
+    reason: "the image's upload never finished, so Macro has no file to show",
+    tried: [
+      "downloaded it from Macro's file store: the image could not be fetched (503)",
+      "read its record from Macro's file store: image/png, never finished uploading",
+    ],
+  });
+  // Nothing to download: no second try.
+  expect(never.ways).toEqual(['download 1', 'record']);
+  never.stop();
+});
+
+test('what could not be fetched is shown as not viewable, with why and what was tried', async () => {
+  expect(
+    await viewed(
+      {
+        kind: 'unreachable',
+        reason: 'the image could not be fetched from Macro',
+        tried: ["downloaded it from Macro's file store: it failed"],
+      },
+      noShrink
+    )
+  ).toEqual({
+    viewed: {
+      kind: 'not_viewable',
+      reason: 'the image could not be fetched from Macro',
+      tried: ["downloaded it from Macro's file store: it failed"],
+    },
+    outcome: 'unreachable',
+  });
 });

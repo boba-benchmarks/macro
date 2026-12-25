@@ -76,7 +76,7 @@ pub struct EventForwardRequest {
 #[derive(Debug, thiserror::Error)]
 pub enum EventForwardError {
     /// The event is unknown, cancelled, or not held through one of the
-    /// requester's own inboxes.
+    /// requester's own or linked inboxes.
     #[error("event not found")]
     NotFound,
     /// The recipients are missing, too many, or not email addresses.
@@ -240,6 +240,7 @@ where
         body_html: Some(URL_SAFE_NO_PAD.encode(text_html(&body_text))),
         body_text: Some(body_text),
         body_macro: None,
+        body_markdown: None,
         headers_json: None,
         send_time: None,
         include_signature: None,

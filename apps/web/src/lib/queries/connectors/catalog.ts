@@ -60,32 +60,46 @@ function useConnectorCatalogQuery(search: () => string) {
   return useInfiniteQuery(() => connectorCatalogQueryOptions(search().trim()));
 }
 
-async function fetchIconPage() {
-  return await throwOnErr(
-    async () =>
-      await cognitionApiServiceClient.browseConnectorCatalog({ limit: 50 })
-  );
+/** Catalog pages read for app metadata, at most: a bound on a runaway cursor. */
+const CATALOG_PAGES_MAX = 40;
+
+/**
+ * Every catalog app by slug, page by page: connected apps carry only a slug,
+ * so their logo and products come from here.
+ */
+async function fetchCatalogApps() {
+  const apps = new Map<string, CatalogApp>();
+  let cursor: string | undefined;
+  for (let page = 0; page < CATALOG_PAGES_MAX; page++) {
+    const result = await throwOnErr(
+      async () =>
+        await cognitionApiServiceClient.browseConnectorCatalog({
+          limit: 50,
+          cursor,
+        })
+    );
+    for (const app of result.apps) apps.set(app.slug, app);
+    cursor = nextCatalogCursor(result);
+    if (!cursor) break;
+  }
+  return apps;
 }
 
-function iconsBySlug(page: CatalogPage) {
-  return new Map(page.apps.map((app) => [app.slug, app.iconUrl]));
-}
-
-function connectorCatalogIconsQueryOptions() {
+function connectorCatalogAppsQueryOptions() {
   return queryOptions({
-    queryKey: connectorKeys.catalogIcons.queryKey,
-    queryFn: fetchIconPage,
-    select: iconsBySlug,
+    queryKey: connectorKeys.catalogApps.queryKey,
+    queryFn: fetchCatalogApps,
     staleTime: 5 * 60 * 1000,
   });
 }
 
 /**
- * App logos by slug, from one full-size catalog page: connectors carry only a
- * slug. An app outside the most popular ones keeps its fallback icon.
+ * Every catalog app by slug, from every catalog page: connectors carry only
+ * a slug, so a connected app's logo and products come from here. An app
+ * the catalog doesn't list keeps its fallback icon.
  */
-export function useConnectorCatalogIconsQuery() {
-  return useQuery(connectorCatalogIconsQueryOptions);
+export function useConnectorCatalogAppsQuery() {
+  return useQuery(connectorCatalogAppsQueryOptions);
 }
 
 /**
@@ -110,7 +124,16 @@ export function createConnectorCatalogSearch(
       .filter((app) => !exclude().has(app.slug));
   };
 
-  return { searchInput, onSearchInput, search, query, entries };
+  /**
+   * Whether the server left some apps out because part of the catalog can't
+   * be read just now (the connector service is unreachable); the apps it did
+   * list still stand.
+   */
+  const incomplete = (): boolean =>
+    queryReadyGate(query) &&
+    (query.data?.pages ?? []).some((page) => page.incomplete);
+
+  return { searchInput, onSearchInput, search, query, entries, incomplete };
 }
 
 export type ConnectorCatalogSearch = ReturnType<

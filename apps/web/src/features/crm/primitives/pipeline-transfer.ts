@@ -1,12 +1,15 @@
+import { t } from '@app/lib/i18n';
 import type { CellWrite } from '@core/database-sql/generated/types';
 import { type Span, Telemetry } from '@macro-inc/observability';
-import { type Accessor, createSignal, onCleanup } from 'solid-js';
+import { type Accessor, createMemo, createSignal, onCleanup } from 'solid-js';
 import {
+  type DatabaseCsv,
   databaseCsvMessage,
   MAX_CSV_BYTES,
   parseDatabaseCsv,
 } from '../../database/core/csv';
 import type { DatabaseViewColumn } from '../../database/core/database-view';
+import type { CrmContext } from '../context/crm-context';
 import type { PipelineTransfer } from '../context/pipelines';
 import type { Pipeline, TrackedPipeline } from '../core/pipeline';
 import {
@@ -20,6 +23,12 @@ import {
 } from '../core/pipeline-csv';
 
 type PipelineTable = { columns: DatabaseViewColumn[]; rows: PipelineCsvRow[] };
+
+/** Loads the phone field's rule for an import, so `libphonenumber-js/min` stays out of CRM startup chunks. */
+async function loadPhoneNumberRule() {
+  const { isValidE164PhoneNumber } = await import('../core/phone');
+  return isValidE164PhoneNumber;
+}
 
 /** Ids of the records a pipeline's rows are for. */
 function recordIds(pipeline: Pipeline, rows: readonly PipelineCsvRow[]) {
@@ -155,10 +164,36 @@ export async function addPipelineRows(input: {
  */
 export function createPipelineImport(
   pipeline: TrackedPipeline,
-  transfer: PipelineTransfer
+  transfer: PipelineTransfer,
+  phoneNumbers: CrmContext['phoneNumbers']
 ) {
-  const [plan, setPlan] = createSignal<PipelineImportPlan>();
-  const [error, setError] = createSignal('');
+  const [source, setSource] = createSignal<{
+    csv: DatabaseCsv;
+    table: PipelineTable;
+    isValidPhoneNumber?: (e164: string) => boolean;
+  }>();
+  const [readError, setError] = createSignal('');
+  const planned = createMemo(() => {
+    const input = source();
+    if (!input || (pipeline.recordType === 'contact' && phoneNumbers().loading))
+      return;
+    return planPipelineImport(input.csv, {
+      recordType: pipeline.recordType,
+      columns: input.table.columns,
+      primaryColumnId: pipeline.primaryColumnId,
+      ...(phoneNumbers().enabled
+        ? { isValidPhoneNumber: input.isValidPhoneNumber }
+        : {}),
+    });
+  });
+  const plan = () => planned()?.unwrapOr(undefined);
+  const error = () => {
+    const current = planned();
+    return (
+      readError() ||
+      (current?.isErr() ? pipelineImportMessage(current.error) : '')
+    );
+  };
   const [reading, setReading] = createSignal(false);
   const [pending, setPending] = createSignal(false);
   const [resolved, setResolved] = createSignal(0);
@@ -167,7 +202,7 @@ export function createPipelineImport(
   onCleanup(() => controller?.abort());
   async function read(file?: Pick<File, 'size' | 'text'>) {
     setError('');
-    setPlan(undefined);
+    setSource(undefined);
     setResult(undefined);
     if (!file || reading() || pending()) return;
     if (file.size > MAX_CSV_BYTES) {
@@ -182,14 +217,13 @@ export function createPipelineImport(
         setError(databaseCsvMessage(csv.error));
         return;
       }
-      const table = await transfer.readTable(controller.signal);
-      planPipelineImport(csv.value, {
-        recordType: pipeline.recordType,
-        columns: table.columns,
-        primaryColumnId: pipeline.primaryColumnId,
-      }).match(setPlan, (failure) => setError(pipelineImportMessage(failure)));
+      const [table, isValidPhoneNumber] = await Promise.all([
+        transfer.readTable(controller.signal),
+        pipeline.recordType === 'contact' ? loadPhoneNumberRule() : undefined,
+      ]);
+      setSource({ csv: csv.value, table, isValidPhoneNumber });
     } catch {
-      setError('Could not read this pipeline. Please try again.');
+      setError(t('crm.pipelineImportReadFailed'));
     } finally {
       setReading(false);
     }
@@ -204,12 +238,22 @@ export function createPipelineImport(
     const signal = controller.signal;
     const span = Telemetry.span('crm.pipeline.import');
     span.setAttr('crm.pipeline_id', pipeline.id);
-    span.setAttr('crm.import.rows', current.rows.length);
     try {
       // Read again so a retry skips rows an interrupted import already added.
       const table = await span.span('crm.pipeline.read_table', () =>
         transfer.readTable(signal)
       );
+      // Flags and table columns may change while the file or table is read.
+      const input = source();
+      if (!input)
+        throw new PipelineImportRefusal(t('crm.pipelineImportChooseAgain'));
+      setSource({ ...input, table });
+      const current = plan();
+      if (!current)
+        throw new PipelineImportRefusal(
+          error() || t('crm.pipelineImportPhonesLoading')
+        );
+      span.setAttr('crm.import.rows', current.rows.length);
       const outcome = await addPipelineRows({
         span,
         pipeline,
@@ -223,13 +267,13 @@ export function createPipelineImport(
       span.setAttr('crm.import.present', outcome.present);
       span.setAttr('crm.import.unresolved', outcome.unresolved);
       setResult(outcome);
-      setPlan(undefined);
+      setSource(undefined);
     } catch (cause) {
       span.error(cause);
       setError(
         cause instanceof PipelineImportRefusal
           ? cause.message
-          : 'Could not finish the import. Retry to add the rows that are still missing.'
+          : t('crm.pipelineImportFailed')
       );
     }
     try {

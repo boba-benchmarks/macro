@@ -22,7 +22,9 @@ use permissions_types::share_permission::team_share::{
 };
 use project_id::ProjectId;
 use s3_key::BulkUploadStagingKey;
-use shared_types::folder::{FileSystemNodeWithIds, UploadFolderRequest, UploadFolderResponseData};
+use shared_types::folder::{
+    FileSystemNodeWithIds, FolderItem, UploadFolderRequest, UploadFolderResponseData,
+};
 use shared_types::item::{Item, ItemWithUserAccessLevel};
 use shared_types::project::request::{CreateProjectRequest, PatchProjectRequestV2};
 use shared_types::project::response::GetProjectResponseData;
@@ -39,8 +41,8 @@ use super::events::{
     ProjectUploadedMetadata,
 };
 use super::models::{
-    CreateProjectArgs, EditProjectArgs, ProjectError, ProjectTree, PurgedProjectTree,
-    RevertDeleteResult, SoftDeleteResult, UploadFolderRepoArgs,
+    CreateProjectArgs, EditProjectArgs, MAX_FOLDER_DEPTH, ProjectError, ProjectTree,
+    PurgedProjectTree, RevertDeleteResult, SoftDeleteResult, UploadFolderRepoArgs,
 };
 use super::ports::{
     BulkUploadRequestPort, FiledItemsUnfiler, ProjectRepo, ProjectSearchIndexer, ProjectService,
@@ -207,7 +209,7 @@ where
                 updated_at,
             })
             .await
-            .map_err(|error| internal_error(error, "unable to create project"))?;
+            .map_err(|error| refused_or_internal(error, "unable to create project"))?;
 
         let entity_id = args
             .project_parent_id
@@ -568,6 +570,11 @@ where
         if project.deleted_at.is_some() {
             return Err(ProjectError::CannotModifyDeleted);
         }
+        if project.initiative_id.is_some() && args.share_permission.is_some() {
+            return Err(ProjectError::BadRequest(
+                "update sharing on the project directly".to_string(),
+            ));
+        }
         if let Some(name) = args.name.as_deref() {
             validate_project_name(name)?;
         }
@@ -610,21 +617,16 @@ where
                 "project parent id matches project id".to_string(),
             ));
         }
+        // The repository refuses a parent inside the project's subtree or past
+        // the depth limit, in the transaction that writes it.
         if let Some(parent_id) = new_parent_id {
             parse_request_uuid(parent_id, "project parent ID")?;
-            let recursively_nested = self
-                .repo
-                .is_project_recursively_nested(&project.id, parent_id)
-                .await
-                .map_err(|error| {
-                    internal_error(error, "error checking if project is recursively nested")
-                })?;
-            if recursively_nested {
-                return Err(ProjectError::RecursiveNesting);
-            }
         }
 
-        let moving = args.project_parent_id.is_some();
+        // A move to the current parent is no move: it leaves the tree and
+        // inherited access alone, so it skips the guard and access updates.
+        let current_parent_id = project.parent_id.as_deref().filter(|id| !id.is_empty());
+        let moving = args.project_parent_id.is_some() && new_parent_id != current_parent_id;
         let project_uuid = parse_internal_uuid(&project.id, "project ID")?;
         let old_parent_uuid = project
             .parent_id
@@ -639,7 +641,7 @@ where
             .edit_project(EditProjectArgs {
                 project_id: project.id.clone(),
                 name: args.name,
-                update_parent: args.project_parent_id.is_some(),
+                update_parent: moving,
                 parent_id: new_parent_id.map(str::to_string),
                 share_permission: args.share_permission,
                 team_share,
@@ -708,6 +710,11 @@ where
         project: BasicProject,
         _actor_user_id: String,
     ) -> Result<SoftDeleteResult, ProjectError> {
+        if project.initiative_id.is_some() {
+            return Err(ProjectError::BadRequest(
+                "delete the project instead of trashing its backing folder".to_string(),
+            ));
+        }
         let deleted = self
             .repo
             .soft_delete_project(&receipt.entity().entity_id)
@@ -718,6 +725,35 @@ where
             deleted.document_ids.len(),
             deleted.chat_ids.len(),
         );
+
+        for detached in &deleted.detached_initiative_folders {
+            match (
+                Uuid::parse_str(&detached.folder_id),
+                Uuid::parse_str(&detached.previous_parent_id),
+            ) {
+                (Ok(folder_uuid), Ok(old_parent_uuid)) => {
+                    let _ = self
+                        .entity_access_management_service
+                        .move_project(&folder_uuid, Some(&old_parent_uuid), None)
+                        .await
+                        .inspect_err(|error| {
+                            tracing::error!(
+                                error = ?error,
+                                folder_id = %detached.folder_id,
+                                previous_parent_id = %detached.previous_parent_id,
+                                "unable to drop inherited access for detached project backing folder"
+                            );
+                        });
+                }
+                _ => {
+                    tracing::error!(
+                        folder_id = %detached.folder_id,
+                        previous_parent_id = %detached.previous_parent_id,
+                        "detached project backing folder has non-UUID id"
+                    );
+                }
+            }
+        }
 
         if let Some(parent_id) = project.parent_id.as_deref() {
             self.bump_project_modified(parent_id).await;
@@ -881,6 +917,7 @@ where
         let event_owner = actor.clone();
         let event_name = args.root_folder_name.clone();
         let event_parent_project_id = args.parent_id.clone();
+        refuse_too_deep_upload(&args.folders, &args.content)?;
         let root_folder = build_root_folder(&args.root_folder_name, args.content, &args.folders)
             .map_err(|error| internal_error(error, "unable to prepare folder upload"))?;
 
@@ -903,7 +940,7 @@ where
                 parent_id: args.parent_id,
             })
             .await
-            .map_err(|error| internal_error(error, "unable to upload folder"))?;
+            .map_err(|error| refused_or_internal(error, "unable to upload folder"))?;
 
         let document_ids: Vec<String> = uploaded
             .documents
@@ -1043,14 +1080,14 @@ where
 
     async fn get_batch_preview(
         &self,
-        _actor: Option<MacroUserIdStr<'static>>,
+        actor: Option<MacroUserIdStr<'static>>,
         project_ids: Vec<String>,
     ) -> Result<Vec<ProjectPreview>, ProjectError> {
         let unique_project_ids: HashSet<String> = project_ids.into_iter().collect();
         let project_ids: Vec<String> = unique_project_ids.into_iter().collect();
         let previews = self
             .repo
-            .batch_get_project_preview(&project_ids)
+            .batch_get_project_preview(&project_ids, actor)
             .await
             .map_err(|error| internal_error(error, "unable to get project previews"))?;
 
@@ -1135,6 +1172,36 @@ fn map_preview(preview: ProjectPreviewV2) -> ProjectPreview {
             ProjectPreview::DoesNotExist(WithProjectId { id: data.id })
         }
     }
+}
+
+/// Pass a repository refusal through; log a failure and replace it with
+/// `message`.
+fn refused_or_internal(error: ProjectError, message: &'static str) -> ProjectError {
+    match error {
+        ProjectError::Internal(error) => internal_error(error, message),
+        refused => refused,
+    }
+}
+
+/// Refuse an upload whose paths nest more folders than any tree may hold,
+/// before building the tree: a path of many segments would otherwise build
+/// (and drop, recursively) a tree as deep. The repository still checks the
+/// depth under the destination.
+fn refuse_too_deep_upload(folders: &[String], content: &[FolderItem]) -> Result<(), ProjectError> {
+    let too_deep = |path: &str| {
+        path.split('/')
+            .filter(|segment| !segment.is_empty())
+            .nth(usize::from(MAX_FOLDER_DEPTH))
+            .is_some()
+    };
+    if folders.iter().map(String::as_str).any(too_deep)
+        || content.iter().any(|item| too_deep(&item.relative_path))
+    {
+        return Err(ProjectError::NestingTooDeep {
+            max: MAX_FOLDER_DEPTH,
+        });
+    }
+    Ok(())
 }
 
 fn internal_error(error: impl std::fmt::Debug, message: &'static str) -> ProjectError {

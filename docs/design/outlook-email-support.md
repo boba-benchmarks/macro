@@ -32,6 +32,9 @@ Implementation details hardened during review:
 - Graph message/attachment identifiers remain provider-specific storage facts;
   Macro identifiers and normalized mail state remain the public product contract.
   Folder ancestry changes trigger trash re-evaluation even with an unchanged ETag.
+  Exchange keeps a message's ETag when only its read state changes, so a read of
+  the stored ETag is skipped only when its folder, mailbox state and categories
+  match the stored ones too.
 - Import completion durably schedules attachment eligibility re-evaluation after
   all correspondence is ingested, including a repeated import or expired cursor.
 - Conditional organization writes preserve proven draft ETag transitions without
@@ -911,7 +914,12 @@ indexes are ready. New, empty Outlook runtime tables keep ordinary index builds.
 Follow-up queue tuning builds claim-order indexes for the message
 reconciliation, mailbox lifecycle outbox, and address-book photo queues, a
 partial lifecycle outbox index on `link_id` for pending cleanup and revocation
-effects, and a calendar projection outbox `next_run_at` index. Environments that
+effects (later widened to `email_mailbox_lifecycle_outbox_prerequisite_links`
+and `email_mailbox_lifecycle_outbox_prerequisite_links_v2`, alongside
+`email_mailbox_lifecycle_outbox_claim_v2`, so `disconnect_imap` and unknown
+future effect kinds stay indexed without scanning `gmail_history` or
+`gmail_history_batch` rows), and a calendar projection outbox `next_run_at`
+index. Environments that
 ran the original migrations already hold queue rows, so these use the same
 single-statement concurrent form. Each claim index replaces a `_due` index,
 which a later migration drops with `DROP INDEX CONCURRENTLY IF EXISTS`. SQLx

@@ -1,3 +1,15 @@
+vi.mock('../../views/task-dependency-hover-card', () => ({
+  TaskDependencyHoverCard: (props: {
+    children: import('solid-js').JSX.Element;
+  }) => props.children,
+}));
+vi.mock('../../views/task-dependency-pills', () => ({
+  TaskDependencyPills: () => null,
+}));
+vi.mock('@property/queries/task-dependencies', () => ({
+  createTaskDependencyQuery: () => ({ data: undefined }),
+}));
+
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { createSignal, type JSX } from 'solid-js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -78,6 +90,7 @@ vi.mock('@property/tags', () => ({
 vi.mock('@property/utils', () => ({
   hasValue: (property: Property) => property.value !== null,
   getEntityValues: () => [],
+  getSelectValues: () => [],
 }));
 vi.mock('@queries/preview', () => ({
   isAccessiblePreviewItem: vi.fn(),
@@ -94,6 +107,9 @@ vi.mock('./entity-collection-drop', () => ({
 }));
 vi.mock('@ui', async () => ({
   ...(await import('@ui/utils/classname')),
+  TruncatedText: (props: { text: string }) => (
+    <span data-truncated-text>{props.text}</span>
+  ),
   Button: (props: JSX.ButtonHTMLAttributes<HTMLButtonElement>) => (
     <button {...props} />
   ),
@@ -146,7 +162,7 @@ it('orders required defaults, uses fetched values, retains custom properties, an
     />
   ));
   expect(
-    [...view.container.querySelectorAll('span[title]')].map(
+    [...view.container.querySelectorAll('[data-truncated-text]')].map(
       (element) => element.textContent
     )
   ).toEqual([...order, 'Custom']);

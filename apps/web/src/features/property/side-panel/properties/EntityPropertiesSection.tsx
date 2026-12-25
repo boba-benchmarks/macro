@@ -19,6 +19,10 @@ import {
   usePropertiesContext,
 } from '@property/context/PropertiesContext';
 import {
+  propertyFromPendingDefinition,
+  sortPinnedProperties,
+} from '@property/core/pending-properties';
+import {
   resolvePinnedPropertyIds,
   withStartDatePinned,
 } from '@property/core/pinned-property-ids';
@@ -32,16 +36,18 @@ import type {
   DateProperty,
   Property,
   PropertyApiValues,
-  PropertyDefinitionDomain,
 } from '@property/types';
 import { getEntityValues, hasValue, isDateProperty } from '@property/utils';
-import { isFrozenCompanyDealField } from '@property/utils/company-deal-fields';
+import {
+  isReadOnlyCompanyDealField,
+  omitLegacyCompanyDealFields,
+} from '@property/utils/company-deal-fields';
 import { type DateField, dateFieldOf } from '@property/utils/start-due';
 import { useBulkSaveEntityPropertiesMutation } from '@queries/properties/entity';
 import { useTagsQuery } from '@queries/properties/tags';
 import type { EntityType } from '@service-properties/generated/schemas/entityType';
 import { Key } from '@solid-primitives/keyed';
-import { Badge, Button, Layer } from '@ui';
+import { Badge, Button, Layer, TruncatedText } from '@ui';
 import { Skeleton } from '@ui/components/Skeleton';
 import { cn } from '@ui/utils/classname';
 import { ResultAsync } from 'neverthrow';
@@ -55,13 +61,28 @@ import {
   Show,
   Switch,
 } from 'solid-js';
+import { Dynamic } from 'solid-js/web';
 import { match } from 'ts-pattern';
+import { AgentPill, AssignToAgentPill } from '../../agent-assignee/AgentPill';
+import {
+  agentAssigneeHost,
+  assignedAgentId,
+  isAssigneesProperty,
+  withPeopleOnly,
+} from '../../agent-assignee/agent-assignee';
+import { useAssigneeEditor } from '../../agent-assignee/assignee-editor-context';
 import { EntityDisplayName } from '../../component/EntityDisplayName';
+import { propertyDisplayName } from '../../utils/system-labels';
 import {
   type CollectionSaveOutcome,
   EntityCollectionProperty,
 } from './EntityCollectionProperty';
 import { isPendingProperty, PropertyRowActions } from './PropertyRowActions';
+import {
+  TaskSidePanelDependencyRow,
+  TaskSidePanelStatusEditor,
+  TaskSidePanelStatusIcon,
+} from './TaskSidePanelStatus';
 
 export interface EntityPropertiesSectionProps {
   entityId: string;
@@ -171,7 +192,12 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
     );
     const pendingPlaceholderProperties = allProperties().flatMap(
       (definition) => {
-        if (!pendingDefinitionIds().has(definition.id)) return [];
+        const dependency =
+          props.entityType === 'TASK' &&
+          (definition.id === SYSTEM_PROPERTY_IDS.DEPENDS_ON ||
+            definition.id === SYSTEM_PROPERTY_IDS.BLOCKING);
+        if (!pendingDefinitionIds().has(definition.id) && !dependency)
+          return [];
         if (hiddenDefinitionIds.has(definition.id)) return [];
         if (fetchedDefinitionIds.has(definition.id)) return [];
         if (defaultDefinitionIds.has(definition.id)) return [];
@@ -206,7 +232,10 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
       return true;
     });
 
-    return sortPinnedProperties(visible, props.pinnedPropertyDefinitionOrder);
+    return sortPinnedProperties(
+      omitLegacyCompanyDealFields(props.entityType, visible),
+      props.pinnedPropertyDefinitionOrder
+    );
   });
 
   const gridProperties = createMemo(() =>
@@ -234,7 +263,7 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
         placeholder.propertyDefinitionId === property.propertyDefinitionId
     );
   const canRemoveFromEntity = (property: Property) =>
-    !isFrozenCompanyDealField(props.entityType, property) &&
+    !isReadOnlyCompanyDealField(props.entityType, property) &&
     !defaultPinnedDefinitionIds().has(property.propertyDefinitionId) &&
     !isDefaultPlaceholder(property);
 
@@ -376,7 +405,7 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
     props.getEmptyLabel?.(property) ??
     (props.pairStartAndDue?.() &&
     property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.START_DATE
-      ? 'No start date'
+      ? t('viewMenus.noStartDate')
       : undefined);
   // The date a paired Start Date or Due Date row sets.
   const pairedDateField = (property: Property) =>
@@ -399,7 +428,10 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
     >
       <div class="flex flex-col gap-1 text-xs">
         <Show when={isLoading()}>
-          <Skeleton.Section label="Loading properties" count={4} />
+          <Skeleton.Section
+            label={t('taskProperties.loadingProperties')}
+            count={4}
+          />
         </Show>
 
         <Show
@@ -409,7 +441,7 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
         >
           <div class="flex items-center gap-3">
             <span class="w-(--sidepanel-label-width) shrink-0 text-ink-muted">
-              Tags
+              {t('viewMenus.tags')}
             </span>
             <TagsRow
               entityId={props.entityId}
@@ -433,6 +465,7 @@ export function EntityPropertiesSection(props: EntityPropertiesSectionProps) {
               {(property) => (
                 <SidePanelPropertyRow
                   entityId={props.entityId}
+                  properties={properties}
                   getEmptyLabel={emptyLabel}
                   property={property()}
                   dateField={() => pairedDateField(property())}
@@ -577,83 +610,14 @@ function AddPropertyHeaderAction() {
     </Button>
   );
 }
-function propertyFromPendingDefinition(
-  definition: PropertyDefinitionDomain
-): Property | undefined {
-  const base = {
-    propertyId: `pending:${definition.id}`,
-    propertyDefinitionId: definition.id,
-    displayName: definition.displayName,
-    isMultiSelect: definition.isMultiSelect,
-    isMetadata: definition.isMetadata,
-    isSystemProperty: definition.isSystem,
-    options: definition.options,
-    owner: definition.owner,
-    specificEntityType: definition.specificEntityType,
-    createdAt: definition.createdAt,
-    updatedAt: definition.updatedAt,
-  };
-
-  return match(definition.valueType)
-    .with('STRING', () => ({
-      ...base,
-      valueType: 'STRING' as const,
-      value: null,
-    }))
-    .with('NUMBER', () => ({
-      ...base,
-      valueType: 'NUMBER' as const,
-      value: null,
-    }))
-    .with('BOOLEAN', () => ({
-      ...base,
-      valueType: 'BOOLEAN' as const,
-      value: null,
-    }))
-    .with('DATE', () => ({ ...base, valueType: 'DATE' as const, value: null }))
-    .with('DATE_RANGE', () => ({
-      ...base,
-      valueType: 'DATE_RANGE' as const,
-      value: null,
-    }))
-    .with('SELECT_STRING', () => ({
-      ...base,
-      valueType: 'SELECT_STRING' as const,
-      value: null,
-    }))
-    .with('SELECT_NUMBER', () => ({
-      ...base,
-      valueType: 'SELECT_NUMBER' as const,
-      value: null,
-    }))
-    .with('ENTITY', () => ({
-      ...base,
-      valueType: 'ENTITY' as const,
-      value: null,
-    }))
-    .with('LINK', () => ({ ...base, valueType: 'LINK' as const, value: null }))
-    .with('TAG', () => undefined)
-    .exhaustive(() => undefined);
-}
-
-function sortPinnedProperties<T extends Property>(
-  properties: T[],
-  pinnedOrder: readonly string[] = []
-): T[] {
-  const rank = (id: string) => {
-    const i = pinnedOrder.indexOf(id);
-    return i === -1 ? pinnedOrder.length : i;
-  };
-  return [...properties].sort(
-    (a, b) => rank(a.propertyDefinitionId) - rank(b.propertyDefinitionId)
-  );
-}
 
 function isNonUserMultiEntityProperty(property: Property): boolean {
   return (
     property.valueType === 'ENTITY' &&
     property.isMultiSelect &&
-    property.specificEntityType !== 'USER'
+    property.specificEntityType !== 'USER' &&
+    property.propertyDefinitionId !== SYSTEM_PROPERTY_IDS.DEPENDS_ON &&
+    property.propertyDefinitionId !== SYSTEM_PROPERTY_IDS.BLOCKING
   );
 }
 
@@ -664,6 +628,7 @@ function SidePanelPropertyRow(props: {
   getEmptyLabel?: (property: Property) => JSX.Element | undefined;
   onRemovePendingProperty: (property: Property) => void;
   onPropertyPinned?: (propertyId: string) => void;
+  properties: () => Property[];
   property: Property;
   /** The date a paired Start Date or Due Date row sets in its own picker. */
   dateField?: () => DateField | undefined;
@@ -675,6 +640,25 @@ function SidePanelPropertyRow(props: {
   ) => Promise<unknown>;
 }) {
   const ctx = usePropertiesContext();
+  const assigneeEditor = useAssigneeEditor();
+  if (
+    ctx.entityType === 'TASK' &&
+    (props.property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.DEPENDS_ON ||
+      props.property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.BLOCKING)
+  ) {
+    return (
+      <TaskSidePanelDependencyRow
+        property={props.property}
+        properties={props.properties}
+        taskId={props.entityId}
+        canEdit={ctx.canEdit}
+        onSave={ctx.saveHandler.saveProperty}
+      />
+    );
+  }
+  const isTaskStatus = () =>
+    ctx.entityType === 'TASK' &&
+    props.property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS;
   const t = () => props.property.valueType;
   const isMulti = () => !!props.property.isMultiSelect;
 
@@ -690,28 +674,38 @@ function SidePanelPropertyRow(props: {
 
   return (
     <div class="contents group/property-row">
-      <span
-        class={cn('min-w-0 truncate text-ink-muted', {
+      <TruncatedText
+        class={cn('min-w-0 text-ink-muted', {
           'self-start pt-[0.3125rem]': isMultilineRow(),
           'self-center': !isMultilineRow(),
         })}
-        title={props.property.displayName}
-      >
-        {props.property.displayName}
-      </span>
+        text={propertyDisplayName(props.property)}
+      />
       <div
-        class={cn('min-w-0 max-w-full overflow-hidden', {
-          'self-start py-0.5': isMultilineRow(),
-          'self-center': !isMultilineRow(),
-        })}
+        class={cn(
+          'min-w-0 max-w-full overflow-hidden',
+          isTaskStatus() && 'overflow-visible',
+          {
+            'self-start py-0.5': isMultilineRow(),
+            'self-center': !isMultilineRow(),
+          }
+        )}
       >
-        <div class="group/property-row flex min-w-0 max-w-full items-center gap-1 overflow-hidden">
+        <div
+          class={cn(
+            'group/property-row flex min-w-0 max-w-full items-center gap-1 overflow-hidden',
+            isTaskStatus() && 'overflow-visible'
+          )}
+        >
           <PropertyNS.Root
-            class="min-w-0 max-w-full flex-1 overflow-hidden"
+            class={cn(
+              'min-w-0 max-w-full flex-1 overflow-hidden',
+              isTaskStatus() && 'overflow-visible'
+            )}
             property={props.property}
             canEdit={
               ctx.canEdit &&
-              !isFrozenCompanyDealField(ctx.entityType, props.property)
+              !isReadOnlyCompanyDealField(ctx.entityType, props.property)
             }
             onSave={ctx.saveHandler.saveProperty}
           >
@@ -720,6 +714,7 @@ function SidePanelPropertyRow(props: {
                 <Switch
                   fallback={
                     <SinglePill
+                      entityId={props.entityId}
                       getEmptyLabel={props.getEmptyLabel}
                       property={property()}
                     />
@@ -751,12 +746,30 @@ function SidePanelPropertyRow(props: {
                 <Show
                   when={props.dateField?.()}
                   fallback={
-                    <PropertyNS.PopoverEditor
-                      entitySelfFilter={{
-                        entityType: ctx.entityType,
-                        blockId: props.entityId,
-                      }}
-                    />
+                    <Switch>
+                      <Match
+                        when={
+                          ctx.entityType === 'TASK' &&
+                          props.property.propertyDefinitionId ===
+                            SYSTEM_PROPERTY_IDS.STATUS
+                        }
+                      >
+                        <TaskSidePanelStatusEditor taskId={props.entityId} />
+                      </Match>
+                      <Match when={true}>
+                        <Dynamic
+                          component={
+                            (isAssigneesProperty(props.property)
+                              ? assigneeEditor()
+                              : undefined) ?? PropertyNS.PopoverEditor
+                          }
+                          entitySelfFilter={{
+                            entityType: ctx.entityType,
+                            blockId: props.entityId,
+                          }}
+                        />
+                      </Match>
+                    </Switch>
                   }
                 >
                   {(field) => (
@@ -798,12 +811,12 @@ function EmptyPropertyValue(props: {
   const label = () =>
     props.getEmptyLabel?.(props.property) ??
     match(props.property.propertyDefinitionId)
-      .with(SYSTEM_PROPERTY_IDS.ASSIGNEES, () => 'Unassigned')
-      .with(SYSTEM_PROPERTY_IDS.STATUS, () => 'No status')
-      .with(SYSTEM_PROPERTY_IDS.PRIORITY, () => 'No priority')
-      .with(SYSTEM_PROPERTY_IDS.DUE_DATE, () => 'No due date')
-      .with(SYSTEM_PROPERTY_IDS.PROJECT, () => 'No project')
-      .otherwise(() => 'Not set');
+      .with(SYSTEM_PROPERTY_IDS.ASSIGNEES, () => t('viewMenus.unassigned'))
+      .with(SYSTEM_PROPERTY_IDS.STATUS, () => t('tasksView.noStatus'))
+      .with(SYSTEM_PROPERTY_IDS.PRIORITY, () => t('tasksView.noPriority'))
+      .with(SYSTEM_PROPERTY_IDS.DUE_DATE, () => t('tasksView.noDueDate'))
+      .with(SYSTEM_PROPERTY_IDS.PROJECT, () => t('taskProperties.noProject'))
+      .otherwise(() => t('tasksView.notSet'));
 
   return (
     <PropertyNS.Empty
@@ -826,6 +839,7 @@ function EmptyPropertyValue(props: {
 function SinglePill(props: {
   getEmptyLabel?: (property: Property) => JSX.Element | undefined;
   property: Property;
+  entityId: string;
 }) {
   const empty = () => !hasValue(props.property);
   const isNonUserEntity = () =>
@@ -844,7 +858,7 @@ function SinglePill(props: {
   );
 
   const pill = () => (
-    <PropertyNS.Pill class="w-fit overflow-hidden">
+    <PropertyNS.Pill class="w-fit overflow-visible">
       <Show
         when={!empty()}
         fallback={
@@ -858,17 +872,31 @@ function SinglePill(props: {
           when={isNonUserEntity() && entity()}
           fallback={
             <>
-              <PropertyNS.Icon
-                property={props.property}
-                class={
-                  props.property.propertyDefinitionId ===
-                    SYSTEM_PROPERTY_IDS.STATUS ||
-                  props.property.propertyDefinitionId ===
-                    SYSTEM_PROPERTY_IDS.PRIORITY
-                    ? 'size-4 shrink-0'
-                    : 'size-3 shrink-0'
-                }
-              />
+              <Switch>
+                <Match
+                  when={
+                    props.property.propertyDefinitionId ===
+                      SYSTEM_PROPERTY_IDS.STATUS &&
+                    usePropertiesContext().entityType === 'TASK'
+                  }
+                >
+                  <TaskSidePanelStatusIcon
+                    property={props.property}
+                    taskId={props.entityId}
+                  />
+                </Match>
+                <Match when={true}>
+                  <PropertyNS.Icon
+                    property={props.property}
+                    class={
+                      props.property.propertyDefinitionId ===
+                      SYSTEM_PROPERTY_IDS.PRIORITY
+                        ? 'size-4 shrink-0'
+                        : 'size-3 shrink-0'
+                    }
+                  />
+                </Match>
+              </Switch>
               <PropertyNS.Text property={props.property} class="min-w-0" />
             </>
           }
@@ -886,7 +914,7 @@ function SinglePill(props: {
   );
 
   return (
-    <PropertyNS.Tooltip property={props.property}>
+    <PropertyNS.Tooltip property={props.property} disabled={empty()}>
       <Switch fallback={pill()}>
         <Match
           when={
@@ -917,7 +945,7 @@ function SinglePill(props: {
             fallback={pill()}
             openLabel={(name) => t('entityActions.openEntityNamed', { name })}
             changeLabel={t('entityActions.changeEntity', {
-              property: props.property.displayName,
+              property: propertyDisplayName(props.property),
             })}
           />
         </Match>
@@ -930,12 +958,22 @@ function UserStackPill(props: {
   property: Property;
   getEmptyLabel?: (property: Property) => JSX.Element | undefined;
 }) {
-  const empty = () => !hasValue(props.property);
+  const ctx = usePropertiesContext();
+  // A task's or project's Assignees show the people here and the agent in
+  // its own pill after them.
+  const host = () =>
+    isAssigneesProperty(props.property)
+      ? agentAssigneeHost(ctx.entityType)
+      : undefined;
+  const shown = createMemo(() =>
+    host() ? withPeopleOnly(props.property) : props.property
+  );
+  const empty = () => !hasValue(shown());
 
-  return (
-    <PropertyNS.Tooltip property={props.property}>
+  const peoplePill = () => (
+    <PropertyNS.Tooltip property={shown()} disabled={empty()}>
       <Layer depth={2}>
-        <PropertyNS.Pill class="w-fit">
+        <PropertyNS.Pill class="w-fit" empty={host() ? empty() : undefined}>
           <Show
             when={!empty()}
             fallback={
@@ -945,15 +983,40 @@ function UserStackPill(props: {
               />
             }
           >
-            <PropertyNS.UserStack property={props.property} maxUsers={3} />
+            <PropertyNS.UserStack property={shown()} maxUsers={3} />
             <span class="min-w-0 truncate">
-              <PropertyNS.Text property={props.property} />
+              <PropertyNS.Text property={shown()} />
             </span>
           </Show>
           <PropertyNS.Caret />
         </PropertyNS.Pill>
       </Layer>
     </PropertyNS.Tooltip>
+  );
+
+  return (
+    <Show when={host()} fallback={peoplePill()}>
+      {(agentHost) => (
+        <div class="flex min-w-0 flex-wrap items-center gap-1">
+          {peoplePill()}
+          <Layer depth={2}>
+            <Show
+              when={assignedAgentId(props.property)}
+              fallback={<AssignToAgentPill iconClass="touch:size-4" />}
+            >
+              {(agentId) => (
+                <AgentPill
+                  agentId={agentId()}
+                  host={agentHost()}
+                  nameOnly
+                  class="min-w-0"
+                />
+              )}
+            </Show>
+          </Layer>
+        </div>
+      )}
+    </Show>
   );
 }
 
@@ -984,7 +1047,10 @@ function MultiValue(props: {
         />
       }
     >
-      <PropertyNS.Tooltip property={props.property}>
+      <PropertyNS.Tooltip
+        property={props.property}
+        disabled={!hasValue(props.property)}
+      >
         <div class="flex flex-wrap items-center gap-1.5">
           <Show when={!hasValue(props.property)}>
             <PropertyNS.Pill class="w-fit overflow-hidden">
@@ -1024,7 +1090,9 @@ function MultiValue(props: {
                 variant="ghost"
                 size="icon-xs"
                 class="text-ink-extra-muted"
-                aria-label={`Add ${props.property.displayName}`}
+                aria-label={t('taskProperties.addNamed', {
+                  property: propertyDisplayName(props.property),
+                })}
                 onClick={(event) => {
                   event.stopPropagation();
                   propertyCtx.openEditor(event.currentTarget);

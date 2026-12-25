@@ -70,6 +70,7 @@ pub fn frontend_path_prefixes() -> Vec<&'static str> {
             "/ai-editing",
             "/static-file",
             "/local-storage",
+            super::flagpig::PROXY_PREFIX,
         ])
         .collect()
 }
@@ -136,7 +137,17 @@ pub(super) fn caddyfile(instance: &Instance, mode: Mode, static_frontend: bool) 
     } else {
         ""
     };
-    let special_routes = SPECIAL_ROUTES.replace("SYNC_ORIGIN_HEADER", sync_origin);
+    // flagPig (API and dashboard) on every self-contained stack. Under
+    // `--flags posthog` nothing calls it, and the route answers 502.
+    let flagpig_route = if mode.spec().runs_local_infra {
+        super::flagpig::proxy_route()
+    } else {
+        String::new()
+    };
+    let special_routes = format!(
+        "{flagpig_route}{}",
+        SPECIAL_ROUTES.replace("SYNC_ORIGIN_HEADER", sync_origin)
+    );
     let computer_gateway = if mode == Mode::Local {
         format!(
             "\nhttp://:{{$COMPUTER_GATEWAY_PORT}} {{\n{}{special_routes}{static_block}}}\n",
@@ -245,6 +256,11 @@ fn cookie_block(instance: &Instance) -> String {
 /// Keep the path (no strip) — gateway tenants are mounted under this prefix.
 const DEV_GATEWAY_ORIGIN: &str = "https://dev-gateway.macro.com";
 
+/// The `/dss` paths `event_stream_service` serves, as the gateway routes them.
+pub(super) const EVENT_STREAM_ROUTES: [&str; 2] = ["/dss/events/*", "/dss/webhook/events/stream"];
+/// The compose service the event stream routes reach.
+const EVENT_STREAM_TARGET: &str = "event_stream_service";
+
 /// Generate the reverse-proxy routes for every inventoried service that exposes
 /// a path prefix. The inventory is the single source, so adding a service's
 /// proxy route is one field there — not a hand-edit here that can drift.
@@ -265,6 +281,15 @@ fn service_routes(mode: Mode) -> String {
             // the single-origin proxy by fanning out to the deployed gateway.
             out.push_str(&dev_gateway_route_block(prefix, svc.is_websocket));
         }
+    }
+    // The event stream service keeps the storage service's `/dss` paths, as
+    // the gateway routes them. Caddy puts these `handle` routes before
+    // `handle_path /dss/*` (checked with `caddy adapt`); the path is kept,
+    // since the service serves its routes under `/dss` too.
+    for path in EVENT_STREAM_ROUTES {
+        out.push_str(&format!(
+            "    handle {path} {{\n        reverse_proxy {EVENT_STREAM_TARGET}:8080\n    }}\n"
+        ));
     }
     for prefix in ["/preview", "/scheduled-action", "/cognition", "/mcp"] {
         if mode == Mode::Local {

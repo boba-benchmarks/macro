@@ -27,8 +27,8 @@
 //!
 //! A row is listed only while it shows something. Team invites, inbox
 //! reconnection notices and external chat messages have no row at all; a
-//! change to the viewer's CRM email sharing has one per team. Each
-//! row also says who it is from, what the viewer can do from it, and which
+//! changes to CRM email sharing and team joins each stack per team. A row
+//! also says who it is from, what the viewer can do from it, and which
 //! other kinds it is listed under, such as a thread whose reply mentions the
 //! viewer, listed under mentions as well.
 
@@ -75,6 +75,10 @@ enum Slot {
     /// The viewer's CRM email sharing rules changed through a teammate's
     /// action; every such notice of one team stacks on one row.
     CrmEmailSharing,
+    /// One stack of joins to the same team.
+    TeamMemberJoined,
+    /// One account manager grant's notices, by its grant.
+    AccountManagerNotice(Uuid),
 }
 
 impl Slot {
@@ -94,6 +98,8 @@ impl Slot {
             Self::AccessGranted(id) => format!("access_granted:{id}"),
             Self::AccessRemoved(id) => format!("access_removed:{id}"),
             Self::CrmEmailSharing => "crm_email_sharing".to_string(),
+            Self::TeamMemberJoined => "team_member_joined".to_string(),
+            Self::AccountManagerNotice(id) => format!("account_manager_notice:{id}"),
         }
     }
 }
@@ -514,6 +520,10 @@ fn place_event(notification: &FeedNotification, now: DateTime<Utc>) -> Option<(S
             (Slot::PasswordAccessRequested(request.request_id), true)
         }
         NotifEvent::CrmEmailSharingChanged(_) => (Slot::CrmEmailSharing, true),
+        NotifEvent::TeamMemberJoined(_) => (Slot::TeamMemberJoined, true),
+        NotifEvent::AccountManagerNotice(notice) => {
+            (Slot::AccountManagerNotice(notice.grant_id), true)
+        }
         NotifEvent::AiResponse(_)
         | NotifEvent::AgentSessionSettled(_)
         | NotifEvent::AgentSessionWaitingForInput(_)
@@ -572,6 +582,8 @@ fn row_type(slot: &Slot, channel: bool, mention: bool) -> InboxRowType {
         (Slot::AccessGranted(_), ..) => InboxRowType::AccessGranted,
         (Slot::AccessRemoved(_), ..) => InboxRowType::AccessRemoved,
         (Slot::CrmEmailSharing, ..) => InboxRowType::CrmEmailSharingChanged,
+        (Slot::TeamMemberJoined, ..) => InboxRowType::TeamMemberJoined,
+        (Slot::AccountManagerNotice(_), ..) => InboxRowType::AccountManagerNotice,
     }
 }
 
@@ -658,6 +670,7 @@ fn actor(notification: &FeedNotification) -> Option<InboxActor> {
         | NotifEvent::Reminder(_)
         | NotifEvent::CalendarEventReminder(_) => Some(InboxActor::Macro),
         NotifEvent::TaskAssigned(task) => Some(InboxActor::User(task.assigned_by.clone())),
+        NotifEvent::TeamMemberJoined(join) => Some(InboxActor::User(join.member_id.clone())),
         NotifEvent::Ping(ping) => ping
             .agent
             .as_ref()
@@ -690,6 +703,8 @@ fn actions(slot: &Slot, shown: &[FeedNotification]) -> Vec<InboxRowAction> {
         Slot::AccessGranted(_)
         | Slot::AccessRemoved(_)
         | Slot::PasswordAccessRequested(_)
+        | Slot::TeamMemberJoined
+        | Slot::AccountManagerNotice(_)
         | Slot::CrmEmailSharing => {
             vec![action(InboxRowActionKind::Open, None, None)]
         }
@@ -764,7 +779,28 @@ pub fn rows(
 ) -> Vec<InboxRow> {
     let channel = group.entity().entity_type == EntityType::Channel;
     let placed: Vec<Placed> = if channel {
-        place_channel(notifications, viewer)
+        let mut placed = place_channel(notifications, viewer);
+        // An account manager notice is filed under the pair's DM but is no
+        // channel activity: it keeps a row of its own there.
+        placed.extend(
+            notifications
+                .iter()
+                .filter(|notification| {
+                    matches!(
+                        notification.notification_metadata,
+                        NotifEvent::AccountManagerNotice(_)
+                    )
+                })
+                .filter_map(|notification| {
+                    place_event(notification, now).map(|(slot, shown)| Placed {
+                        notification: notification.clone(),
+                        slot,
+                        shown,
+                        mention: false,
+                    })
+                }),
+        );
+        placed
     } else {
         let mut placed =
             place_discussions(notifications.iter().filter_map(discussion_view).collect());

@@ -13,10 +13,11 @@ use ::notification_outbound::kafka_realtime::KafkaRealtimeSender;
 use ::notification_outbound::mobile::MobilePushAdapter;
 use ::notification_outbound::notification_events::PgNotificationEventsReceiver;
 use ::notification_outbound::rate_limit::RedisRateLimitAdapter;
-use ::notification_outbound::websocket::{ConnectionGatewayClient, WebSocketGatewayAdapter};
+use ::notification_outbound::websocket::WebSocketGatewayAdapter;
 use ::rate_limit_core::RateLimitServiceImpl;
 use anyhow::Context;
 use config::Config;
+use connection_gateway_client::ConnectionGatewayClient;
 use email_formatting::EmailDigestNotification;
 use hmac::{Hmac, Mac};
 use macro_auth::middleware::decode_jwt::JwtValidationArgs;
@@ -86,7 +87,10 @@ pub async fn main() -> anyhow::Result<()> {
         .get_maybe_secret_value(config.environment, config.url_signing_hmac.clone())
         .await?;
 
-    let connection_gateway_url = ConnectionGatewayUrl::new()?.to_string();
+    let connection_gateway = ConnectionGatewayClient::new(
+        config.internal_api_key.as_ref().to_string(),
+        ConnectionGatewayUrl::new()?.to_string(),
+    );
 
     let hmac_key = Hmac::<Sha256>::new_from_slice(unsubscribe_hmac_secret.as_ref().as_bytes())
         .expect("HMAC accepts any key size");
@@ -180,19 +184,13 @@ pub async fn main() -> anyhow::Result<()> {
     );
     let reader_realtime_adapter = FanoutNotificationRealtimePublisher::new(
         WebSocketGatewayAdapter {
-            gateway: ConnectionGatewayClient::new(
-                config.internal_api_key.as_ref().to_string(),
-                connection_gateway_url.clone(),
-            ),
+            gateway: connection_gateway.clone(),
         },
         KafkaNotificationRealtimePublisher::new(realtime_event_broker.clone()),
     );
     let notification_events_realtime_adapter = FanoutNotificationRealtimePublisher::new(
         WebSocketGatewayAdapter {
-            gateway: ConnectionGatewayClient::new(
-                config.internal_api_key.as_ref().to_string(),
-                connection_gateway_url.clone(),
-            ),
+            gateway: connection_gateway.clone(),
         },
         KafkaNotificationRealtimePublisher::new(realtime_event_broker.clone()),
     );
@@ -226,10 +224,7 @@ pub async fn main() -> anyhow::Result<()> {
 
     let realtime_adapter = FanoutRealtimeSender::new(
         WebSocketGatewayAdapter {
-            gateway: ConnectionGatewayClient::new(
-                config.internal_api_key.as_ref().to_string(),
-                connection_gateway_url,
-            ),
+            gateway: connection_gateway,
         },
         KafkaRealtimeSender::new(realtime_event_broker),
     );
@@ -267,11 +262,17 @@ pub async fn main() -> anyhow::Result<()> {
     // Settings for an agent session are only for sessions the user can see.
     let agent_session_access =
         ping::outbound::entity_access::EntityAccessLinks(ping_entity_access.clone());
-    // Pings are flag-gated per sender.
-    let ping_flags = ping::outbound::flags::NotificationFlags::new(
-        config.environment,
-        config.posthog_api_key.value(),
-        config.posthog_host.value(),
+    // Pings are flag-gated per sender; one read per send, where a slow
+    // answer is better than a refusal.
+    let ping_flags = feature_flags_outbound::FeatureFlagsClient::new(
+        &feature_flags_outbound::FlagSettings::new(
+            config.feature_flags_source,
+            config.feature_flags_refresh_secs,
+            config.environment,
+        )
+        .map_err(|error| anyhow::anyhow!("invalid feature flag configuration: {error}"))?,
+        config.posthog_api_key.as_ref(),
+        std::time::Duration::from_secs(3),
     )
     .map_err(|error| anyhow::anyhow!("invalid feature flag configuration: {error}"))?;
     let ping_state = api::ping::PingState {
@@ -427,6 +428,9 @@ pub async fn main() -> anyhow::Result<()> {
             agent_session_settings: ::notification_core::agent_session_settings::AgentSessionNotificationSettingsService::new(
                 ::notification_outbound::agent_session_settings::PgAgentSessionNotificationSettingsRepository(db.clone()),
                 agent_session_access,
+            ),
+            opt_out: ::notification_core::opt_out::OptOutService::new(
+                ::notification_outbound::opt_out::PgOptOutRepository(db.clone()),
             ),
             internal_api_key: config.internal_api_key.clone(),
             db,

@@ -58,6 +58,9 @@ function getPropertyDefinitionId(
 /**
  * Recover an absent or incomplete parent when a link recipe cannot apply.
  * Complete parents are linked atomically from the mutation's response.
+ * A cold parent gets no recipe, so this read is its only way to show the
+ * commit: as a link repair the settlement waits for it, and the caller's
+ * in-flight overlay stays up until readers have the committed assignment.
  * Never inspect all cached Soup variants here: backfills can exceed the cache's
  * inspection budget, and cache bookkeeping must not prevent the mutation.
  * The descriptor is durable, so an offline commit also reconciles on replay.
@@ -124,13 +127,11 @@ export async function updateGraphqlEntityPropertyOptions(
   });
   // A cached assignment may have been removed/recreated elsewhere. Resolve
   // every parent link from the committed response, even for an existing ID.
-  const updates = optimisticProperties.flatMap((property) =>
-    buildPropertyAssignmentLinks(
-      entityType,
-      input.entityId,
-      property.id,
-      property.propertyDefinitionId
-    )
+  const updates = await buildPropertyAssignmentLinks(
+    entityType,
+    input.entityId,
+    optimisticProperties,
+    getGraphqlCacheHost()
   );
   const revalidations = propertyLinkRevalidations(
     input.entityType,

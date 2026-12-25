@@ -44,6 +44,8 @@ function row(
 > {
   return {
     __typename: 'GraphqlSoupDocument',
+    taskDependencies: null,
+    viewerPermission: null,
     appearance: null,
     id: String(id),
     entityType: 'DOCUMENT',
@@ -74,6 +76,7 @@ function row(
         value: {
           __typename: 'GraphqlSelectOptionPropertyValue',
           optionIds: ['initial'],
+          selectedOptions: null,
         },
       },
     ],

@@ -33,7 +33,7 @@ impl EngineHandle {
 
     pub(super) async fn resume_retirement(&self, state: &mut EngineState) -> Result<(), String> {
         let resumed =
-            soup_filter_cache_adapter::permissions::resume_crm_retirement(&mut state.engine)
+            soup_filter_cache_adapter::permissions::resume_crm_retirement(state.engine_mut()?)
                 .await
                 .map_err(|error| error.to_string())?;
         if let Some(result) = resumed
@@ -68,17 +68,16 @@ impl EngineHandle {
     }
 
     async fn check_generation(&self, state: &mut EngineState) -> Result<(), String> {
+        let engine = state.engine_mut()?;
         // Prepare legacy callers too, before any response is committed. Identity
         // binding updates this authority in the same durable batch as its witness.
         if let Some((identity, _)) = &self.authority_listener {
-            state
-                .engine
+            engine
                 .current_authority(identity)
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        if state
-            .engine
+        if engine
             .snapshot_is_current(self.generation)
             .await
             .map_err(|error| error.to_string())?
@@ -164,7 +163,7 @@ impl EngineHandle {
     pub async fn current_authority(&self, identity: &str) -> Result<CacheAuthority, String> {
         self.ready_read()
             .await?
-            .engine
+            .engine_mut()?
             .current_authority(identity)
             .await
             .map_err(|error| error.to_string())
@@ -178,20 +177,41 @@ impl EngineHandle {
         expected: Uuid,
         policy: String,
     ) -> Result<AuthorityTransitionWire, String> {
+        self.transition_authority_with_revision(identity, expected, policy, None)
+            .await
+    }
+
+    /// Compare a fresh proof (with optional monotonic visibility revision) and
+    /// retire its old snapshots under one owner lock.
+    #[tracing::instrument(name = "crm.access.owner.execute", skip_all, err)]
+    pub async fn transition_authority_with_revision(
+        &self,
+        identity: &str,
+        expected: Uuid,
+        policy: String,
+        visibility_revision: Option<u64>,
+    ) -> Result<AuthorityTransitionWire, String> {
         let mut state = self.inner.write().await;
-        let result = soup_filter_cache_adapter::permissions::transition_crm_authority(
-            &mut state.engine,
-            identity,
-            expected,
-            policy,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let previous_revision = state
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.authority_snapshot())
+            .and_then(|authority| authority.visibility_revision);
+        let result =
+            soup_filter_cache_adapter::permissions::transition_crm_authority_with_revision(
+                state.engine_mut()?,
+                identity,
+                expected,
+                policy,
+                visibility_revision,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
         if result.changed {
             // Retired snapshots: every record counts.
             self.commits.settle(&mut state.commits, || None);
         }
-        if result.changed
+        if (result.changed || result.authority.visibility_revision != previous_revision)
             && let Some((_, listener)) = &self.authority_listener
         {
             listener(&result.authority);
@@ -208,5 +228,7 @@ impl EngineHandle {
 /// Registers an operation whose read was abandoned against every change.
 fn register_broadly(state: &mut EngineState, op_id: &str) {
     let op = state.ops.intern(op_id);
-    state.engine.register_operation_broadly(op);
+    if let Some(engine) = state.engine.as_mut() {
+        engine.register_operation_broadly(op);
+    }
 }

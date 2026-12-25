@@ -5,7 +5,20 @@ import {
 import { t } from '@app/lib/i18n';
 import type { OutOfOfficeProperties } from '@service-calendar/generated/schemas/outOfOfficeProperties';
 import type { GuestPolicy } from '@service-storage/generated/schemas/guestPolicy';
-import { type Accessor, batch, createMemo, createSignal } from 'solid-js';
+import {
+  type Accessor,
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  untrack,
+} from 'solid-js';
+import {
+  availableCalendarCalls,
+  type CalendarCallChoice,
+} from '../../core/calendar-call';
+import { conferenceForAccount } from '../../core/call-preference';
 import { DEFAULT_GUEST_POLICY } from '../../types';
 import {
   buildReminderOverrides,
@@ -19,6 +32,7 @@ import {
   recurrenceConfigsEqual,
 } from '../../utils/recurrence';
 import {
+  type CreateEventEditorStateOptions,
   convertTimesForAllDay,
   createEventEditorState,
   type EventEditorCalendarOption,
@@ -135,7 +149,19 @@ export interface CreateCalendarEventFormControllerOptions {
   clockInRecurrenceTimeZone?: boolean;
   /** See `CreateEventEditorStateOptions.clockTimeZone`. */
   clockTimeZone?: Accessor<string | undefined>;
+  /** See `CreateEventEditorStateOptions.recurrenceZone`. */
+  recurrenceZone?: CreateEventEditorStateOptions['recurrenceZone'];
   onChange?: (value: EventEditorInitialValues) => void;
+  /** Only automatically generated creation defaults can be reconciled with late capabilities. */
+  conferenceIsDefault?: boolean;
+  macroCallsEnabled?: Accessor<boolean>;
+  conferencePreference?: {
+    value: (accountId: string | undefined) => CalendarCallChoice | undefined;
+    remember: (
+      accountId: string | undefined,
+      choice: CalendarCallChoice
+    ) => void;
+  };
 }
 
 function cloneValue(value: EventEditorInitialValues): EventEditorInitialValues {
@@ -178,6 +204,17 @@ export function createCalendarEventFormController(
     cloneValue(options.initialValue)
   );
   const [state, setState] = createSignal(cloneValue(options.initialValue));
+  let previousTimedRange = options.initialValue.allDay
+    ? undefined
+    : { start: options.initialValue.start, end: options.initialValue.end };
+  let conferenceDefaultPhase: 'initial' | 'settled' | 'calendar' | 'explicit' =
+    options.conferenceIsDefault === true && options.isEdit !== true
+      ? 'initial'
+      : 'explicit';
+  const [conferenceHasChoice, setConferenceHasChoice] = createSignal(
+    conferenceDefaultPhase === 'explicit' ||
+      options.initialValue.conference !== 'none'
+  );
   // Invalidate per-edit picker intent when loaded details replace the draft.
   const [detailsRevision, setDetailsRevision] = createSignal(0);
 
@@ -196,6 +233,7 @@ export function createCalendarEventFormController(
     recurrenceTimeZone: options.recurrenceTimeZone,
     clockInRecurrenceTimeZone: options.clockInRecurrenceTimeZone,
     clockTimeZone: options.clockTimeZone,
+    recurrenceZone: options.recurrenceZone,
     isEdit: options.isEdit,
   });
 
@@ -239,6 +277,38 @@ export function createCalendarEventFormController(
       .find((option) => option.id === (calendarId ?? defaultCalendarId()));
 
   const selectedCalendarOption = () => calendarOptionFor(effectiveCalendarId());
+
+  createEffect(
+    on(selectedCalendarOption, (calendar) => {
+      if (!calendar?.capabilities) return;
+      if (
+        conferenceDefaultPhase !== 'initial' &&
+        conferenceDefaultPhase !== 'calendar'
+      )
+        return;
+      const initial = conferenceDefaultPhase === 'initial';
+      conferenceDefaultPhase = 'settled';
+      const current = untrack(state).conference;
+      const remembered = options.conferencePreference?.value(
+        calendar.accountId
+      );
+      const conference = conferenceForAccount({
+        current,
+        available: availableCalendarCalls(
+          options.macroCallsEnabled?.() ?? true,
+          calendar.capabilities.conferenceProvider
+        ),
+        remembered,
+        initial,
+      });
+      batch(() => {
+        if (initial) setConferenceHasChoice(remembered === conference);
+        if (initial) setInitialValue((value) => ({ ...value, conference }));
+        setState((value) => ({ ...value, conference }));
+      });
+      options.onChange?.(untrack(value));
+    })
+  );
 
   // Reminder defaults come from the calendar a save would actually target,
   // which the out-of-office restriction may have steered away from the
@@ -410,18 +480,27 @@ export function createCalendarEventFormController(
     field: Key,
     next: EventEditorInitialValues[Key]
   ) => {
+    if (field === 'conference') {
+      conferenceDefaultPhase = 'explicit';
+      setConferenceHasChoice(true);
+    }
     const current = state();
     const value = { ...current, [field]: next };
-    if (field === 'calendarId') {
-      const capabilities = calendarOptionFor(value.calendarId)?.capabilities;
-      if (
-        capabilities &&
-        (value.conference === 'google_meet' ||
-          value.conference === 'microsoft_teams')
-      ) {
-        const provider = capabilities.conferenceProvider;
-        if (provider === 'google_meet' || provider === 'microsoft_teams')
-          value.conference = provider;
+    if (field === 'calendarId' && next !== current.calendarId) {
+      conferenceDefaultPhase = 'calendar';
+      const calendar = calendarOptionFor(value.calendarId);
+      const capabilities = calendar?.capabilities;
+      if (capabilities) {
+        conferenceDefaultPhase = 'settled';
+        value.conference = conferenceForAccount({
+          current: current.conference,
+          available: availableCalendarCalls(
+            options.macroCallsEnabled?.() ?? true,
+            capabilities.conferenceProvider
+          ),
+          remembered: options.conferencePreference?.value(calendar.accountId),
+          initial: false,
+        });
       }
       if (capabilities?.autoDecline === false && value.outOfOffice)
         value.outOfOffice = {
@@ -433,6 +512,12 @@ export function createCalendarEventFormController(
     // anyway hands every reader a new object, and a control that answers a
     // changed value by re-asserting its own selection would set the same field
     // right back — an edit loop the form never settles out of.
+    if (field === 'conference') {
+      options.conferencePreference?.remember(
+        selectedCalendarOption()?.accountId,
+        value.conference
+      );
+    }
     if (sameEditorFields(current, value)) return;
     replaceState(value);
   };
@@ -443,7 +528,7 @@ export function createCalendarEventFormController(
     replaceState(
       current.allDay
         ? moveAllDayRange(current, start)
-        : moveTimedRange(current, start)
+        : moveTimedRange(current, start, options.clockTimeZone?.())
     );
   };
 
@@ -460,7 +545,10 @@ export function createCalendarEventFormController(
   };
 
   const setAllDay = (allDay: boolean) => {
-    replaceState(convertTimesForAllDay(state(), allDay));
+    const current = state();
+    if (allDay === current.allDay) return;
+    if (allDay) previousTimedRange = { start: current.start, end: current.end };
+    replaceState(convertTimesForAllDay(current, allDay, previousTimedRange));
   };
 
   const setEventKind = (kind: EventEditorEventKind) => {
@@ -471,13 +559,10 @@ export function createCalendarEventFormController(
       // buildEventTime), the same shape Google Calendar stores its own all-day
       // out-of-office events as. The hidden guest, location, and conference
       // values stay in state for a switch back; a save while out of office never
-      // submits them. The description resets instead: its editor re-initializes
-      // from the initial value when it reappears, so kept edits would be
-      // invisible.
+      // submits them.
       replaceState({
         ...state(),
         eventType: 'out_of_office',
-        description: initialValue().description,
         outOfOffice: state().outOfOffice ?? {
           autoDeclineMode: 'decline_none',
           declineMessage: '',
@@ -485,7 +570,7 @@ export function createCalendarEventFormController(
       });
       return;
     }
-    replaceState({ ...state(), eventType: undefined, outOfOffice: undefined });
+    replaceState({ ...state(), eventType: undefined });
   };
 
   const setOutOfOffice = (outOfOffice: EventEditorOutOfOffice) =>
@@ -561,6 +646,12 @@ export function createCalendarEventFormController(
 
   const canSave = () =>
     recurrence.canSave() &&
+    !(
+      conferenceDefaultPhase === 'calendar' &&
+      (state().conference === 'google_meet' ||
+        state().conference === 'microsoft_teams') &&
+      !selectedCalendarOption()?.capabilities
+    ) &&
     !conferenceError() &&
     (!options.defaultCalendarId ||
       availableCalendarOptions().some(
@@ -594,12 +685,13 @@ export function createCalendarEventFormController(
       initialValue().conference === 'macro'
         ? 'none'
         : initialValue().conference;
+    // A new event has no conferencing to detach, even when it opened with a
+    // remembered provider: it sends a provider only when one is chosen.
     const conference =
       isOutOfOffice() ||
-      providerConference === 'existing' ||
-      (providerConference === 'none' && initialProviderConference === 'none') ||
-      (options.isEdit === true &&
-        providerConference === initialProviderConference)
+      (options.isEdit === true
+        ? providerConference === initialProviderConference
+        : providerConference === 'none')
         ? undefined
         : providerConference;
     return {
@@ -630,6 +722,9 @@ export function createCalendarEventFormController(
    */
   const resetDetails = () => {
     const initial = initialValue();
+    previousTimedRange = initial.allDay
+      ? undefined
+      : { start: initial.start, end: initial.end };
     batch(() => {
       setDetailsRevision((revision) => revision + 1);
       setState({
@@ -652,6 +747,9 @@ export function createCalendarEventFormController(
 
   const replaceFromExternal = (next: EventEditorInitialValues) => {
     const cloned = cloneValue(next);
+    previousTimedRange = next.allDay
+      ? undefined
+      : { start: next.start, end: next.end };
     const guests = initialGuestOptions(next.guests, options.guestOptions());
     batch(() => {
       setDetailsRevision((revision) => revision + 1);
@@ -676,6 +774,7 @@ export function createCalendarEventFormController(
     effectiveCalendarId,
     selectedCalendarOption,
     initialConferenceChoice: () => initialValue().conference,
+    conferenceHasChoice,
     reminderMinutes,
     preservedReminderCount,
     canAddReminder,
@@ -695,6 +794,8 @@ export function createCalendarEventFormController(
     resetGuestPolicy: () => setField('guestPolicy', initialValue().guestPolicy),
     setSelectedGuests,
     startForRecurrence: recurrence.startForRecurrence,
+    recurrencePresets: recurrence.presets,
+    describeRecurrence: recurrence.describeRecurrence,
     recurrenceChoice: recurrence.recurrenceChoice,
     recurrenceOptions: recurrence.recurrenceOptions,
     selectedRecurrenceOption: recurrence.selectedRecurrenceOption,
@@ -703,6 +804,7 @@ export function createCalendarEventFormController(
     changeRecurrenceChoice,
     recurrenceLines: recurrence.recurrenceLines,
     dateRangeError: recurrence.dateRangeError,
+    dateRangeIssue: recurrence.dateRangeIssue,
     pastEventWarning,
     eventTime: recurrence.eventTime,
     conferenceError,

@@ -13,12 +13,17 @@ use {
 };
 use {entity_access_core::models::AccessError, entity_access_core::ports::EntityAccessService};
 
+use crate::context::PersonSession;
+
 mod mailbox_removal;
 mod pipeline_import;
 mod record_merge;
+#[cfg(test)]
+mod test;
 use mailbox_removal::{
-    CrmMailboxRemovalPayload, CrmRemovalWriteAdapter, CrmRemovalWriteApi, CrmTrashRestorePayload,
-    RemoveCrmMailboxRecordsInput, RestoreCrmTrashRecordsInput,
+    CrmMailboxRemovalPayload, CrmRecordDeletionPayload, CrmRemovalWriteAdapter, CrmRemovalWriteApi,
+    CrmTrashRestorePayload, DeleteCrmRecordsInput, RemoveCrmMailboxRecordsInput,
+    RestoreCrmTrashRecordsInput,
 };
 use pipeline_import::{
     CrmPipelineImportAdapter, CrmPipelineImportApi, CrmPipelineImportPayload,
@@ -84,6 +89,15 @@ struct RenameCrmCompanyInput {
     company_id: ID,
     /// The new display name.
     name: String,
+}
+
+/// Set a custom image, or reset to automatic when fileId is null.
+#[derive(InputObject)]
+struct SetCrmCompanyLogoInput {
+    /// The company whose logo changes.
+    company_id: ID,
+    /// A completed caller-owned static image upload, or null for automatic.
+    file_id: Option<ID>,
 }
 
 /// Whether to associate or separate a website domain.
@@ -208,6 +222,23 @@ impl<E: SoupEntityEdges> CrmMutationRoot<E> {
         Ok(CrmMailboxRemovalPayload::from(outcome))
     }
 
+    /// Delete companies and people, as a preview counted them, into the CRM
+    /// Trash. A company takes its people.
+    #[tracing::instrument(name = "crm.delete_records", skip_all, err(Debug))]
+    async fn delete_crm_records(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteCrmRecordsInput,
+    ) -> async_graphql::Result<CrmRecordDeletionPayload<E>> {
+        let user = require_authenticated_user(ctx)?;
+        if ctx.data_opt::<PersonSession>().is_none() {
+            let refused = crm_core::mailbox_removal::RemovalError::ConfirmationRequired;
+            return Err(coded_error(refused.to_string(), refused.code()));
+        }
+        let outcome = removals(ctx)?.delete(user, input).await?;
+        Ok(CrmRecordDeletionPayload::from(outcome))
+    }
+
     /// Put records from the CRM Trash back.
     #[tracing::instrument(name = "crm.restore_trash_records", skip_all, err(Debug), fields(removal_id = %input.removal_id.as_str()))]
     async fn restore_crm_trash_records(
@@ -232,6 +263,22 @@ impl<E: SoupEntityEdges> CrmMutationRoot<E> {
             .data::<CrmMutationContext>()?
             .records
             .rename_company(user, input)
+            .await?;
+        Ok(CrmCompanyEditPayload::new(id, None))
+    }
+
+    /// Set or reset a CRM company's custom logo.
+    #[tracing::instrument(name = "crm.set_company_logo", skip_all, err(Debug), fields(company_id = %input.company_id.as_str()))]
+    async fn set_crm_company_logo(
+        &self,
+        ctx: &Context<'_>,
+        input: SetCrmCompanyLogoInput,
+    ) -> async_graphql::Result<CrmCompanyEditPayload<E>> {
+        let user = require_authenticated_user(ctx)?;
+        let id = ctx
+            .data::<CrmMutationContext>()?
+            .records
+            .set_company_logo(user, input)
             .await?;
         Ok(CrmCompanyEditPayload::new(id, None))
     }
@@ -365,6 +412,12 @@ trait CrmWriteApi: Send + Sync {
         input: RenameCrmCompanyInput,
     ) -> WriteFuture<'_, ID>;
 
+    fn set_company_logo(
+        &self,
+        viewer: MacroUserIdStr<'static>,
+        input: SetCrmCompanyLogoInput,
+    ) -> WriteFuture<'_, ID>;
+
     fn edit_company_domain(
         &self,
         viewer: MacroUserIdStr<'static>,
@@ -403,6 +456,31 @@ impl<C: CrmService, A: EntityAccessService> CrmWriteApi for CrmWriteAdapter<C, A
                     .map_err(|error| access_error(error.into_access_error(), "NOT_FOUND"))?;
             self.crm
                 .set_company_name(&receipt, &input.name)
+                .await
+                .map_err(write_error)?;
+            Ok(ID(receipt.receipt().entity().entity_id.to_string()))
+        })
+    }
+
+    fn set_company_logo(
+        &self,
+        viewer: MacroUserIdStr<'static>,
+        input: SetCrmCompanyLogoInput,
+    ) -> WriteFuture<'_, ID> {
+        Box::pin(async move {
+            let company_id = parse_id(&input.company_id, "companyId")?;
+            let receipt =
+                CrmCompanyReceipt::for_user(self.access.as_ref(), viewer, company_id.to_string())
+                    .await
+                    .map_err(|error| access_error(error.into_access_error(), "NOT_FOUND"))?;
+            let update = match input.file_id {
+                Some(id) => {
+                    crm_core::company_logo::CompanyLogoUpdate::File(parse_id(&id, "fileId")?)
+                }
+                None => crm_core::company_logo::CompanyLogoUpdate::Automatic,
+            };
+            self.crm
+                .set_company_logo(&receipt, update)
                 .await
                 .map_err(write_error)?;
             Ok(ID(receipt.receipt().entity().entity_id.to_string()))
@@ -519,15 +597,23 @@ fn access_error(error: AccessError, denied_code: &'static str) -> async_graphql:
     }
 }
 
-fn write_error(error: CrmError) -> async_graphql::Error {
+pub(crate) fn write_error(error: CrmError) -> async_graphql::Error {
     let code = match &error {
         CrmError::CrmDisabledForTeam
         | CrmError::AccessDenied
-        | CrmError::CompanyDomainAdminRequired => "FORBIDDEN",
+        | CrmError::CompanyDomainAdminRequired
+        | CrmError::LogoUrlImportRefused => "FORBIDDEN",
         CrmError::CompanyNotFoundForTeam | CrmError::ContactNotFoundForTeam => "NOT_FOUND",
         CrmError::InvalidRequest(_) => "BAD_REQUEST",
-        CrmError::CompanyAlreadyExistsForTeam | CrmError::ContactAlreadyExistsForCompany => {
-            "CONFLICT"
+        CrmError::CompanyAlreadyExistsForTeam
+        | CrmError::ContactAlreadyExistsForCompany
+        | CrmError::ContactAlreadyExistsForTeam => "CONFLICT",
+        CrmError::CompanyHidden => {
+            return coded_error(
+                "crm company is archived, so this change can't be made",
+                "CONFLICT",
+            )
+            .extend_with(|_, extensions| extensions.set("companyArchived", true));
         }
         CrmError::CompanyDomainTaken(holder) => {
             return coded_error(error.to_string(), "CONFLICT").extend_with(|_, extensions| {
@@ -536,6 +622,10 @@ fn write_error(error: CrmError) -> async_graphql::Error {
                     extensions.set("companyName", holder.name.clone());
                 }
             });
+        }
+        CrmError::Contended => {
+            return coded_error("CRM record is busy, retry the request", "CRM_BUSY")
+                .extend_with(|_, extensions| extensions.set("retryable", true));
         }
         _ => {
             tracing::error!(?error, "CRM write failed");

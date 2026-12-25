@@ -22,28 +22,44 @@ import type { GuestPolicy } from '@service-storage/generated/schemas/guestPolicy
 import {
   addDays,
   addHours,
+  addMinutes,
   endOfDay,
   format,
   parseISO,
   startOfHour,
 } from 'date-fns';
 import { type Accessor, batch, createMemo, createSignal } from 'solid-js';
+import { match } from 'ts-pattern';
+import {
+  type CalendarCallChoice,
+  getCalendarCall,
+} from '../../core/calendar-call';
+import {
+  nextDraftStart,
+  TIMED_DRAFT_MINUTES,
+} from '../../core/composer-timing';
 import { clockInstantIn } from '../../primitives/composer-time-zone';
-import type { CalendarEvent } from '../../types';
+import type { CalendarEvent, CalendarSource } from '../../types';
 import { isTimedPointEvent } from '../../utils/calendar-date';
 import {
-  calendarMacroCallUrl,
+  calendarGeneratedMacroCallUrl as calendarMacroCallUrl,
   removeCalendarMacroCall,
 } from '../../utils/macro-call-link';
 import {
   buildRecurrenceLines,
   defaultCustomConfig,
+  describeRecurrenceConfig,
+  describeRecurrenceLinesInZone,
   formatRecurrenceDescription,
   isValidRecurrenceConfig,
   parseRecurrenceConfig,
   type RecurrenceConfig,
+  type RecurrenceZone,
+  recurrenceConfigForForm,
   recurrenceConfigsEqual,
-  recurrencePresetsFor,
+  recurrenceConfigToStore,
+  recurrencePresetsInZone,
+  recurrenceZoneName,
   WEEKDAY_CODES,
   type WeekdayCode,
 } from '../../utils/recurrence';
@@ -86,6 +102,39 @@ export function eventDateValidationError(
   }
   return undefined;
 }
+/** A date or time control of the composer's range. */
+export type EventRangeField = `${'start' | 'end'}-${'date' | 'time'}`;
+
+/** Why a range can't be saved; `skipped-zone-time` names no single control. */
+export type DateRangeIssue =
+  | 'end-date-before-start'
+  | 'end-time-before-start'
+  | 'skipped-zone-time';
+
+/**
+ * The one control a range problem is about: an entry that is missing or not
+ * a date, else the end of a range that ends before it starts (its date when
+ * it falls on an earlier day or the event is all day).
+ */
+export function eventRangeErrorField(
+  state: Pick<EventEditorInitialValues, 'allDay' | 'start' | 'end'>,
+  endsTooEarly: boolean
+): EventRangeField | undefined {
+  const kind = state.allDay ? 'date' : 'time';
+  for (const endpoint of ['start', 'end'] as const) {
+    const value = state[endpoint];
+    const valid =
+      !!value &&
+      (state.allDay
+        ? parseLocalDate(value) !== undefined
+        : !Number.isNaN(new Date(value).getTime()));
+    if (!valid) return `${endpoint}-${kind}`;
+  }
+  if (!endsTooEarly) return undefined;
+  return state.allDay || state.end.slice(0, 10) < state.start.slice(0, 10)
+    ? 'end-date'
+    : 'end-time';
+}
 const isDateOnly = (value: string) => parseLocalDate(value) !== undefined;
 
 /** Option displayed by an event editor recurrence selector. */
@@ -110,12 +159,7 @@ function defaultEditorTimes(reference: Date) {
 }
 
 /** Conferencing displayed by the editor before it is submitted. */
-export type EventEditorConferenceChoice =
-  | 'none'
-  | 'macro'
-  | 'google_meet'
-  | 'microsoft_teams'
-  | 'existing';
+export type EventEditorConferenceChoice = CalendarCallChoice;
 
 /** Values used to initialize the shared event editor form. */
 export interface EventEditorInitialValues {
@@ -155,10 +199,14 @@ export interface EventEditorCalendarOption {
   provider?: CalendarProvider;
   capabilities?: CalendarCapabilities;
   id: string;
+  /** Connected account identifier, shared by calendars in the same account. */
+  accountId?: string;
   label: string;
   name?: string;
   accountLabel?: string;
   color: string;
+  /** Resolved source including the account's color preferences. */
+  source?: CalendarSource;
   /** Provider defaults shown until the event's reminders are customized. */
   defaultReminders?: EventReminderOverride[];
   /** Whether this is its account's primary calendar, the only kind Google
@@ -213,7 +261,7 @@ export interface EventEditorSubmitValues {
 
 export function defaultEditorInitialValues(
   reference = new Date(),
-  macroCallsEnabled = false
+  _macroCallsEnabled = false
 ): EventEditorInitialValues {
   const { start, end } = defaultEditorTimes(reference);
   return {
@@ -226,7 +274,7 @@ export function defaultEditorInitialValues(
     guests: '',
     location: '',
     description: '',
-    conference: macroCallsEnabled ? 'macro' : 'none',
+    conference: 'none',
     reminders: undefined,
     eventType: undefined,
     outOfOffice: undefined,
@@ -265,12 +313,7 @@ export function calendarSelectionToEditorInitialValues(
 function initialConferenceChoice(
   event: CalendarEvent
 ): EventEditorConferenceChoice {
-  if (calendarMacroCallUrl(event)) return 'macro';
-  if (!event.conferenceUrl) return 'none';
-  return event.conferenceProvider === 'google_meet' ||
-    event.conferenceProvider === 'microsoft_teams'
-    ? event.conferenceProvider
-    : 'existing';
+  return getCalendarCall(event)?.kind ?? 'none';
 }
 
 /**
@@ -469,7 +512,9 @@ export function initialGuestOptions(
 /** Both editor times switch representation when all-day toggles. */
 export function convertTimesForAllDay(
   state: EventEditorInitialValues,
-  allDay: boolean
+  allDay: boolean,
+  previousTimes?: Pick<EventEditorInitialValues, 'start' | 'end'>,
+  reference = new Date()
 ) {
   if (allDay === state.allDay) return state;
   if (allDay) {
@@ -480,13 +525,22 @@ export function convertTimesForAllDay(
       end: state.end.slice(0, 10),
     };
   }
-  const { start, end } = defaultEditorTimes(parseISO(state.start));
-  return {
-    ...state,
-    allDay,
-    start: format(start, DATETIME_VALUE),
-    end: `${state.end.slice(0, 10)}T${format(end, 'HH:mm')}`,
-  };
+  const nextHalfHour = nextDraftStart(reference);
+  const startTime =
+    previousTimes?.start.slice(11) || format(nextHalfHour, 'HH:mm');
+  const endTime =
+    previousTimes?.end.slice(11) ||
+    format(addMinutes(nextHalfHour, TIMED_DRAFT_MINUTES), 'HH:mm');
+  const start = `${state.start.slice(0, 10)}T${startTime}`;
+  let end = `${state.end.slice(0, 10)}T${endTime}`;
+  if (
+    !previousTimes &&
+    state.start.slice(0, 10) === state.end.slice(0, 10) &&
+    parseISO(end) <= parseISO(start)
+  ) {
+    end = format(addDays(parseISO(end), 1), DATETIME_VALUE);
+  }
+  return { ...state, allDay, start, end };
 }
 
 export interface CreateEventEditorStateOptions {
@@ -506,6 +560,16 @@ export interface CreateEventEditorStateOptions {
    * names another.
    */
   clockTimeZone?: Accessor<string | undefined>;
+  /**
+   * An edited event's own zone, where its rule counts its days, with the day
+   * shift to the form's clock in `clockTimeZone`; undefined once a save would
+   * move the event to another zone. While a save keeps the event's time, and
+   * so its zone, the form words and edits the rule in its clock's days, as
+   * event details do, and stores it in the event's.
+   */
+  recurrenceZone?: (
+    clockTimeZone: string | undefined
+  ) => RecurrenceZone | undefined;
   isEdit?: boolean;
 }
 
@@ -522,42 +586,25 @@ function recurrenceStartOf(
 }
 
 /**
- * The editable form of the event's rule, read at `start`. A weekly rule
- * without BYDAY repeats on the start's weekday (RFC 5545), so that weekday
- * is spelled out, as the weekly preset and the custom editor's day chips
- * show it. `timeZone` is the rule's, for its end date; `startTimeZone` is
- * the one the start's clock is moved into, none when it is already there.
+ * The editable form of the event's rule, read at `startsAt`, a date in the
+ * zone the rule counts its days in. A weekly rule without BYDAY repeats on
+ * the start's weekday (RFC 5545), so that weekday is spelled out, as the
+ * weekly preset and the custom editor's day chips show it. `timeZone` is the
+ * rule's, for its end date.
  */
 function recurrenceConfigFor(
   values: EventEditorInitialValues,
   timeZone: string | undefined,
-  start: Pick<EventEditorInitialValues, 'allDay' | 'start'>,
-  startTimeZone: string | undefined
+  startsAt: Date | undefined
 ) {
   if (values.recurrenceLines.length === 0) return undefined;
   const config = parseRecurrenceConfig(values.recurrenceLines, timeZone);
   if (config?.frequency !== 'WEEKLY' || config.byDay.length > 0) return config;
-  const startsAt = recurrenceStartOf(start, startTimeZone);
   if (!startsAt) return config;
   return {
     ...config,
     byDay: [WEEKDAY_CODES[startsAt.getDay()] as WeekdayCode],
   };
-}
-
-function recurrenceChoiceFor(
-  values: EventEditorInitialValues,
-  timeZone: string | undefined,
-  startTimeZone: string | undefined
-) {
-  if (values.recurrenceLines.length === 0) return 'none';
-  const config = recurrenceConfigFor(values, timeZone, values, startTimeZone);
-  if (!config) return 'existing';
-  const start = recurrenceStartOf(values, startTimeZone) ?? new Date();
-  const preset = recurrencePresetsFor(start).find((candidate) =>
-    recurrenceConfigsEqual(candidate.config, config)
-  );
-  return preset?.id ?? 'custom';
 }
 
 /** Shared recurrence and validation state used by event editor layouts. */
@@ -566,32 +613,96 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
   const startTimeZone = options.clockInRecurrenceTimeZone
     ? undefined
     : options.recurrenceTimeZone;
-  const initialConfig = createMemo(() =>
+  // A save that moves the event's time writes it in the form's zone, and an
+  // all-day rule's days are dates, the same in every zone.
+  const keepsEventTime = (values: EventEditorInitialValues) => {
+    const initial = initialValues();
+    return (
+      !values.allDay &&
+      !initial.allDay &&
+      values.start === initial.start &&
+      values.end === initial.end
+    );
+  };
+  const zoneFor = (values: EventEditorInitialValues) =>
+    keepsEventTime(values)
+      ? options.recurrenceZone?.(options.clockTimeZone?.())
+      : undefined;
+  const zone = () => zoneFor(options.state());
+  /** The start the form's days are read from: the reader's. */
+  const readerStartOf = (values: EventEditorInitialValues) =>
+    recurrenceStartOf(values, startTimeZone) ?? new Date();
+  const startInstantOf = (values: EventEditorInitialValues) =>
+    clockInstant(values.start, options.clockTimeZone?.()) ??
+    readerStartOf(values);
+  /** The same start in the zone the stored rule counts its days in. */
+  const eventStartOf = (values: EventEditorInitialValues) => {
+    const timeZone = zoneFor(values)?.timeZone;
+    return timeZone
+      ? TZDateMini.tz(timeZone, startInstantOf(values))
+      : readerStartOf(values);
+  };
+  const zoneNameFor = (values: EventEditorInitialValues) => {
+    const timeZone = zoneFor(values)?.timeZone;
+    return timeZone ? recurrenceZoneName(timeZone, startInstantOf(values)) : '';
+  };
+  const presetsFor = (values: EventEditorInitialValues) =>
+    recurrencePresetsInZone(
+      readerStartOf(values),
+      eventStartOf(values),
+      zoneFor(values),
+      zoneNameFor(values)
+    );
+  /** The stored rule's config at `start`, in its own days. */
+  const storedConfigFor = (
+    values: EventEditorInitialValues,
+    start: EventEditorInitialValues
+  ) =>
     recurrenceConfigFor(
-      initialValues(),
+      values,
       options.recurrenceTimeZone,
-      initialValues(),
-      startTimeZone
-    )
+      recurrenceStartOf(start, startTimeZone) && eventStartOf(start)
+    );
+  /** The stored rule's config at `start`, in the form's days. */
+  const formConfigFor = (
+    values: EventEditorInitialValues,
+    start: EventEditorInitialValues
+  ) => {
+    const config = storedConfigFor(values, start);
+    return config && recurrenceConfigForForm(config, zoneFor(start));
+  };
+  const recurrenceChoiceFor = (values: EventEditorInitialValues) => {
+    if (values.recurrenceLines.length === 0) return 'none';
+    const config = formConfigFor(values, values);
+    if (!config) return 'existing';
+    const preset = presetsFor(values).find((candidate) =>
+      recurrenceConfigsEqual(candidate.config, config)
+    );
+    return preset?.id ?? 'custom';
+  };
+  const initialConfig = createMemo(() =>
+    formConfigFor(initialValues(), initialValues())
   );
   const hasUnrepresentableRule = () =>
     initialValues().recurrenceLines.length > 0 && !initialConfig();
 
-  const startForRecurrence = createMemo(() => {
-    const state = options.state();
-    const parsed = state.allDay ? parseISO(state.start) : new Date(state.start);
-    if (Number.isNaN(parsed.getTime())) return new Date();
-    return !state.allDay && startTimeZone
-      ? TZDateMini.tz(startTimeZone, parsed)
-      : parsed;
-  });
-  const presets = createMemo(() => recurrencePresetsFor(startForRecurrence()));
+  // A rule whose days can't follow the reader's is edited in its own zone's.
+  const startForRecurrence = createMemo(() =>
+    zone()?.shift === null
+      ? eventStartOf(options.state())
+      : readerStartOf(options.state())
+  );
+  const presets = createMemo(() => presetsFor(options.state()));
+  const describeRecurrence = (config: RecurrenceConfig) =>
+    describeRecurrenceConfig(config, {
+      allDay: options.state().allDay,
+      start: readerStartOf(options.state()),
+      eventStart: eventStartOf(options.state()),
+      zone: zone(),
+      zoneName: zoneNameFor(options.state()),
+    });
   const [recurrenceChoice, setRecurrenceChoice] = createSignal(
-    recurrenceChoiceFor(
-      options.initialValues,
-      options.recurrenceTimeZone,
-      startTimeZone
-    )
+    recurrenceChoiceFor(options.initialValues)
   );
   const recurrenceOptions = createMemo<EventEditorRecurrenceOption[]>(() => {
     const values = [
@@ -603,7 +714,10 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
     ];
     if (hasUnrepresentableRule()) {
       const lines = initialValues().recurrenceLines;
-      const rule = formatRecurrenceDescription(lines);
+      const shown = zone();
+      const rule = shown
+        ? describeRecurrenceLinesInZone(lines, shown)
+        : formatRecurrenceDescription(lines);
       values.push({
         value: 'existing',
         label: rule
@@ -649,18 +763,14 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
     if (choice === 'none') return [];
     const config = recurrenceConfig();
     if (!config) return undefined;
+    const stored = recurrenceConfigToStore(config, zone());
     // What the stored rule means at the current start: a weekly rule without
     // BYDAY follows the start to another weekday.
-    const originalConfig = recurrenceConfigFor(
-      initialValues(),
-      options.recurrenceTimeZone,
-      options.state(),
-      startTimeZone
-    );
+    const originalConfig = storedConfigFor(initialValues(), options.state());
     if (
       originalConfig &&
       options.state().allDay === initialValues().allDay &&
-      recurrenceConfigsEqual(config, originalConfig)
+      recurrenceConfigsEqual(stored, originalConfig)
     ) {
       // Rebuilding an untouched rule can reorder fields, drop provider details
       // like WKST, or change UNTIL precision. Preserve it so a private reminder
@@ -668,7 +778,7 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
       return initialValues().recurrenceLines;
     }
     return buildRecurrenceLines(
-      config,
+      stored,
       options.state().allDay,
       options.recurrenceTimeZone ?? options.clockTimeZone?.()
     );
@@ -684,53 +794,51 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
       ? initial.importedPointTime
       : undefined;
   };
-  const dateRangeError = createMemo(() => {
+  const dateRangeIssue = createMemo((): DateRangeIssue | undefined => {
     const current = options.state();
     if (!current.start || !current.end) return undefined;
-    if (current.allDay) {
-      return current.end < current.start
-        ? t('calendar.endDateBeforeStart')
-        : undefined;
-    }
+    if (current.allDay)
+      return current.end < current.start ? 'end-date-before-start' : undefined;
     if (eventDateValidationError(current)) return undefined;
     const timeZone = options.clockTimeZone?.();
     const start = clockInstant(current.start, timeZone);
     const end = clockInstant(current.end, timeZone);
     // Only another zone than the device's leaves a well-formed time naming no
     // moment: one its daylight-saving change skips.
-    if (!start || !end) return t('calendar.invalidTimeZoneRange');
+    if (!start || !end) return 'skipped-zone-time';
     return end <= start && !unchangedImportedPoint()
-      ? t('calendar.endTimeBeforeStart')
+      ? 'end-time-before-start'
       : undefined;
   });
+  const dateRangeError = () => {
+    const issue = dateRangeIssue();
+    if (!issue) return undefined;
+    return match(issue)
+      .with('end-date-before-start', () => t('calendar.endDateBeforeStart'))
+      .with('end-time-before-start', () => t('calendar.endTimeBeforeStart'))
+      .with('skipped-zone-time', () => t('calendar.invalidTimeZoneRange'))
+      .exhaustive();
+  };
   const eventTime = createMemo(
     () =>
       buildEventTime(options.state(), options.clockTimeZone?.()) ??
       unchangedImportedPoint()
   );
-  const canSave = () =>
-    options.state().title.trim() !== '' &&
-    eventTime() !== undefined &&
-    customValid();
+  const canSave = () => eventTime() !== undefined && customValid();
   const replaceInitialValues = (next: EventEditorInitialValues) => {
     batch(() => {
       setInitialValues(() => next);
-      setRecurrenceChoice(
-        recurrenceChoiceFor(next, options.recurrenceTimeZone, startTimeZone)
-      );
+      setRecurrenceChoice(recurrenceChoiceFor(next));
       setCustomConfig(
-        recurrenceConfigFor(
-          next,
-          options.recurrenceTimeZone,
-          next,
-          startTimeZone
-        ) ?? defaultCustomConfig(startForRecurrence())
+        formConfigFor(next, next) ?? defaultCustomConfig(startForRecurrence())
       );
     });
   };
 
   return {
     startForRecurrence,
+    presets,
+    describeRecurrence,
     recurrenceChoice,
     recurrenceOptions,
     selectedRecurrenceOption,
@@ -740,6 +848,7 @@ export function createEventEditorState(options: CreateEventEditorStateOptions) {
     recurrenceLines,
     recurrenceConfig,
     dateRangeError,
+    dateRangeIssue,
     eventTime,
     canSave,
     replaceInitialValues,

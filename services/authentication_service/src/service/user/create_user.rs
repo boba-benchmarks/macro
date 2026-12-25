@@ -30,7 +30,7 @@ fn local_stripe_customer_id(email: &str) -> String {
 /// multiple easy-to-follow functions
 ///
 /// Returns the (user_id, Option<organization_id>)
-#[tracing::instrument(skip(db, stripe_client), err)]
+#[tracing::instrument(skip(username, email, db, stripe_client), err)]
 pub async fn create_user(
     fusionauth_user_id: &str,
     username: &str,
@@ -89,11 +89,26 @@ pub async fn create_user(
     )
     .await?;
 
-    tracing::info!(user_id, "created macro user and user profile in macrodb");
+    tracing::info!("created macro user and user profile in macrodb");
 
+    // Best-effort cleanup after `macro_user` and `"User"` have committed: a
+    // failure here must not abort onboarding and skip signup follow-ups.
     if organization_id.is_some() {
-        macro_db_client::organization::delete_organization_invitation(db.clone(), email).await?;
-        tracing::info!(organization_id=?organization_id, "deleted pending organization invitation");
+        let _ = macro_db_client::organization::delete_organization_invitation(db.clone(), email)
+            .await
+            .inspect(|_| {
+                tracing::info!(
+                    organization_id = ?organization_id,
+                    "deleted pending organization invitation"
+                );
+            })
+            .inspect_err(|e| {
+                tracing::error!(
+                    organization_id = ?organization_id,
+                    error = ?e,
+                    "unable to delete pending organization invitation after user commit"
+                );
+            });
     }
 
     Ok((user_id, organization_id))
@@ -103,7 +118,7 @@ pub async fn create_user(
 /// Note: This does not check if a user with the same email already exists.
 /// We can safely assume that this is not the case when we create a new user as the webhook is only
 /// run for new users.
-#[tracing::instrument(skip(stripe_client), err)]
+#[tracing::instrument(skip_all, err)]
 pub async fn create_stripe_user(
     email: &str,
     stripe_client: &stripe::Client,
@@ -120,7 +135,7 @@ pub async fn create_stripe_user(
     Ok(customer)
 }
 
-#[tracing::instrument(skip(db))]
+#[tracing::instrument(skip(email, db))]
 pub async fn create_user_profile(
     fusionauth_user_id: &str,
     email: &str,

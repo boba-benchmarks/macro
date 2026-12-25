@@ -12,6 +12,7 @@ import {
   on,
   onCleanup,
   Show,
+  untrack,
   useContext,
 } from 'solid-js';
 import { MobileDrawer } from './MobileDrawer';
@@ -66,6 +67,23 @@ function Root(props: {
   open: boolean;
   /** Close without applying the picks. */
   onCancel: () => void;
+  /**
+   * Receives the mounted portal root containing the sheet's overlay and content
+   * (and `undefined` once the portal unmounts), so a parent dialog treats both
+   * as part of this nested surface through the full close transition.
+   */
+  surfaceRef?: (element: HTMLElement | undefined) => void;
+  /**
+   * Move the keyboard into the search as the sheet opens (default). Pass false
+   * to keep focus on the sheet, so the keyboard rises only when the search is
+   * tapped.
+   */
+  focusSearch?: boolean;
+  /**
+   * Hand what was typed before the search mounted on to it. iOS types into a
+   * stand-in until then, so a search inside the body would lose it.
+   */
+  carryTypedText?: boolean;
   children: JSX.Element;
 }) {
   let content: HTMLElement | undefined;
@@ -96,7 +114,10 @@ function Root(props: {
         }
         returnFocus = captureTypingFocus();
         setSettled(false);
-        triggerFocusInput(search);
+        if (props.focusSearch !== false)
+          triggerFocusInput(search, undefined, {
+            carryTypedText: props.carryTypedText,
+          });
       },
       { defer: true }
     )
@@ -116,6 +137,7 @@ function Root(props: {
         // the drawer's first control (Cancel) and dropping the keyboard.
         onInitialFocus={(event) => {
           event.preventDefault();
+          if (props.focusSearch === false) content?.focus();
           // Without a slide (reduced motion) there is no transition to end.
           if (
             content &&
@@ -124,7 +146,18 @@ function Root(props: {
             settle();
         }}
       >
-        <MobileDrawer.Portal>
+        <MobileDrawer.Portal
+          ref={(element: Element) => {
+            if (!(element instanceof HTMLElement)) return;
+            // Solid's `Portal` invokes `ref` inside its own `createEffect`,
+            // whose cleanup runs when the portal container unmounts after
+            // slide-out. Untrack so the portal effect never re-runs on caller
+            // prop reads, and capture the callback before cleanup (FE-77).
+            const onSurfaceRef = untrack(() => props.surfaceRef);
+            untrack(() => onSurfaceRef?.(element));
+            onCleanup(() => onSurfaceRef?.(undefined));
+          }}
+        >
           <MobileDrawer.Overlay />
           <MobileDrawer.Content
             ref={(element: HTMLElement) => {

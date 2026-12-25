@@ -3,6 +3,10 @@ export default {
   tablist: 'Tabs',
   newTab: 'New Tab',
   closeTab: 'Close Tab',
+  renameTab: 'Rename Tab',
+  resetTabName: 'Reset Tab Name',
+  // The name field shown while renaming a title bar tab.
+  tabName: 'Tab name',
   nextTab: 'Next Tab',
   previousTab: 'Previous Tab',
   goToTab: 'Go to Tab {{number}}',
@@ -31,6 +35,7 @@ export default {
   projectSections: 'Project sections',
   'project-overview': 'Overview',
   'project-tasks': 'Tasks',
+  'project-files': 'Files',
   'project-time': 'Time',
   // A project's name in its breadcrumb and split title before it loads.
   projectFallbackName: 'Project',

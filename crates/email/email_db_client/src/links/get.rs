@@ -7,9 +7,10 @@ use doppleganger::Mirror;
 use email_types::email::db;
 use email_types::email::service::link;
 use email_types::service;
+use email_types::service::settings::AliasSignature;
 use macro_user_id::user_id::MacroUserIdStr;
 use sqlx::PgPool;
-use sqlx::types::Uuid;
+use sqlx::types::{Json, Uuid};
 
 use crate::links::types::{DbLink, DbUserProvider};
 
@@ -236,6 +237,13 @@ pub struct InboxDetails {
     /// Whether folder discovery found that the provider serves no mailbox
     /// for the account (Outlook only), so sync is waiting for one.
     pub mailbox_unavailable: bool,
+    /// Whether the inbox was disconnected and its background deletion has not
+    /// finished yet.
+    pub removing: bool,
+    /// Whether the inbox's owner is a promoted shared mailbox.
+    pub promoted_shared: bool,
+    /// Whether anyone besides the reader holds a delegation edge to the inbox.
+    pub delegated_to_others: bool,
 }
 
 struct DbInboxDetailsRow {
@@ -251,17 +259,21 @@ struct DbInboxDetailsRow {
     is_primary: bool,
     needs_reauth: bool,
     mailbox_unavailable: bool,
+    removing: bool,
     last_sync_error_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     signature_on_replies_forwards: Option<bool>,
     signature: Option<String>,
     read_receipts_enabled: Option<bool>,
+    alias_signatures: Json<Vec<AliasSignature>>,
     latest_backfill_status: Option<db::backfill::BackfillJobStatus>,
     provider_granted_scopes: Vec<String>,
     calendar_disabled: bool,
     has_calendar_data: bool,
     photo_url: Option<String>,
+    promoted_shared: bool,
+    delegated_to_others: bool,
 }
 
 /// Single-query variant of [`fetch_inboxes_for_macro_id`] that also joins each
@@ -288,6 +300,7 @@ pub async fn fetch_inbox_details_for_macro_id(
             l.is_primary as "is_primary!",
             l.needs_reauth as "needs_reauth!",
             l.mailbox_unavailable_at IS NOT NULL as "mailbox_unavailable!",
+            (l.disconnect_requested_at IS NOT NULL OR l.deleting_at IS NOT NULL) as "removing!",
             ils.mailbox_issue as "mailbox_issue?",
             ils.sender_name as "sender_name?",
             COALESCE(ils.unreadable_messages, 0) as "unreadable_messages!",
@@ -297,6 +310,20 @@ pub async fn fetch_inbox_details_for_macro_id(
             s.signature_on_replies_forwards as "signature_on_replies_forwards?",
             s.signature,
             s.read_receipts_enabled as "read_receipts_enabled?",
+            COALESCE((
+                SELECT
+                    jsonb_agg(jsonb_build_object('email_address', a.email_address, 'signature', a.signature) ORDER BY a.email_address)
+                FROM (
+                    SELECT
+                        email_address,
+                        signature
+                    FROM
+                        email_alias_signatures
+                    WHERE
+                        link_id = l.id
+                    ORDER BY
+                        email_address
+                    LIMIT $2) a), '[]'::jsonb) AS "alias_signatures!: Json<Vec<AliasSignature>>",
             CASE WHEN l.provider IN ('OUTLOOK', 'IMAP') THEN
                 CASE WHEN NOT EXISTS (
                     SELECT
@@ -353,7 +380,23 @@ pub async fn fetch_inbox_details_for_macro_id(
                 FROM
                     calendar_accounts ca
                 WHERE
-                    ca.email_link_id = l.id) AS "has_calendar_data!"
+                    ca.email_link_id = l.id) AS "has_calendar_data!",
+            EXISTS (
+                SELECT
+                    1
+                FROM
+                    promoted_shared_mailboxes p
+                WHERE
+                    p.macro_id = l.macro_id) AS "promoted_shared!",
+            EXISTS (
+                SELECT
+                    1
+                FROM
+                    macro_user_links o
+                WHERE
+                    o.link_id = l.id
+                    AND o.child_macro_id = l.macro_id
+                    AND o.primary_macro_id <> $1) AS "delegated_to_others!"
         FROM (
             SELECT
                 el.id,
@@ -369,7 +412,9 @@ pub async fn fetch_inbox_details_for_macro_id(
                 el.updated_at,
                 el.sync_generation,
                 el.grant_generation,
-                el.mailbox_unavailable_at
+                el.mailbox_unavailable_at,
+                el.disconnect_requested_at,
+                el.deleting_at
             FROM
                 email_links el
             WHERE
@@ -389,7 +434,9 @@ pub async fn fetch_inbox_details_for_macro_id(
                 el.updated_at,
                 el.sync_generation,
                 el.grant_generation,
-                el.mailbox_unavailable_at
+                el.mailbox_unavailable_at,
+                el.disconnect_requested_at,
+                el.deleting_at
             FROM
                 email_links el
                 JOIN macro_user_links mul ON el.id = mul.link_id
@@ -416,6 +463,7 @@ pub async fn fetch_inbox_details_for_macro_id(
                 l.created_at DESC
         "#,
         macro_id,
+        crate::settings::MAX_ALIAS_SIGNATURES,
     )
     .fetch_all(pool)
     .await?;
@@ -429,6 +477,7 @@ pub async fn fetch_inbox_details_for_macro_id(
                 signature_on_replies_forwards: row.signature_on_replies_forwards.unwrap_or(false),
                 signature: row.signature,
                 read_receipts_enabled: row.read_receipts_enabled.unwrap_or(true),
+                alias_signatures: row.alias_signatures.0,
             };
             let link = link::Link::try_from(DbLink {
                 id: row.id,
@@ -457,6 +506,9 @@ pub async fn fetch_inbox_details_for_macro_id(
                 calendar_disabled: row.calendar_disabled,
                 has_calendar_data: row.has_calendar_data,
                 mailbox_unavailable: row.mailbox_unavailable,
+                removing: row.removing,
+                promoted_shared: row.promoted_shared,
+                delegated_to_others: row.delegated_to_others,
             })
         })
         .collect()

@@ -478,7 +478,7 @@ pub struct MessageThread {
 }
 
 /// Who hears about a posted message. A caller may choose it for its own
-/// channel message, since every choice only narrows who is notified.
+/// message or comment, since every choice only narrows who is notified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -523,6 +523,8 @@ pub enum MessageAttribution {
     AccountManager {
         /// The agent account holding the credential.
         manager_user_id: String,
+        /// The grant that issued the credential, stored with the message.
+        grant_id: Uuid,
     },
     /// Autonomous webhook delivery has no invoking user.
     Unprompted,
@@ -549,7 +551,8 @@ pub struct PostMessage {
     pub attribution: MessageAttribution,
     /// Who hears about this post. `Silent` still delivers and shows the
     /// message, but sends no notification of any kind, mentions included.
-    /// Channel messages only; other parents accept only `Default`.
+    /// A mention in a silent comment on a link-shared document still grants
+    /// the mentioned person that link access, as any comment's mention does.
     #[serde(default)]
     pub notification_policy: PostMessageNotificationPolicy,
     /// Client-minted UUIDv7 for the new message, so an optimistic message

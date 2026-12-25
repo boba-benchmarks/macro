@@ -176,6 +176,12 @@ pub trait InboxSyncQueue: ThreadReindexQueue {
         &self,
         message: InboxSyncPubsubMessage,
     ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+    /// Ask for CRM populations of the mailbox's correspondents.
+    fn request_crm_population(
+        &self,
+        link_id: Uuid,
+        contacts: Vec<email_types::service::backfill::PopulateCrmContactPayload>,
+    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
 }
 
 /// The frontend refresh corresponding to a committed provider update.
@@ -187,6 +193,9 @@ pub enum InboxSyncRefresh {
     UpsertMessage(Uuid),
     /// A message's labels changed.
     UpdateLabels(Uuid),
+    /// The mailbox's label catalog changed: a label was added, renamed or
+    /// removed.
+    LabelCatalog(Uuid),
 }
 
 /// Best-effort frontend refresh using the host's existing gateway.

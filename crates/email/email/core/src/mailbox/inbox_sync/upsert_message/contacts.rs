@@ -1,13 +1,14 @@
 use super::*;
-use email_types::service::backfill::{
-    BackfillOperation, BackfillPubsubMessage, LinkScopedPayload, PopulateCrmContactPayload,
-};
+use email_types::service::backfill::PopulateCrmContactPayload;
 pub type CrmContactRecipient = (
     String,
     Option<String>,
     chrono::DateTime<chrono::Utc>,
     chrono::DateTime<chrono::Utc>,
 );
+/// Connects the owner to the people on a message: its recipients when sent,
+/// its sender when received. Mail in spam or trash at the time it is synced
+/// connects nobody, and connections are never removed afterwards.
 #[tracing::instrument(skip(ctx, link, recipient_emails, sender_email))]
 pub(super) async fn handle_contacts_sync<L, R, G, Q, E>(
     ctx: &InboxSyncService<L, R, G, Q, E>,
@@ -15,6 +16,7 @@ pub(super) async fn handle_contacts_sync<L, R, G, Q, E>(
     recipient_emails: &[String],
     sender_email: Option<&str>,
     is_sent: bool,
+    is_spam_or_trash: bool,
 ) -> result::Result<(), ProcessingError>
 where
     L: GmailOpsLinks,
@@ -23,7 +25,7 @@ where
     Q: InboxSyncQueue,
     E: MacroEventBroker + InboxSyncRefresher + InboxSyncImportEffects,
 {
-    if !ctx.features.contacts_sync {
+    if !ctx.features.contacts_sync || is_spam_or_trash {
         return Ok(());
     }
 
@@ -72,7 +74,23 @@ pub fn build_contact_connections<'a>(
         .collect()
 }
 
-pub(super) async fn enqueue_populate_crm_contacts<L, R, G, Q, E>(
+/// Distinct, non-generic recipient identities in first-seen order, as written
+/// and lowercased (the owner's own addresses and `+` subaddresses included),
+/// skipping malformed addresses without logging their values.
+pub fn sent_recipient_contacts<'a>(
+    owner: &MacroUserIdStr<'static>,
+    link_id: Uuid,
+    emails: impl IntoIterator<Item = &'a str>,
+) -> Vec<MacroUserIdStr<'static>> {
+    let deduped = email_utils::dedupe_emails(emails.into_iter().map(str::to_owned).collect());
+    let filtered = deduped
+        .iter()
+        .filter(|email| !email_utils::is_generic_email(email))
+        .map(String::as_str);
+    build_contact_connections(owner, link_id, filtered)
+}
+
+pub(super) async fn request_crm_populations<L, R, G, Q, E>(
     ctx: &InboxSyncService<L, R, G, Q, E>,
     link_id: Uuid,
     self_email: &str,
@@ -86,28 +104,34 @@ where
     Q: InboxSyncQueue,
     E: MacroEventBroker + InboxSyncRefresher + InboxSyncImportEffects,
 {
-    enqueue_crm_contacts(link_id, self_email, contacts, is_sent, |message| async {
-        ctx.queue
-            .enqueue_backfill(message)
-            .await
-            .map_err(ConnectionSourceError::into_original)
-    })
-    .await
+    let requests = crm_contact_requests(self_email, contacts, is_sent, true);
+    if requests.is_empty() {
+        return Ok(());
+    }
+    ctx.queue
+        .request_crm_population(link_id, requests)
+        .await
+        .map_err(|e| {
+            ProcessingError::Retryable(DetailedError {
+                reason: FailureReason::SqsEnqueueFailed,
+                source: e
+                    .into_original()
+                    .context("Failed to request CRM contact populations"),
+            })
+        })
 }
 
-/// Normalize and publish distinct, non-self CRM contacts in input order.
-pub async fn enqueue_crm_contacts<F, Fut>(
-    link_id: Uuid,
+/// Normalized, distinct, non-self CRM population requests, in input order.
+/// `live_mail` is false only for the legacy history seed, which must not adopt
+/// consent initialized after it was queued.
+pub fn crm_contact_requests(
     self_email: &str,
     contacts: impl IntoIterator<Item = CrmContactRecipient>,
     is_sent: bool,
-    mut enqueue: F,
-) -> Result<(), ProcessingError>
-where
-    F: FnMut(BackfillPubsubMessage) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
+    live_mail: bool,
+) -> Vec<PopulateCrmContactPayload> {
     let mut seen: HashSet<String> = HashSet::new();
+    let mut requests = Vec::new();
     for (raw_email, contact_name, first_at, last_at) in contacts {
         let contact_email = raw_email.trim().to_ascii_lowercase();
         let Some((local, domain)) = contact_email.split_once('@') else {
@@ -120,27 +144,14 @@ where
             continue;
         }
 
-        let ps_message = BackfillPubsubMessage {
-            backfill_operation: BackfillOperation::PopulateCrmContact(LinkScopedPayload {
-                link_id,
-                payload: PopulateCrmContactPayload {
-                    live_mail: true,
-                    contact_email,
-                    contact_name,
-                    first_at,
-                    last_at,
-                    is_sent,
-                },
-            }),
-        };
-
-        enqueue(ps_message).await.map_err(|e| {
-            ProcessingError::Retryable(DetailedError {
-                reason: FailureReason::SqsEnqueueFailed,
-                source: e.context("Failed to enqueue PopulateCrmContact message"),
-            })
-        })?;
+        requests.push(PopulateCrmContactPayload {
+            live_mail,
+            contact_email,
+            contact_name,
+            first_at,
+            last_at,
+            is_sent,
+        });
     }
-
-    Ok(())
+    requests
 }

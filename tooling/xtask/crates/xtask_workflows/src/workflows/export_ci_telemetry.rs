@@ -36,6 +36,7 @@ const OBSERVED_WORKFLOWS: &[&str] = &[
     "Deploy CLA Worker",
     "Deploy FusionAuth Instance",
     "Deploy Lexical Service",
+    "Deploy Monitoring",
     "Deploy Observability",
     "Deploy Production Release",
     "Deploy Service (Generic)",
@@ -92,6 +93,7 @@ const UNOBSERVED_PR_WORKFLOWS: &[&str] = &[
     "CI Gate Reminder",
     "CLA",
     "Cleanup Preview",
+    "Dependabot Auto-Merge",
     "PR Privacy Check",
     "Pull Request",
 ];

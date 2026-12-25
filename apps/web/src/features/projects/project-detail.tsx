@@ -1,7 +1,6 @@
 import { MobileDiscussion } from '@app/components/discussion/mobile-discussion';
 import { useTouchTopBarsFloat } from '@app/components/view-shell';
 import { useBlockEntityCommands } from '@app/features/next-soup/actions';
-import type { ComposeTaskProps } from '@app/features/task-composer/core/types';
 import { useFeatureFlag } from '@app/lib/analytics/posthog';
 import { t } from '@app/lib/i18n';
 import { useNavigate, useSplitRouter } from '@app/lib/split-router';
@@ -15,7 +14,10 @@ import {
   useSplitPanelOrThrow,
 } from '@components/app/split-layout/layoutUtils';
 import { leaveDeletedProject } from '@components/app/split-layout/project-back-navigation';
-import { enableTimeTracking } from '@core/constant/featureFlags';
+import {
+  enableProjectFolders,
+  enableTimeTracking,
+} from '@core/constant/featureFlags';
 import { createOpenTracker } from '@core/internal/open-tracker';
 import { isMobile } from '@core/mobile/isMobile';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
@@ -57,6 +59,7 @@ import {
 import { ProjectDiscussion } from './project-collaboration';
 import { ProjectDescription } from './project-description';
 import { useProjectShareModal } from './project-share';
+import { openProjectTaskComposer } from './project-task-composer';
 import { ProjectUnavailable } from './project-unavailable';
 import { Projects } from './projects';
 import { MobileProjectDetailHeader } from './views/mobile/project-detail-header';
@@ -77,7 +80,7 @@ export type ProjectDetailHeaderProps = {
 
 type ProjectDetailProps = {
   route: ProjectRoute;
-  navigationRequest?: number;
+  navigationRequest?: number | string;
   breadcrumb?: ProjectBreadcrumbProps;
   onDelete?(): void;
   onSectionChange?(section: ProjectSection): void;
@@ -134,12 +137,17 @@ function ProjectDetailHost(props: ProjectDetailProps) {
     mounted = false;
   });
   const timeFlag = useFeatureFlag(enableTimeTracking);
+  const projectFoldersFlag = useFeatureFlag(enableProjectFolders);
   // The project whose mounted description has laid out, so its discussion
   // scrolls to a linked message only once the text above it stops moving.
   const [descriptionSettled, setDescriptionSettled] = createSignal<string>();
-  const sections = () => projectSections(timeFlag().enabled);
+  const sections = () =>
+    projectSections(
+      timeFlag().enabled,
+      !projectFoldersFlag().loading && projectFoldersFlag().enabled
+    );
   const shownSection = () =>
-    shownProjectSection(props.route.section, timeFlag());
+    shownProjectSection(props.route.section, timeFlag(), projectFoldersFlag());
   const openTask = useOpenProjectTask({
     projectId: () => props.route.id,
     section: shownSection,
@@ -155,24 +163,13 @@ function ProjectDetailHost(props: ProjectDetailProps) {
       'project-detail'
     );
   };
-  const createTask = (options?: TaskCreateOptions) => {
-    const projectId = props.route.id;
-    layout.popoverSplit({
-      type: 'component',
-      id: 'task-compose',
-      params: {
-        createTask: (
-          ...args: Parameters<NonNullable<ComposeTaskProps['createTask']>>
-        ) => commands.createTask(projectId, ...args),
-        initialProjectId: projectId,
-        initialDueDate: options?.dueDate,
-        composerContext: options?.composerContext,
-        onSuccess: () => {
-          if (!isMobile()) section('tasks');
-        },
+  const createTask = (options?: TaskCreateOptions) =>
+    openProjectTaskComposer(layout, commands, props.route.id, {
+      ...options,
+      onSuccess: () => {
+        if (!isMobile()) section('tasks');
       },
     });
-  };
   const openProjects = () =>
     navigate(
       { route: tasksProjectsRoute, params: { projectsTab: 'projects' } },

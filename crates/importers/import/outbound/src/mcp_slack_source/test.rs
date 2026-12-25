@@ -4,7 +4,7 @@ use import_core::models::SlackConversationKind;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Mutex;
-use {connectors_outbound::fake::FakeConnection, connectors_outbound::fake::FakeConnectors};
+use {integration_catalog::fake::FakeConnection, integration_catalog::fake::FakeConnectors};
 
 fn user() -> MacroUserIdStr<'static> {
     MacroUserIdStr::parse_from_str("macro|import@example.com").unwrap()
@@ -568,7 +568,7 @@ fn rate_limit_status_requires_a_standalone_token() {
 
 async fn open(fake: FakeConnectors) -> Result<McpSlackSession, SlackSourceError> {
     McpSlackSource::new(Arc::new(fake.build()))
-        .open(&user())
+        .open(&user(), "job")
         .await
 }
 
@@ -637,14 +637,4 @@ async fn the_counted_slack_connection_opens_with_its_channel_tools() {
         .await,
         Err(SlackSourceError::ToolsUnavailable(_))
     ));
-
-    // A user on Macro Connect reads Slack through Connect.
-    let flagged = FakeConnectors::new()
-        .with_connect_app("slack", true)
-        .with_macro_connect_enabled(&user())
-        .with_connection(
-            &user(),
-            FakeConnection::app("slack").with_tools(&["slack-list-channels"]),
-        );
-    assert!(open(flagged).await.is_ok());
 }

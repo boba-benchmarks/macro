@@ -1,9 +1,9 @@
+import { EntityDetail } from '@app/components/entity-detail/EntityDetail';
+import { EntityDetailFrame } from '@app/components/entity-detail/EntityDetailFrame';
 import {
-  EntityDetail,
   entityDetailBlockType,
   entityDetailOpensMarkdown,
-} from '@app/components/entity-detail/EntityDetail';
-import { EntityDetailFrame } from '@app/components/entity-detail/EntityDetailFrame';
+} from '@app/components/entity-detail/entity-detail-block-type';
 import type { EntityDetailTarget } from '@app/components/entity-detail/entity-detail-target';
 import { ViewBreadcrumbs, ViewShell } from '@app/components/view-shell';
 import { FileDetailBreadcrumbItem } from '@app/features/drive-view/views/FileDetailBreadcrumbItem';
@@ -11,7 +11,7 @@ import { MarkdownDetail } from '@app/features/drive-view/views/MarkdownDetail';
 import { MarkdownDetailBreadcrumbItem } from '@block-md/component/MarkdownDetailBreadcrumbItem';
 import { SidePanel } from '@components/app/side-panel';
 import { useSplitPanelOrThrow } from '@components/app/split-layout/layoutUtils';
-import { EntityIcon } from '@core/component/EntityIcon';
+import { CrmRecordIcon } from '@core/component/CrmRecordIcon';
 import { ShareTrigger } from '@core/component/TopBar/ShareButton';
 import { useDocumentShareModal } from '@core/component/TopBar/shareModal';
 import { Skeleton } from '@ui/components/Skeleton';
@@ -111,7 +111,8 @@ export function CrmItemDetail(props: { sourceName: string }) {
                   onClick={crumb.onSelect}
                   tooltip={name()}
                 >
-                  <EntityIcon
+                  <CrmRecordIcon
+                    recordId={record.id}
                     targetType={
                       record.type === 'company' ? 'crm_company' : 'contact'
                     }

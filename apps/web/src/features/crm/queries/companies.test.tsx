@@ -1,11 +1,13 @@
+import { ThrownResultError } from '@core/util/result';
 import { cleanup, render } from '@solidjs/testing-library';
 import {
   QueryClient,
   QueryClientProvider,
   QueryObserver,
 } from '@tanstack/solid-query';
-import { ok } from 'neverthrow';
+import { err, ok } from 'neverthrow';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { CompanyDomainTakenError } from '../core/company';
 import type { CrmCreateDependencies } from './dependencies';
 
 const track = vi.hoisted(() => vi.fn());
@@ -35,24 +37,21 @@ import {
   useCreateContactMutation,
   useEditCompanyDomainMutation,
   useSetCompanyNameMutation,
-  useSetEmailSyncMutation,
 } from './companies';
 import { crmKeys } from './keys';
 
-const storage = {
-  setEmailSync: vi.fn(),
-};
+const storage = { getCompanyByDomain: vi.fn() };
 let client: QueryClient;
 
 beforeEach(() => {
   track.mockReset();
+  storage.getCompanyByDomain.mockReset();
   refreshGraphqlLists.mockClear();
   creates.company.mockReset();
   creates.contact.mockReset();
   cacheHost.mockReset();
   edits.rename.mockReset();
   edits.domain.mockReset();
-  storage.setEmailSync.mockReset();
   client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
 });
 afterEach(() => {
@@ -71,7 +70,6 @@ function mount() {
     contact: ReturnType<typeof useCreateContactMutation>;
     rename: ReturnType<typeof useSetCompanyNameMutation>;
     domain: ReturnType<typeof useEditCompanyDomainMutation>;
-    emailSync: ReturnType<typeof useSetEmailSyncMutation>;
   };
   function Probe() {
     mutations = {
@@ -79,7 +77,6 @@ function mount() {
       contact: useCreateContactMutation(deps),
       rename: useSetCompanyNameMutation(deps),
       domain: useEditCompanyDomainMutation(deps),
-      emailSync: useSetEmailSyncMutation(deps),
     };
     return null;
   }
@@ -125,10 +122,6 @@ const NO_CRM_FILTERS = { crmCompanyFilter: EXCLUDED };
 const NO_CRM = list(NO_CRM_FILTERS);
 const COMPANIES = list({ crmCompanyFilter: OTHER });
 const CONTACTS = list({ crmCompanyFilter: EXCLUDED, crmContactFilter: OTHER });
-const mail = (emailFilter: object) => list({ ...NO_CRM_FILTERS, emailFilter });
-const sentFrom = (domain: string) => ({
-  tree: { literal: { sender: { domain } } },
-});
 
 it('reads GraphQL lists that can show companies again after a create', async () => {
   creates.company.mockResolvedValue(confirmed('company-1'));
@@ -322,33 +315,47 @@ it.each(['add', 'remove'] as const)(
   }
 );
 
-it('reads the company and CRM email lists again after an email sync change', async () => {
-  storage.setEmailSync.mockResolvedValue(ok({}));
-  client.setQueryData(crmKeys.company('company-1').queryKey, {
-    id: 'company-1',
-    domains: [{ domain: 'acme.com' }],
-  });
-  const mutations = mount();
+it.each([
+  ['add', false],
+  ['remove', false],
+  ['add', true],
+  ['remove', true],
+] as const)(
+  'refreshes blocked status after domain %s (replayed: %s)',
+  async (change, replayed) => {
+    const key = crmKeys.company('company-1').queryKey;
+    const before = {
+      id: 'company-1',
+      name: 'Acme',
+      domains: [],
+      emailBlocked: change === 'remove',
+    };
+    const after = { ...before, emailBlocked: change === 'add' };
+    client.setQueryData(key, before);
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: async () => after,
+      staleTime: Infinity,
+    });
+    const stop = observer.subscribe(() => undefined);
+    edits.domain.mockResolvedValue({
+      ...confirmed('company-1'),
+      payload: replayed ? undefined : { companyId: 'company-1', domains: [] },
+      cacheRevalidates: replayed,
+    });
 
-  await mutations.emailSync.mutateAsync({
-    companyId: 'company-1',
-    emailSync: false,
-  });
-
-  const where = refreshedLists();
-  expect(where(COMPANIES)).toBe(true);
-  expect(where(mail({ crmScope: { domains: ['acme.com'] } }))).toBe(true);
-  expect(where(mail(sentFrom('acme.com')))).toBe(true);
-  // A contact's email list and CRM activity show the company's mail too.
-  expect(where(mail({ crmScope: { addresses: ['person@example.com'] } }))).toBe(
-    true
-  );
-  expect(
-    where(list({ ...NO_CRM_FILTERS, crmAssociation: { activity: true } }))
-  ).toBe(true);
-  expect(where(mail(sentFrom('other.com')))).toBe(false);
-  expect(where(NO_CRM)).toBe(false);
-});
+    try {
+      await mount().domain.mutateAsync({
+        companyId: 'company-1',
+        domain: 'mail.example.com',
+        change,
+      });
+      expect(client.getQueryData(key)).toEqual(after);
+    } finally {
+      stop();
+    }
+  }
+);
 
 it('reports nothing when creation fails', async () => {
   creates.company.mockRejectedValue(new Error('Taken'));
@@ -367,6 +374,79 @@ it('reports nothing when creation fails', async () => {
   ).rejects.toBeDefined();
 
   expect(track).not.toHaveBeenCalled();
+});
+
+const domainTaken = () =>
+  new ThrownResultError([
+    { code: 'CONFLICT', message: 'a crm company already exists' },
+  ]);
+
+async function refusal(promise: Promise<unknown>) {
+  return promise.then(
+    () => undefined,
+    (error: unknown) => error
+  );
+}
+
+it('names the company that already has a new company’s domain when the person can see it', async () => {
+  creates.company.mockRejectedValue(domainTaken());
+  storage.getCompanyByDomain.mockResolvedValue(
+    ok({ company: { id: 'globex', name: 'Globex' } })
+  );
+  const mutations = mount();
+
+  const error = await refusal(
+    mutations.company.mutateAsync({ name: 'Globex 2', domain: 'globex.com' })
+  );
+
+  expect(error).toBeInstanceOf(CompanyDomainTakenError);
+  expect(error).toMatchObject({ holder: 'Globex' });
+  expect(storage.getCompanyByDomain).toHaveBeenCalledWith({
+    domain: 'globex.com',
+  });
+});
+
+it('names no company when the one with the domain is hidden from the person', async () => {
+  creates.company.mockRejectedValue(domainTaken());
+  storage.getCompanyByDomain.mockResolvedValue(ok({ company: null }));
+  const mutations = mount();
+
+  const error = await refusal(
+    mutations.company.mutateAsync({ name: 'Globex', domain: 'globex.com' })
+  );
+
+  expect(error).toBeInstanceOf(CompanyDomainTakenError);
+  expect(error).toMatchObject({ holder: undefined });
+});
+
+it('looks up no holder for a refusal that is not about a taken domain', async () => {
+  const forbidden = new ThrownResultError([
+    { code: 'FORBIDDEN', message: 'crm disabled' },
+  ]);
+  creates.company.mockRejectedValueOnce(forbidden);
+  creates.company.mockRejectedValueOnce(domainTaken());
+  const mutations = mount();
+
+  await expect(
+    mutations.company.mutateAsync({ name: 'Globex', domain: 'globex.com' })
+  ).rejects.toBe(forbidden);
+  await expect(
+    mutations.company.mutateAsync({ name: 'Globex' })
+  ).rejects.toBeInstanceOf(ThrownResultError);
+  expect(storage.getCompanyByDomain).not.toHaveBeenCalled();
+});
+
+it('keeps the server’s refusal when the domain’s company cannot be looked up', async () => {
+  const taken = domainTaken();
+  creates.company.mockRejectedValue(taken);
+  storage.getCompanyByDomain.mockResolvedValue(
+    err([{ code: 'NETWORK_ERROR', message: 'offline' }])
+  );
+  const mutations = mount();
+
+  await expect(
+    mutations.company.mutateAsync({ name: 'Globex', domain: 'globex.com' })
+  ).rejects.toBe(taken);
 });
 
 it("refreshes the details of the renamed company's contacts only", async () => {

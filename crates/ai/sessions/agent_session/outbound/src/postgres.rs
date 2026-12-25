@@ -18,11 +18,13 @@ mod recovery;
 mod session_task;
 mod sharing;
 mod source;
+mod subagent_runs;
 mod turn_state;
 mod working_branch;
 
 use crate::connection_gateway_realtime::SessionAudience;
 use agent_client_protocol::schema::v1::SessionId;
+use agent_session_core::agent_defaults::{AgentDefault, AgentDefaults};
 use agent_session_core::coding_preferences::CodingPreferences;
 use agent_session_core::error::{AgentSessionError, Result};
 use agent_session_core::model::{
@@ -334,6 +336,8 @@ struct AgentSessionRow {
     archived_at: Option<DateTime<Utc>>,
     owner_id: String,
     thread_id: Option<Uuid>,
+    /// `None` while the thread waits in the CRM Trash with a deleted record:
+    /// a parked parent type is no `MessageParent`.
     thread_parent: Option<Json<MessageParent>>,
     originating_message_id: Option<Uuid>,
     bot_id: Uuid,
@@ -362,6 +366,7 @@ struct AgentSessionRow {
     created_at: DateTime<Utc>,
     modified_at: DateTime<Utc>,
     runtime_credential_stale: bool,
+    parent_session_id: Option<Uuid>,
 }
 
 impl TryFrom<AgentSessionRow> for AgentSession {
@@ -429,6 +434,7 @@ impl TryFrom<AgentSessionRow> for AgentSession {
                 }),
             status,
             runtime_credential_stale: row.runtime_credential_stale,
+            parent_session_id: row.parent_session_id.map(AgentSessionId::new_from_uuid),
             created_at: row.created_at,
             modified_at: row.modified_at,
         })
@@ -506,16 +512,17 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 harness, repo_url, workspace, sandbox_size, instructions,
                 acp_session_id, status, status_event_name, egress_token_hash,
                 mcp_scope, mcp_servers, repo_branch, for_warming, source, visibility, source_id,
-                billing
+                billing, parent_session_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
             RETURNING
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, created_at, modified_at, runtime_credential_stale,
+                status_event_name, created_at, modified_at, runtime_credential_stale, parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -548,6 +555,7 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
             <&str>::from(visibility),
             source_id,
             <&str>::from(billing),
+            purpose.parent_session().map(|parent| parent.as_uuid()),
         )
         .fetch_one(&mut *transaction)
         .await
@@ -692,9 +700,10 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale,
+                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale, agent_session.parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -753,7 +762,8 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                       AND ea.source_id IN (SELECT source_id FROM viewer_source_ids)
                 ) AS "has_access!",
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = s.thread_id)
+                 FROM comms_messages WHERE id = s.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>"
             FROM agent_session s
             WHERE s.id = ANY($1)
@@ -802,9 +812,10 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale,
+                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale, agent_session.parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -846,9 +857,10 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale,
+                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale, agent_session.parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -883,9 +895,10 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale,
+                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale, agent_session.parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -922,9 +935,10 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
                 id, name, archived_by::TEXT AS "archived_by?", archived_at, owner_id, thread_id, originating_message_id, bot_id,
                 model, harness, repo_url, repo_branch, pull_request_url, task_id, source, visibility, workspace, sandbox_size, instructions,
                 mcp_scope, mcp_servers, acp_session_id, status,
-                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale,
+                status_event_name, agent_session.created_at, modified_at, runtime_credential_stale, agent_session.parent_session_id,
                 (SELECT jsonb_build_object('type', parent_entity_type, 'id', parent_entity_id)
-                 FROM comms_messages WHERE id = agent_session.thread_id)
+                 FROM comms_messages WHERE id = agent_session.thread_id
+                   AND parent_entity_type NOT IN ('crm_company_removed', 'crm_contact_removed'))
                     AS "thread_parent?: Json<MessageParent>",
                 (SELECT to_jsonb(origin_row) FROM agent_session_source origin_row
                  WHERE origin_row.id = agent_session.source_id)
@@ -1466,6 +1480,68 @@ impl<B: BotFacts + 'static> AgentSessionRepo for PgAgentSessionRepo<B> {
         .execute(&self.pool)
         .await
         .context("failed to persist user coding preferences")?;
+        Ok(())
+    }
+
+    async fn user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+    ) -> Result<AgentDefaults> {
+        let row = sqlx::query!(
+            r#"
+            SELECT chat_agent_id, chat_model, code_agent_id, code_model
+            FROM user_agent_defaults
+            WHERE user_id = $1
+            "#,
+            user_id.as_ref(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read user agent defaults")?;
+        let Some(row) = row else {
+            return Ok(AgentDefaults::default());
+        };
+        let default = |agent_id: Option<String>, model: Option<String>| {
+            agent_id.map(|agent_id| AgentDefault { agent_id, model })
+        };
+        Ok(AgentDefaults {
+            chat: default(row.chat_agent_id, row.chat_model),
+            code: default(row.code_agent_id, row.code_model),
+        })
+    }
+
+    async fn set_user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+        defaults: AgentDefaults,
+    ) -> Result<()> {
+        let (chat_agent_id, chat_model) = defaults.chat.map_or((None, None), |default| {
+            (Some(default.agent_id), default.model)
+        });
+        let (code_agent_id, code_model) = defaults.code.map_or((None, None), |default| {
+            (Some(default.agent_id), default.model)
+        });
+        sqlx::query!(
+            r#"
+            INSERT INTO user_agent_defaults
+                (user_id, chat_agent_id, chat_model, code_agent_id, code_model, modified_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET chat_agent_id = EXCLUDED.chat_agent_id,
+                chat_model = EXCLUDED.chat_model,
+                code_agent_id = EXCLUDED.code_agent_id,
+                code_model = EXCLUDED.code_model,
+                modified_at = NOW()
+            "#,
+            user_id.as_ref(),
+            chat_agent_id,
+            chat_model,
+            code_agent_id,
+            code_model,
+        )
+        .execute(&self.pool)
+        .await
+        .context("failed to persist user agent defaults")?;
         Ok(())
     }
 

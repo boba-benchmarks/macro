@@ -92,7 +92,8 @@ pub struct CatalogEntry {
     pub entity_types: &'static [&'static str],
     /// The rule classes that can admit a subscriber.
     pub audience: &'static [AudienceClass],
-    /// Rollout stage: `preview` events need the `public-event-stream` flag.
+    /// Rollout stage: `preview` events may still change shape; both stages
+    /// reach every subscriber.
     #[schema(value_type = String)]
     pub stage: Stage,
 }
@@ -139,6 +140,15 @@ macro_rules! public_event_registry {
             )*
         ];
 
+        /// Each union family's broker topic and the public events registered
+        /// under it, in declaration order. Families can share a topic.
+        pub const FAMILY_TOPICS: &[(&str, &[&str])] = &[
+            $( (
+                <<$topic as macro_event_broker_core::TopicEvent>::Topic as macro_event_topics::Topic>::TOPIC_STR,
+                &[$($name),+],
+            ), )+
+        ];
+
         /// Any public event deliverable by webhook or stream, as its payload
         /// (`event_type` and `metadata`); delivered inside the broker
         /// envelope. Endpoint validation additionally sends a
@@ -172,6 +182,15 @@ macro_rules! public_event_registry {
             }
         }
     };
+}
+
+/// The public events registered for the union families on `topic`; none for
+/// a topic outside the union.
+pub fn topic_events(topic: &str) -> impl Iterator<Item = &'static str> + '_ {
+    FAMILY_TOPICS
+        .iter()
+        .filter(move |(family_topic, _)| *family_topic == topic)
+        .flat_map(|(_, names)| names.iter().copied())
 }
 
 public_event_registry! {
@@ -418,17 +437,12 @@ pub fn is_public_event(name: &str) -> bool {
     entry(name).is_some()
 }
 
-/// The catalog entries a stream held by `principal` can receive: preview
-/// entries only with the flag, account-holder families only for the account
-/// holder, and no purely personal events for a bot its acting user does not
-/// own.
-pub fn visible_to(
-    principal: &crate::models::StreamPrincipal,
-    preview: bool,
-) -> Vec<&'static CatalogEntry> {
+/// The catalog entries a stream held by `principal` can receive:
+/// account-holder families only for the account holder, and no purely
+/// personal events for a bot its acting user does not own.
+pub fn visible_to(principal: &crate::models::StreamPrincipal) -> Vec<&'static CatalogEntry> {
     CATALOG
         .iter()
-        .filter(|entry| preview || entry.stage == Stage::Stable)
         .filter(|entry| {
             principal.kind.is_account_holder()
                 || !crate::filters::family(entry.name)

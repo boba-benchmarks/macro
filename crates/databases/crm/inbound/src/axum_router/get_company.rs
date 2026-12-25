@@ -61,13 +61,25 @@ pub struct CrmCompanyResponse {
     pub name: Option<String>,
     /// Display description from the primary domain's directory entry.
     pub description: Option<String>,
+    /// Effective company logo URL.
+    pub icon_url: Option<String>,
+    /// Custom static image id, absent for an automatic logo.
+    pub custom_logo_file_id: Option<Uuid>,
     /// Whether email sync is enabled for this company.
     pub email_sync: bool,
+    /// Whether a team domain exclusion or legacy company veto blocks its mail.
+    #[schema(required = false)]
+    pub email_blocked: bool,
     /// Whether the company is hidden from CRM listings for the
     /// requesting team. Non-admin viewers never see `hidden = true`
     /// rows (the endpoint 404s for them); admin/owner callers see
     /// hidden companies so they can render the right toggle state.
     pub hidden: bool,
+    /// Whether the company is private: only its owner, the caller, reads
+    /// it. Older servers omit it; clients then treat the company as the
+    /// team's.
+    #[schema(required = false)]
+    pub private: bool,
     /// Earliest known interaction with this company.
     pub created_at: DateTime<Utc>,
     /// Most recent known interaction with this company.
@@ -87,15 +99,23 @@ impl From<CrmCompanyWithContacts> for CrmCompanyResponse {
             company,
             name,
             description,
+            icon_url,
+            custom_logo_file_id,
             contacts,
+            email_blocked,
+            private,
         } = record;
         Self {
             id: company.id,
             team_id: company.team_id,
             name,
             description,
+            icon_url,
+            custom_logo_file_id,
             email_sync: company.email_sync,
+            email_blocked,
             hidden: company.hidden,
+            private,
             created_at: company.created_at,
             updated_at: company.updated_at,
             domains: company.domains.into_iter().map(Into::into).collect(),

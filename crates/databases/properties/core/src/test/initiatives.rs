@@ -143,6 +143,10 @@ async fn task_status_still_accepts_review_and_canceled() {
                 *property_id == SystemPropertyKey::STATUS_UUID && options == [status.uuid()]
             })
             .return_once(|_, _| Box::pin(async { Ok(1) }));
+        repo.expect_task_catalog_status_option()
+            .returning(|_, option| {
+                Box::pin(async move { Ok(super::stored_status_option(option)) })
+            });
         repo.expect_upsert_entity_property()
             .withf(move |_, kind, _, value| {
                 *kind == EntityType::Task
@@ -179,6 +183,16 @@ async fn assignees_share_the_initiative_and_allow_assigning_the_owner() {
     let mut repo = MockPropertiesRepo::new();
     repo.expect_get_property_definition()
         .return_once(|_| Box::pin(async { Ok(Some(assignees_definition())) }));
+    // The agent was assigned before, so this write adds only people.
+    repo.expect_get_entity_property_value()
+        .return_once(|_, _, _| {
+            Box::pin(async {
+                Ok(Some(PropertyValue::EntityRef(vec![EntityReference::new(
+                    bot_id::CODEX_BOT_ID.into_storage_id().as_ref(),
+                    EntityType::User,
+                )])))
+            })
+        });
     repo.expect_upsert_entity_property()
         .return_once(move |id, kind, property_id, value| {
             assert_eq!(kind, EntityType::Initiative);

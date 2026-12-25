@@ -145,7 +145,10 @@ vi.mock(
             <button type="button" onClick={composer.submit}>
               Save
             </button>
-            <button type="button" onClick={() => composer.when.open('when')}>
+            <button
+              type="button"
+              onClick={() => composer.when.open('start-date')}
+            >
               Open the date picker
             </button>
             <button type="button" onClick={() => composer.when.close()}>
@@ -181,9 +184,9 @@ afterEach(() => {
   mocks.save.mockClear();
 });
 
-it('defaults a new event to a Macro call', () => {
+it('leaves a new event without a call on first use', () => {
   render(() => <EventComposerSplit />);
-  expect(screen.getByLabelText('Conference').textContent).toBe('macro');
+  expect(screen.getByLabelText('Conference').textContent).toBe('none');
 });
 
 const GUEST_COPY = {

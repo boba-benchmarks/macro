@@ -1,4 +1,6 @@
 import { TextField as KobalteTextField } from '@kobalte/core/text-field';
+import { mergeRefs } from '@solid-primitives/refs';
+import { createResizeObserver } from '@solid-primitives/resize-observer';
 import type { ComponentProps, ValidComponent } from 'solid-js';
 import { For, Match, Switch, splitProps } from 'solid-js';
 import { cn } from '../utils/classname';
@@ -56,23 +58,42 @@ function TextFieldTextArea<T extends ValidComponent = 'textarea'>(
   const [local, rest] = splitProps(props as TextFieldTextAreaProps, [
     'class',
     'variant',
+    'ref',
   ]);
+  // Kobalte sizes an auto-resizing textarea only when its value changes, so
+  // one measured before its container had a width stays too tall. Where
+  // there is nothing to observe with (a DOM test), it keeps Kobalte's sizing.
+  let textarea: HTMLTextAreaElement | undefined;
+  let measuredWidth = 0;
+  if (typeof ResizeObserver !== 'undefined')
+    createResizeObserver(
+      () => (rest.autoResize ? textarea : undefined),
+      ({ width }) => {
+        if (!textarea || width === measuredWidth) return;
+        measuredWidth = width;
+        fitTextAreaHeight(textarea);
+      }
+    );
 
   const treatment = () => {
     if (local.variant === 'title')
       return 'min-h-8 max-h-24 overflow-y-auto border-0 bg-transparent p-0 text-2xl font-semibold leading-8';
     if (local.variant === 'embedded')
-      return 'min-h-10 border-0 bg-transparent px-0 py-1.5 text-sm';
+      return 'min-h-10 border-0 bg-transparent px-0 py-2.5 text-sm';
     return 'min-h-20 rounded-xl border border-edge-frame bg-control not-touch:elevated px-2.5 py-2 text-base transition-[border-color,box-shadow] duration-120 motion-reduce:transition-none';
   };
   return (
     <KobalteTextField.TextArea
       data-slot="text-field-textarea"
+      ref={mergeRefs((element: HTMLTextAreaElement) => {
+        textarea = element;
+      }, local.ref)}
       class={cn(
         'flex w-full resize-none text-ink caret-current outline-none',
         treatment(),
         'placeholder:text-ink-placeholder',
-        local.variant !== 'embedded' && inputOutlineFocusClasses,
+        // Borderless treatments mark focus with the caret alone.
+        (local.variant ?? 'default') === 'default' && inputOutlineFocusClasses,
         'aria-invalid:border-failure aria-invalid:ring-2 aria-invalid:ring-failure/20',
         'disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50',
         local.class
@@ -80,6 +101,15 @@ function TextFieldTextArea<T extends ValidComponent = 'textarea'>(
       {...rest}
     />
   );
+}
+
+/** Kobalte's own measure: the content height plus the borders. */
+function fitTextAreaHeight(element: HTMLTextAreaElement) {
+  const overflow = element.style.overflow;
+  element.style.overflow = 'hidden';
+  element.style.height = 'auto';
+  element.style.height = `${element.scrollHeight + element.offsetHeight - element.clientHeight}px`;
+  element.style.overflow = overflow;
 }
 
 /** Shared quiet field surface for native and rich-text composer inputs. */

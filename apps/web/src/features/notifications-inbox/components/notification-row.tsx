@@ -19,6 +19,8 @@ export type NotificationRowProps = {
   who: string;
   /** What it is about: a subject, channel, document, session or task. */
   what?: string;
+  /** Titles containing user-supplied names render as plain text. */
+  plainTextTitle?: boolean;
   /** What was said, as Markdown; at most two lines show. */
   body?: string;
   /** When the newest notification arrived, already formatted. */
@@ -33,7 +35,6 @@ export type NotificationRowProps = {
   /** Buttons that act on the notification, below its text. */
   actions?: JSX.Element;
   onClick: (event: MouseEvent) => void;
-  onHover: () => void;
   onDone: () => void;
   onToggleStack: () => void;
 };
@@ -87,7 +88,6 @@ export function NotificationRow(props: NotificationRowProps) {
         // tint twice over the panel, as one opaque color.
         '[&.touch-highlight]:[--inbox-row-surface:color-mix(in_srgb,color-mix(in_srgb,var(--color-panel),var(--color-content-0)_3%),var(--color-content-0)_3%)]'
       )}
-      onMouseMove={() => props.onHover()}
       onClick={(event) => props.onClick(event)}
     >
       <div
@@ -114,12 +114,14 @@ export function NotificationRow(props: NotificationRowProps) {
             >
               {/* Message and comment text carries mention and link markup;
                   inert, so pressing it presses the row. */}
-              <StaticMarkdown
-                inert
-                markdown={props.who}
-                singleLine
-                theme={unifiedListMarkdownTheme}
-              />
+              <Show when={!props.plainTextTitle} fallback={props.who}>
+                <StaticMarkdown
+                  inert
+                  markdown={props.who}
+                  singleLine
+                  theme={unifiedListMarkdownTheme}
+                />
+              </Show>
             </span>
             <span
               data-card-time=""
@@ -187,12 +189,14 @@ export function NotificationRow(props: NotificationRowProps) {
                     : 'text-ink-muted mobile:text-ink-extra-muted'
                 )}
               >
-                <StaticMarkdown
-                  inert
-                  markdown={what()}
-                  singleLine
-                  theme={unifiedListMarkdownTheme}
-                />
+                <Show when={!props.plainTextTitle} fallback={what()}>
+                  <StaticMarkdown
+                    inert
+                    markdown={what()}
+                    singleLine
+                    theme={unifiedListMarkdownTheme}
+                  />
+                </Show>
               </div>
             )}
           </Show>

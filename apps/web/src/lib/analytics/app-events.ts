@@ -29,6 +29,18 @@ export type AccountDeletionReason =
   | 'privacy_or_security_concerns'
   | 'other';
 
+export type UploadErrorReason =
+  | 'http'
+  | 'network'
+  | 'scope_denied'
+  | 'aborted'
+  | 'name_too_long'
+  | 'native_request_too_large'
+  | 'desktop_copy_failed'
+  | 'docx_job_failed'
+  | 'native_upload_failed'
+  | 'unknown';
+
 export type AppEvents = {
   // --- Acquisition & auth -------------------------------------------------
   /**
@@ -179,6 +191,8 @@ export type AppEvents = {
   upload_error: {
     type: string;
     destination?: 'dss' | 'static';
+    reason?: UploadErrorReason;
+    httpStatus?: number;
   };
 
   command_menu_open: { from: string };
@@ -388,6 +402,12 @@ export type AppEvents = {
 
   block_pdf_definition_open: Record<string, unknown>;
   block_pdf_section_open: Record<string, unknown>;
+  /**
+   * A PDF opened in a viewer, by size only: `bytes` (absent when pdf.js
+   * can't tell) and `pages`. Never its name or id. The next document's
+   * `native_webview_started` repeats them as `previous_document_last_pdf_*`.
+   */
+  pdf_opened: { bytes: number | undefined; pages: number };
 
   // --- Databases -----------------------------------------------------------
   /** A committed ops batch wrote rows of a database (grid, board, forms). */

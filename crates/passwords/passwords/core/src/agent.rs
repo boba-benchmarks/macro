@@ -27,7 +27,8 @@ pub struct DirectoryAgent {
     pub agent_user_id: MacroUserIdStr<'static>,
     /// Team the agent account belongs to.
     pub team_id: TeamId,
-    /// Human responsible for the agent; never an implied item manager.
+    /// Human responsible for the agent: owns and manages items this agent
+    /// creates, never items created by someone else.
     pub owner_user_id: MacroUserIdStr<'static>,
     /// Whether the agent account is currently enabled.
     pub enabled: bool,
@@ -518,8 +519,9 @@ pub struct AgentWriteResult {
     pub version: i32,
 }
 
-/// Stored request lifecycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Stored request lifecycle; stored as its snake_case name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum StoredRequestStatus {
     /// Awaiting review.
     Pending,

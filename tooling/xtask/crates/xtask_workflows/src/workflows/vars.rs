@@ -35,9 +35,15 @@ secret!(MACOS_RELEASE_DOPPLER_TOKEN);
 secret!(MACRO_BUILD_ALERT_BOT_TOKEN);
 secret!(NIX_CACHE_SIGNING_KEY);
 secret!(POSTHOG_API_KEY);
+secret!(PUBLIC_RELEASES_TOKEN);
 secret!(PULUMI_ACCESS_TOKEN);
 secret!(SEGMENT_WRITE_KEY);
 secret!(SEGMENT_WRITE_KEY_PRODUCTION);
+
+/// The time [`super::sync_public_releases`] mirrors releases from, a repo
+/// *variable* set when releases move to this repository: an ISO 8601 instant.
+/// Unset, the sync fails instead of guessing which releases are its to copy.
+pub const PUBLIC_RELEASES_SYNC_SINCE: Var = Var("PUBLIC_RELEASES_SYNC_SINCE");
 
 /// Webhook that posts to the Macro Alerts channel, a repo *variable*; it takes
 /// [`MACRO_BUILD_ALERT_BOT_TOKEN`] in an `x-macro-channel-bot-token` header.
@@ -50,18 +56,15 @@ pub const MACRO_BUILD_ALERT_WEBHOOK_URL: Var = Var("MACRO_BUILD_ALERT_WEBHOOK_UR
 pub const CONNECTORS_E2E_ALERT_WEBHOOK_URL: Var = Var("CONNECTORS_E2E_ALERT_WEBHOOK_URL");
 
 /// What the connectors suite's test accounts hold, repo *variables*
-/// (`crates/testing/connectors_e2e/AGENTS.md`): an app the flagged account connected
-/// through Macro Connect, an app the unflagged account connected through
-/// Pipedream, whether the unflagged account linked GitHub, an MCP server that
-/// needs no sign-in, and a Notion page to import.
-pub const CONNECTORS_E2E_CONNECT_APP: Var = Var("CONNECTORS_E2E_CONNECT_APP");
-/// See [`CONNECTORS_E2E_CONNECT_APP`].
+/// (`crates/testing/connectors_e2e/AGENTS.md`): an app the unflagged account
+/// connected through Pipedream, whether the unflagged account linked GitHub,
+/// an MCP server that needs no sign-in, and a Notion page to import.
 pub const CONNECTORS_E2E_PIPEDREAM_APP: Var = Var("CONNECTORS_E2E_PIPEDREAM_APP");
-/// See [`CONNECTORS_E2E_CONNECT_APP`].
+/// See [`CONNECTORS_E2E_PIPEDREAM_APP`].
 pub const CONNECTORS_E2E_GITHUB_LINKED: Var = Var("CONNECTORS_E2E_GITHUB_LINKED");
-/// See [`CONNECTORS_E2E_CONNECT_APP`].
+/// See [`CONNECTORS_E2E_PIPEDREAM_APP`].
 pub const CONNECTORS_E2E_MCP_SERVER_URL: Var = Var("CONNECTORS_E2E_MCP_SERVER_URL");
-/// See [`CONNECTORS_E2E_CONNECT_APP`].
+/// See [`CONNECTORS_E2E_PIPEDREAM_APP`].
 pub const CONNECTORS_E2E_NOTION_PAGE: Var = Var("CONNECTORS_E2E_NOTION_PAGE");
 
 /// Workload identity provider that lets CI authenticate to Google Play, a
@@ -120,9 +123,11 @@ pub const NEXTEST_TEST_THREADS: u32 = 32;
 
 /// Explicit Namespace cache-volume tag for the heavy compile jobs (check +
 /// test), apart from the profile's default volume — see
-/// [`crate::workflows::runners::Runner::with_cache_tag`]. The legacy tag name is
-/// retained so the existing warm volume is not invalidated.
-pub const CI_CACHE_TAG: &str = "sccache-ci";
+/// [`crate::workflows::runners::Runner::with_cache_tag`]. Not `sccache-ci`, the
+/// public repository's volume: its kept `target` was built in that
+/// repository's checkout path, which the units hold (`CARGO_MANIFEST_DIR`) and
+/// cargo does not rebuild for.
+pub const CI_CACHE_TAG: &str = "rust-ci";
 
 /// Namespace remote sccache shared by the cloud-storage compile/test jobs and
 /// the workspace dependency checks.
@@ -146,8 +151,9 @@ pub const WEB_TEST_CHANGED_CACHE_TAG: &str = "web-ci-vitest";
 pub const MAIN_TESTS_WEB_CACHE_TAG: &str = "main-tests-web";
 
 /// The runner volume and remote sccache of `Main Tests`' workspace suite on
-/// `main`, which no pull request job writes.
-pub const MAIN_TESTS_CACHE_TAG: &str = "main-tests";
+/// `main`, which no pull request job writes. Not `main-tests`, for the reason
+/// [`CI_CACHE_TAG`] gives.
+pub const MAIN_TESTS_CACHE_TAG: &str = "main-tests-rust";
 
 /// The input of `Main Tests`' suite workflows that is `true` only when the
 /// run is of `main` itself. `Main Tests`' base job sets it from a
@@ -263,3 +269,16 @@ pub fn concurrency(prefix: &str) -> Concurrency {
         .then_else(github().run_id(), github().git_ref());
     Concurrency::new(format!("{prefix}-{run_or_ref}")).cancel_in_progress(true)
 }
+
+/// Explicit opt-in after the release publisher IAM roles exist.
+pub const RELEASES_S3_PUBLISH_ENABLED: Var = Var("RELEASES_S3_PUBLISH_ENABLED");
+/// The CloudFront distribution serving public release artifacts.
+pub const RELEASES_CLOUDFRONT_DISTRIBUTION_ID: Var = Var("RELEASES_CLOUDFRONT_DISTRIBUTION_ID");
+pub const RELEASES_PUBLISH_ROLE: &str =
+    "arn:aws:iam::569036502058:role/releases/releases-publish-prod";
+pub const RELEASES_CEF_PUBLISH_ROLE: &str =
+    "arn:aws:iam::569036502058:role/releases/releases-cef-publish-prod";
+pub const RELEASES_BUCKET: &str = "macro-releases-prod";
+pub const RELEASES_BASE_URL: &str = "https://releases.macro.com";
+pub const RELEASES_REGION: &str = "us-east-1";
+pub const RELEASES_REPOSITORY: &str = "macro-inc/macro-internal";

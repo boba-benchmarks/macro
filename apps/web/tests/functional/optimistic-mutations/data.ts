@@ -49,7 +49,11 @@ export function tagAssignment(optionIds: string[]): SoupPropertyFieldsFragment {
     isSystem: false,
     isMetadata: false,
     value: optionIds.length
-      ? { __typename: 'GraphqlSelectOptionPropertyValue', optionIds }
+      ? {
+          __typename: 'GraphqlSelectOptionPropertyValue',
+          optionIds,
+          selectedOptions: null,
+        }
       : null,
   };
 }
@@ -75,6 +79,9 @@ export function soupDocument(
     subType: { __typename: 'GraphqlTaskSubType', isCompleted: false },
     properties,
     notifications: [],
+    blockerTasks: [],
+    taskDependencies: null,
+    dependentTasks: [],
     isFavorited: false,
     frecencyScore: 0,
     cacheProjection: null,

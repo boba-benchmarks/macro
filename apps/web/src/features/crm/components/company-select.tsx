@@ -1,17 +1,42 @@
 import { t } from '@app/lib/i18n';
-import BuildingsIcon from '@icon/system/regular/buildings.svg';
+import { CrmRecordIcon } from '@core/component/CrmRecordIcon';
 import CaretDownIcon from '@icon/system/regular/caret-down.svg';
 import CheckIcon from '@icon/system/regular/check.svg';
 import SearchIcon from '@icon/system/regular/magnifying-glass.svg';
 import type { CollectionNode } from '@kobalte/core';
-import { Combobox } from '@kobalte/core/combobox';
-import { badgeTriggerClasses, Layer } from '@ui';
+import { Combobox, useComboboxContext } from '@kobalte/core/combobox';
+import { Button, badgeTriggerClasses, Layer } from '@ui';
 import { Skeleton } from '@ui/components/Skeleton';
-import { type Accessor, createSignal, Show } from 'solid-js';
+import { type Accessor, createMemo, createSignal, Show } from 'solid-js';
 import { Virtualizer, type VirtualizerHandle } from 'virtua/solid';
+import { matchesEveryWord } from '../core/record-search';
 import { CrmListSkeleton } from './list-state';
 
 export type CompanyOption = { id: string; name: string; domain?: string };
+
+/**
+ * The server's matches for what the search field holds, for a picker whose
+ * `companies` are only the ones Quick Access keeps.
+ */
+export type CompanySearch = {
+  /** Gets the field's text as it changes, and '' when the menu closes. */
+  onSearch: (text: string) => void;
+  /** The matches for the text last given to `onSearch`. */
+  companies: () => readonly CompanyOption[];
+  loading: () => boolean;
+  failed: () => boolean;
+  retry: () => void;
+};
+
+const NO_COMPANIES: readonly CompanyOption[] = [];
+
+type ComboboxState = ReturnType<typeof useComboboxContext>;
+
+/** Hands the surrounding combobox's state to code outside its tree. */
+function ComboboxStateRef(props: { ref: (state: ComboboxState) => void }) {
+  props.ref(useComboboxContext());
+  return null;
+}
 
 const ITEM_HEIGHT = 32;
 
@@ -62,10 +87,15 @@ function CompanyListbox() {
   );
 }
 
-/** Searchable single-company picker, matching on name or domain. */
+/**
+ * Searchable single-company picker, matching the typed words in any order
+ * on name or domain. With `search`, the server's matches follow the listed
+ * companies while a search is typed.
+ */
 export function CompanySelect(props: {
   id?: string;
   companies: CompanyOption[];
+  search?: CompanySearch;
   value: CompanyOption | undefined;
   onChange: (company: CompanyOption) => void;
   loading: boolean;
@@ -74,40 +104,75 @@ export function CompanySelect(props: {
   mount?: HTMLElement;
 }) {
   const [search, setSearch] = createSignal('');
+  let combobox: ComboboxState | undefined;
   let trigger: HTMLButtonElement | undefined;
-  const matches = (option: CompanyOption, query: string) =>
-    option.name.toLowerCase().includes(query) ||
-    (option.domain?.toLowerCase().includes(query) ?? false);
-  const hasMatches = () => {
-    const query = search().trim().toLowerCase();
-    return props.companies.some((option) => matches(option, query));
+  let input: HTMLInputElement | undefined;
+  const changeSearch = (text: string) => {
+    setSearch(text);
+    props.search?.onSearch(text);
   };
+  const typed = () => search().trim() !== '';
+  const found = () =>
+    typed() ? (props.search?.companies() ?? NO_COMPANIES) : NO_COMPANIES;
+  // The chosen company stays listed after the search that found it clears;
+  // the server's other matches follow the listed companies, each once.
+  const options = createMemo(() => {
+    const listed = new Set(props.companies.map((option) => option.id));
+    const chosen = props.value;
+    const extra = chosen && !listed.has(chosen.id) ? [chosen] : [];
+    for (const option of extra) listed.add(option.id);
+    const beyond = found().filter((option) => !listed.has(option.id));
+    return extra.length + beyond.length > 0
+      ? [...props.companies, ...extra, ...beyond]
+      : props.companies;
+  });
+  // A server match shows as the server found it.
+  const matches = (option: CompanyOption, query: string) =>
+    found().some((match) => match.id === option.id) ||
+    matchesEveryWord(`${option.name} ${option.domain ?? ''}`, query);
+  const hasMatches = () =>
+    options().some((option) => matches(option, search()));
+  const searching = () => typed() && (props.search?.loading() ?? false);
+  const failed = () => typed() && (props.search?.failed() ?? false);
   return (
     <Combobox<CompanyOption>
       multiple={false}
       disabled={props.disabled}
-      options={props.companies}
+      options={options()}
       value={props.value ?? null}
       onChange={(option) => option && props.onChange(option)}
-      onInputChange={setSearch}
-      onOpenChange={(open) => !open && setSearch('')}
+      onInputChange={changeSearch}
+      onOpenChange={(open) => !open && changeSearch('')}
       optionValue="id"
       optionTextValue={(option) => `${option.name} ${option.domain ?? ''}`}
       // The trigger shows the selection; keep the search box empty on open.
       optionLabel={() => ''}
-      defaultFilter={(option, input) =>
-        matches(option, input.trim().toLowerCase())
-      }
+      defaultFilter={matches}
       virtualized
       allowsEmptyCollection
       placement="bottom-start"
       gutter={4}
     >
+      <ComboboxStateRef ref={(state) => (combobox = state)} />
       <Combobox.Control>
         <Combobox.Trigger
           ref={trigger}
           id={props.id}
           type="button"
+          // Kobalte leaves the trigger out of the tab order and opens it only
+          // on a press; its search is inside the menu, so the keyboard opens
+          // it here, as the phone country picker does.
+          tabIndex={0}
+          onKeyDown={(event: KeyboardEvent) => {
+            if (props.disabled) return;
+            if (event.metaKey || event.ctrlKey || event.altKey) return;
+            if (!['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key))
+              return;
+            event.preventDefault();
+            event.stopPropagation();
+            combobox?.open(false);
+            queueMicrotask(() => input?.focus());
+          }}
           // Kobalte's default name is "Show suggestions".
           aria-label={
             props.value ? `Company: ${props.value.name}` : 'Choose a company'
@@ -118,7 +183,12 @@ export function CompanySelect(props: {
             class: 'max-w-full min-w-0 text-left',
           })}
         >
-          <BuildingsIcon class="size-3 shrink-0" />
+          <CrmRecordIcon
+            targetType="crm_company"
+            recordId={props.value?.id}
+            class="size-3 shrink-0"
+            size="fill"
+          />
           <Show
             when={props.value}
             fallback={
@@ -162,6 +232,7 @@ export function CompanySelect(props: {
             <div class="flex items-center gap-2 border-b border-edge-muted px-3 py-2">
               <SearchIcon class="size-3.5 shrink-0 text-ink-muted" />
               <Combobox.Input
+                ref={input}
                 class="min-w-0 flex-1 bg-transparent text-sm caret-accent outline-none placeholder:text-ink-placeholder"
                 placeholder="Search companies..."
               />
@@ -173,7 +244,7 @@ export function CompanySelect(props: {
                 when={hasMatches()}
                 fallback={
                   <Show
-                    when={!props.loading}
+                    when={!props.loading && !searching()}
                     fallback={
                       <CrmListSkeleton
                         label={t('crm.loadingCompanies')}
@@ -182,15 +253,34 @@ export function CompanySelect(props: {
                       />
                     }
                   >
-                    <div class="px-2 py-3 text-center text-xs text-ink-muted">
-                      {search().trim()
-                        ? `No companies match "${search().trim()}"`
-                        : 'No companies yet'}
-                    </div>
+                    <Show when={!failed()}>
+                      <div class="px-2 py-3 text-center text-xs text-ink-muted">
+                        {search().trim()
+                          ? `No companies match "${search().trim()}"`
+                          : 'No companies yet'}
+                      </div>
+                    </Show>
                   </Show>
                 }
               >
                 <CompanyListbox />
+              </Show>
+              <Show when={failed()}>
+                <div
+                  class="flex items-center gap-2 px-2 py-1 text-xs text-ink-muted"
+                  role="alert"
+                >
+                  <span class="min-w-0 flex-1">
+                    {t('crm.companySearchFailed')}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => props.search?.retry()}
+                  >
+                    {t('common.retry')}
+                  </Button>
+                </div>
               </Show>
             </div>
           </Combobox.Content>

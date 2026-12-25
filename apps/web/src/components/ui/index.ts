@@ -150,7 +150,7 @@ export type {
 export { InputGroup, inputGroupVariants } from './components/InputGroup';
 export { InvertUtil } from './components/InvertUtil';
 export { Item, type ItemProps } from './components/Item';
-export { Layer, MenuLayer } from './components/Layer';
+export { Layer, LayerScope, MenuLayer } from './components/Layer';
 export { LogoProgress } from './components/LogoProgress';
 export type { NavRowProps } from './components/NavRow';
 export { NavRow } from './components/NavRow';
@@ -170,13 +170,18 @@ export { Panel } from './components/Panel';
 export type { PillButtonProps, PillButtonTone } from './components/PillButton';
 export { PillButton } from './components/PillButton';
 export type {
+  PopoverContentProps,
+  PopoverProps,
+  PopoverSectionProps,
+} from './components/Popover';
+export { Popover } from './components/Popover';
+export type {
   ProgressPillProps,
   ProgressRingProps,
 } from './components/ProgressPill';
 export { ProgressPill, ProgressRing } from './components/ProgressPill';
 export type { RadioGroupProps, RadioGroupSize } from './components/RadioGroup';
 export { RadioGroup } from './components/RadioGroup';
-export { Scroll } from './components/Scroll';
 export type {
   SecretInputAutocomplete,
   SecretInputProps,
@@ -260,8 +265,22 @@ export type {
 } from './components/Toolbar';
 export { Toolbar } from './components/Toolbar';
 export type { TooltipClassOptions } from './components/Tooltip';
-export { Tooltip, tooltipClasses } from './components/Tooltip';
-export { UserMessageBubble } from './components/UserMessageBubble';
+export {
+  Tooltip,
+  TruncatedCellText,
+  TruncatedText,
+  tooltipClasses,
+} from './components/Tooltip';
+export type {
+  TreeRailGeometry,
+  TreeRailsProps,
+} from './components/TreeRails';
+export { RailElbow, RailLine, TreeRails } from './components/TreeRails';
+export {
+  UserMessageBubble,
+  UserMessageBubbleSurface,
+} from './components/UserMessageBubble';
+export { RowActionFade } from './RowActionFade';
 export { copyFromMenu } from './utils/announce-copied';
 export { cn } from './utils/classname';
 export type { CtrlJKMenuNavigationOptions } from './utils/menuKeyboardNavigation';

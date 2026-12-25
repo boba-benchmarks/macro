@@ -242,6 +242,42 @@ test('entries are written and read by field name and handle, never by column id'
   ).toHaveLength(1);
 });
 
+test('an entry links to its company or contact on its pipeline, and a generic entry to the pipeline', () => {
+  const macro = new Macro({
+    token: 'token',
+    hosts: { storage: 'https://storage.test' },
+    webAppUrl: 'https://app.example.test',
+  });
+  const sales = macro.crm.pipelines.byId('sales');
+  const acme = PipelineEntry.from(macro._client, sales, 'company', acmeEntry);
+  const sam = PipelineEntry.from(
+    macro._client,
+    macro.crm.pipelines.byId('hiring'),
+    'contact',
+    {
+      entryId: 'entry-sam',
+      record: { id: 'sam', name: 'Sam', detail: 'sam@globex.test' },
+    },
+  );
+  const row = PipelineEntry.from(macro._client, sales, null, {
+    entryId: 'row',
+    record: null,
+  });
+
+  expect(acme.webUrl()).toBe(
+    'https://app.example.test/app/companies/pipeline/sales/company/acme',
+  );
+  expect(sam.webUrl()).toBe(
+    'https://app.example.test/app/companies/pipeline/hiring/contact/sam',
+  );
+  expect(row.webUrl()).toBe(
+    'https://app.example.test/app/companies/pipeline/sales',
+  );
+  expect(JSON.parse(JSON.stringify(acme)).url).toBe(
+    'https://app.example.test/app/companies/pipeline/sales/company/acme',
+  );
+});
+
 test('a write reads the pipeline first, so a failed read writes nothing', async () => {
   const requests: string[] = [];
   globalThis.fetch = Object.assign(
@@ -262,4 +298,87 @@ test('a write reads the pipeline first, so a failed read writes nothing', async 
     pipeline.addRecords([{ set: { Name: 'Site' } }]),
   ).rejects.toThrow();
   expect(requests).toEqual(['GET /crm/pipelines/sales']);
+});
+
+test('saved view sort updates invalidate its cached detail and reject another pipeline', async () => {
+  const requests: { path: string; body: unknown }[] = [];
+  let sort: { column: string; direction: 'ascending' | 'descending' }[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL) => {
+      const request = input instanceof Request ? input : new Request(input);
+      const path = new URL(request.url).pathname;
+      if (path === '/crm/pipelines/sales') return Response.json(pipelineRecord);
+      if (path === '/crm/pipelines/sales/table')
+        return Response.json({
+          table: {
+            id: 'table',
+            database_id: 'database',
+            name: 'Sales',
+            position: 'a',
+            version: 2,
+          },
+          columns: [],
+          sql_name: 'sales',
+          views: [
+            {
+              id: 'priority-view',
+              databaseId: 'database',
+              tableId: 'table',
+              name: 'Priorities',
+              position: 'a',
+              query: { filter: null, sort },
+              layout: { kind: 'table', columns: [] },
+              createdAt: '2026-10-01T00:00:00Z',
+              updatedAt: '2026-10-01T00:00:00Z',
+            },
+          ],
+        });
+      if (path === '/crm/pipelines/sales/edit') {
+        const body = await request.json();
+        requests.push({ path, body });
+        sort = body.viewSort.sort.map(
+          (key: { direction: 'ascending' | 'descending' }) => ({
+            column: 'stage',
+            direction: key.direction,
+          }),
+        );
+        return Response.json({
+          ...pipelineRecord,
+          fields: [],
+          views: [],
+          version: 3,
+        });
+      }
+      throw new Error(`unexpected ${request.method} ${path}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const macro = new Macro({
+    token: 'token',
+    hosts: { storage: 'https://storage.test' },
+  });
+  const pipeline = macro.crm.pipelines.byId('sales');
+  const [view] = await (await pipeline.table()).views();
+  expect((await view.detail()).query.sort).toEqual([]);
+  await expect(
+    macro.crm.pipelines.byId('other').setViewSort(view, []),
+  ).rejects.toThrow('another pipeline');
+  expect(requests).toEqual([]);
+  await macro.crm.pipelines
+    .byId('sales')
+    .setViewSort(view, [{ field: 'Stage', direction: 'descending' }]);
+  expect((await view.detail()).query.sort).toEqual([
+    { column: 'stage', direction: 'descending' },
+  ]);
+  await pipeline.setViewSort(view, []);
+  expect((await view.detail()).query.sort).toEqual([]);
+  expect(requests.map(({ body }) => body)).toEqual([
+    {
+      viewSort: {
+        viewId: 'priority-view',
+        sort: [{ field: 'Stage', direction: 'descending' }],
+      },
+    },
+    { viewSort: { viewId: 'priority-view', sort: [] } },
+  ]);
 });

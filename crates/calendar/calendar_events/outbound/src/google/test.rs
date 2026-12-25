@@ -1,6 +1,7 @@
 use super::*;
 
 mod all_day;
+mod held_occurrences;
 mod import;
 mod points;
 mod truncate;
@@ -193,6 +194,97 @@ fn event_type_is_mapped_with_an_unknown_fallback() {
         let upsert = map_upsert(&target, master(provider), Vec::new(), Vec::new()).unwrap();
         assert_eq!(upsert.event.event_type, expected, "provider {provider:?}");
     }
+}
+
+#[test]
+fn color_id_is_mapped_on_events_and_recurring_exceptions() {
+    let range = OccurrenceRange {
+        starts_at: DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+        ends_at: DateTime::parse_from_rfc3339("2026-09-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+        start_date: NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+        end_date: NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
+    };
+    let target = ProviderCalendarTarget {
+        binding: None,
+        provider: calendar_events_core::models::CalendarProvider::Google,
+        observed_access_role: Some("owner".to_owned()),
+        owner_id: "macro|colors@example.com".to_string(),
+        email_link_id: Uuid::now_v7(),
+        account_id: Uuid::now_v7(),
+        calendar_id: Uuid::now_v7(),
+        provider_calendar_id: "primary".to_string(),
+        is_read_only: false,
+        range,
+    };
+    let master: GoogleEvent = serde_json::from_value(serde_json::json!({
+        "id": "series-master",
+        "iCalUID": "routine@example.com",
+        "summary": "Routine",
+        "colorId": "1",
+        "recurrence": ["RRULE:FREQ=DAILY;COUNT=3"],
+        "start": {"dateTime": "2026-08-10T13:00:00Z"},
+        "end": {"dateTime": "2026-08-10T14:00:00Z"}
+    }))
+    .unwrap();
+    let moved_same_color: GoogleEvent = serde_json::from_value(serde_json::json!({
+        "id": "series-master_20260810T130000Z",
+        "recurringEventId": "series-master",
+        "iCalUID": "routine@example.com",
+        "summary": "Routine",
+        "colorId": "1",
+        "originalStartTime": {"dateTime": "2026-08-10T13:00:00Z"},
+        "start": {"dateTime": "2026-08-10T13:30:00Z"},
+        "end": {"dateTime": "2026-08-10T14:30:00Z"}
+    }))
+    .unwrap();
+    let recolored: GoogleEvent = serde_json::from_value(serde_json::json!({
+        "id": "series-master_20260811T130000Z",
+        "recurringEventId": "series-master",
+        "iCalUID": "routine@example.com",
+        "summary": "Follow-up",
+        "colorId": "11",
+        "originalStartTime": {"dateTime": "2026-08-11T13:00:00Z"},
+        "start": {"dateTime": "2026-08-11T13:00:00Z"},
+        "end": {"dateTime": "2026-08-11T14:00:00Z"}
+    }))
+    .unwrap();
+    let cleared_to_calendar: GoogleEvent = serde_json::from_value(serde_json::json!({
+        "id": "series-master_20260812T130000Z",
+        "recurringEventId": "series-master",
+        "iCalUID": "routine@example.com",
+        "summary": "Routine",
+        "originalStartTime": {"dateTime": "2026-08-12T13:00:00Z"},
+        "start": {"dateTime": "2026-08-12T13:00:00Z"},
+        "end": {"dateTime": "2026-08-12T14:00:00Z"}
+    }))
+    .unwrap();
+
+    let upsert = map_upsert(
+        &target,
+        master,
+        vec![
+            moved_same_color.clone(),
+            recolored.clone(),
+            cleared_to_calendar.clone(),
+        ],
+        vec![moved_same_color, recolored, cleared_to_calendar],
+    )
+    .unwrap();
+
+    assert_eq!(upsert.event.color_id.as_deref(), Some("1"));
+    assert_eq!(upsert.source.details().raw_payload["colorId"], "1");
+    assert_eq!(
+        upsert
+            .overrides
+            .iter()
+            .map(|item| item.color_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![None, Some("11"), Some("")]
+    );
 }
 
 #[test]
@@ -709,11 +801,19 @@ fn exception_changes_refresh_their_series() {
     assert_eq!(classified.refresh_masters.len(), 2);
     assert!(matches!(
         classified.refresh_masters.get("master"),
-        Some(None)
+        Some(SeriesLead {
+            master: None,
+            ical_uid: None,
+            ..
+        })
     ));
     assert!(matches!(
         classified.refresh_masters.get("other"),
-        Some(None)
+        Some(SeriesLead {
+            master: None,
+            ical_uid: Some(uid),
+            ..
+        }) if uid == "other@example.com"
     ));
 }
 
@@ -743,7 +843,10 @@ fn feed_master_payload_survives_exception_placeholders_in_any_order() {
         let classified = classify_changes(changes);
         assert!(matches!(
             classified.refresh_masters.get("master"),
-            Some(Some(payload)) if payload.ical_uid == "series@example.com"
+            Some(SeriesLead {
+                master: Some(payload),
+                ..
+            }) if payload.ical_uid == "series@example.com"
         ));
     }
 }
@@ -820,7 +923,7 @@ fn tail_planning_skips_series_and_singles_the_feed_already_handled() {
         &applied,
     );
 
-    assert_eq!(series.into_iter().collect::<Vec<_>>(), vec!["fresh"]);
+    assert_eq!(series.into_keys().collect::<Vec<_>>(), vec!["fresh"]);
     assert_eq!(
         singles
             .iter()
@@ -1746,5 +1849,32 @@ fn a_guest_policy_writes_all_three_switches() {
     assert!(
         switches(patch_body(&CalendarEventPatch::default())).is_empty(),
         "an untouched policy leaves Google's switches alone"
+    );
+}
+
+/// An event imported from another calendar keeps that calendar's iCalendar
+/// SEQUENCE, which Google returns signed. A negative one failed the whole
+/// listing's decode, so its calendar never synced again.
+#[test]
+fn a_negative_or_oversized_sequence_does_not_fail_the_listing() {
+    let listing: GoogleEventListResponse = serde_json::from_value(serde_json::json!({
+        "items": [
+            {"id": "negative", "sequence": -1_125_232_019},
+            {"id": "oversized", "sequence": 5_000_000_000_i64},
+            {"id": "usual", "sequence": 3}
+        ]
+    }))
+    .unwrap();
+
+    let mapped: Vec<u32> = listing
+        .items
+        .iter()
+        .map(|event| event.sequence.map(google_sequence).unwrap())
+        .collect();
+    assert_eq!(mapped, [0, u32::MAX, 3]);
+    // The raw payload keeps Google's value.
+    assert_eq!(
+        serde_json::to_value(&listing.items[0]).unwrap()["sequence"],
+        -1_125_232_019
     );
 }

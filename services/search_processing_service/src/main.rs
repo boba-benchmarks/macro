@@ -96,6 +96,19 @@ pub type DeletedChatMessageRepair = domain::chat_message_repair::DeletedChatMess
     outbound::chat_message_repair::PgChatRows,
 >;
 
+/// Production wiring for the deleted calendar event repair.
+pub type DeletedCalendarEventRepair = domain::calendar_event_repair::DeletedCalendarEventRepair<
+    outbound::calendar_event_repair::OpenSearchCalendarEvents,
+    outbound::calendar_event_repair::PgCalendarEventRows,
+>;
+
+/// Production wiring for the missing document repair.
+pub type MissingDocumentRepair = domain::missing_document_repair::MissingDocumentRepair<
+    outbound::missing_document_repair::PgLiveDocuments,
+    outbound::missing_document_repair::OpenSearchDocumentIndex,
+    outbound::missing_document_repair::SqsFullIndexQueue,
+>;
+
 /// Resolve a read-replica macrodb URL and
 /// connect a small pool. Returns `None` when the replica URL is missing,
 /// blank. Failures
@@ -130,6 +143,10 @@ struct PdfiumLib;
 #[cfg(feature = "processing")]
 const CONSUMER_RESTART_DELAY: Duration = Duration::from_secs(5);
 const EVENT_BROKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on Tokio runtime teardown after workers, consumers, publishes,
+/// and telemetry have already drained, so an abandoned blocking parse
+/// (PDF/design) cannot delay process exit past ECS's `stopTimeout`.
+pub(crate) const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "processing")]
 async fn supervise_event_consumer<L: Lane>(
@@ -197,8 +214,17 @@ async fn supervise_event_consumer<L: Lane>(
     );
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     let telemetry = MacroEntrypoint::default().init();
 
     // Parse our configuration from the environment.
@@ -236,8 +262,9 @@ async fn main() -> anyhow::Result<()> {
 
     let aws_config = macro_aws_config::get_macro_aws_config().await;
     let search_event_queue = macro_queues::SearchEventQueue::new();
-    let sqs_client = sqs_client::SQS::new(aws_sdk_sqs::Client::new(&aws_config))
-        .search_event_queue(&search_event_queue);
+    let raw_sqs_client = aws_sdk_sqs::Client::new(&aws_config);
+    let sqs_client =
+        sqs_client::SQS::new(raw_sqs_client.clone()).search_event_queue(&search_event_queue);
 
     let s3_client = Arc::new(s3_client::S3::new(macro_aws_config::s3_client().await));
 
@@ -334,6 +361,23 @@ async fn main() -> anyhow::Result<()> {
         backfill_gate.clone(),
     ));
 
+    let deleted_calendar_event_repair = Arc::new(DeletedCalendarEventRepair::new(
+        outbound::calendar_event_repair::OpenSearchCalendarEvents(opensearch_client.clone()),
+        outbound::calendar_event_repair::PgCalendarEventRows::new(backfill_db.clone()),
+        outbound::calendar_event_repair::PgCalendarEventRows::new(db.clone()),
+        backfill_gate.clone(),
+    ));
+
+    let missing_document_repair = Arc::new(MissingDocumentRepair::new(
+        outbound::missing_document_repair::PgLiveDocuments::new(backfill_db.clone()),
+        outbound::missing_document_repair::OpenSearchDocumentIndex(opensearch_client.clone()),
+        outbound::missing_document_repair::SqsFullIndexQueue::new(
+            backfill_db.clone(),
+            sqs_client.clone(),
+        ),
+        backfill_gate.clone(),
+    ));
+
     let backfill_service = Arc::new(BackfillOrchestrator::new(
         PgBackfillSource::new(backfill_db, db.clone(), config.backfill_page_sizes()?),
         SqsSearchEventPublisher::new(sqs_client.clone()),
@@ -387,9 +431,10 @@ async fn main() -> anyhow::Result<()> {
             config.internal_api_key.to_string(),
         )?);
 
+        let search_event_queue_url = search_event_queue.to_string();
         let worker = sqs_worker::SQSWorker::new(
-            aws_sdk_sqs::Client::new(&aws_config),
-            search_event_queue.to_string(),
+            raw_sqs_client.clone(),
+            search_event_queue_url.clone(),
             config.queue_max_messages,
             config.queue_wait_time_seconds,
         );
@@ -410,13 +455,29 @@ async fn main() -> anyhow::Result<()> {
                 mailbox_delete_tracker.clone(),
                 shutdown_token.clone(),
             ),
+            calendar_link_deletes: process::email::mailbox_delete::MailboxDeletes::new(
+                Arc::new(
+                    process::calendar_event::link_delete::CalendarLinkDeleteTasks::new(
+                        opensearch_client.clone(),
+                        db.clone(),
+                    ),
+                ),
+                mailbox_delete_tracker.clone(),
+                shutdown_token.clone(),
+            ),
             metrics: index_metrics.clone(),
             replays: sqs_client.clone(),
+            full_index: Arc::new(outbound::missing_document_repair::SqsFullIndexQueue::new(
+                db.clone(),
+                sqs_client.clone(),
+            )),
         };
         let search_processing_context = SearchProcessingContext {
             db: db.clone(),
             email_indexer: email_indexer.clone(),
             worker: Arc::new(worker.clone()),
+            sqs_client: raw_sqs_client,
+            search_event_queue_url,
             document_storage_bucket: config.document_storage_bucket.to_string(),
             s3_client: s3_client.clone(),
             opensearch_client: opensearch_client.clone(),
@@ -485,6 +546,8 @@ async fn main() -> anyhow::Result<()> {
             backfill_jobs,
             email_attachment_status_backfill,
             deleted_chat_message_repair,
+            deleted_calendar_event_repair,
+            missing_document_repair,
             macro_event_broker,
             backfill_control,
             backfill_gate,

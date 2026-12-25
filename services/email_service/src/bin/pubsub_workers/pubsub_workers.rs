@@ -14,7 +14,9 @@ use macro_env::Environment;
 use notification_core::service::SqsNotificationIngress;
 use notification_outbound::queue::SqsQueue;
 use service_urls::StaticFileServiceUrl;
-use service_urls::{AuthServiceUrl, ConnectionGatewayUrl, DocumentStorageServiceUrl};
+use service_urls::{
+    AuthServiceRpcIdentity, AuthServiceRpcUrl, ConnectionGatewayUrl, DocumentStorageServiceUrl,
+};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use static_file_service_client::StaticFileServiceClient;
@@ -35,7 +37,7 @@ const EVENT_BROKER_DRAIN_TIMEOUT: Duration = email_service::shutdown::EVENT_BROK
 fn compose_email_api(
     db: PgPool,
     subscription_topic: String,
-    auth_service_client: authentication_service_client::AuthServiceClient,
+    auth_service_client: authentication_service_rpc::client::AuthRpcClient,
     redis_conn: redis::aio::MultiplexedConnection,
     gate_conn: redis::aio::ConnectionManager,
     sqs_client: sqs_client::SQS,
@@ -97,6 +99,22 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("could not connect to backfill db")?;
 
+    // CRM population gets a pool of its own, one connection per population
+    // worker, so it never waits for or takes a connection inbox sync or
+    // backfill needs. Its sessions are named for pg_stat_activity.
+    let db_crm_population = PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(config.crm_population_queue_workers.max(1))
+        .connect_with(
+            config
+                .macro_db_url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .context("could not parse the database url")?
+                .application_name("email-crm-population"),
+        )
+        .await
+        .context("could not connect to crm population db")?;
+
     let gmail_queue_aws_config = macro_aws_config::get_macro_aws_config().await;
 
     let gmail_inbox_sync_queue = macro_queues::GmailInboxSyncQueue::new();
@@ -105,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
     let gmail_ops_retry_queue = macro_queues::GmailOpsRetryQueue::new();
     let backfill_queue = macro_queues::EmailBackfillQueue::new();
     let crm_cleanup_queue = macro_queues::EmailCrmCleanupQueue::new();
+    let crm_population_queue = macro_queues::EmailCrmPopulationQueue::new();
     let email_scheduled_queue = macro_queues::EmailScheduledQueue::new();
     let sfs_uploader_queue = macro_queues::SfsUploaderQueue::new();
     let sfs_delete_queue = macro_queues::SfsDeleteQueue::new();
@@ -121,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         .gmail_ops_retry_queue(&gmail_ops_retry_queue)
         .email_backfill_queue(&backfill_queue)
         .email_crm_cleanup_queue(&crm_cleanup_queue)
+        .email_crm_population_queue(&crm_population_queue)
         .email_scheduled_queue(&email_scheduled_queue)
         .sfs_uploader_queue(&sfs_uploader_queue)
         .sfs_delete_queue(&sfs_delete_queue)
@@ -143,11 +163,15 @@ async fn main() -> anyhow::Result<()> {
         macro_event_broker_outbound::spawner::TrackedSpawner::new(event_broker_tracker.clone()),
     );
 
+    let flag_settings = email_service::outlook_flags::flag_settings(&config)?;
+    let flags =
+        email_service::outlook_flags::flag_client(&flag_settings, config.posthog_api_key.as_ref())?;
+    let flag_refresh = flag_settings.refresh();
     let contacts_ingress = Arc::new(email_service::composition::contacts_producer(
         aws_sdk_sqs::Client::new(&gmail_queue_aws_config),
         contacts_queue.to_string(),
-        config.environment,
-        email_service::outlook_flags::posthog(&config)?,
+        Some(flags.clone()),
+        flag_refresh,
     ));
 
     // One message per receive: messages are processed one at a time and only the one in
@@ -217,6 +241,18 @@ async fn main() -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>();
 
+    // One message per receive: a population worker holds a fleet slot for it.
+    let crm_population_workers = (0..config.crm_population_queue_workers)
+        .map(|_| {
+            sqs_worker::SQSWorker::new(
+                aws_sdk_sqs::Client::new(&gmail_queue_aws_config),
+                crm_population_queue.to_string(),
+                1,
+                config.queue_wait_time_seconds,
+            )
+        })
+        .collect::<Vec<_>>();
+
     let gmail_ops_workers = (0..config.gmail_ops_queue_workers)
         .map(|_| {
             sqs_worker::SQSWorker::new(
@@ -261,13 +297,18 @@ async fn main() -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>();
 
-    let auth_service_client = authentication_service_client::AuthServiceClient::new(
-        config
-            .authentication_service_secret_key
-            .as_ref()
-            .to_string(),
-        AuthServiceUrl::new()?.to_string(),
-    );
+    let internal_rpc_credentials = macro_rpc::tls::InternalRpcCredentials::load()
+        .context("failed to load internal RPC credentials (INTERNAL_RPC_CERTIFICATE, INTERNAL_RPC_PRIVATE_KEY, INTERNAL_RPC_CA_BUNDLE)")?;
+    // Report our own certificate's expiry for as long as this process runs.
+    let _internal_rpc_certificate_expiry =
+        macro_rpc::tls::report_certificate_expiry(&internal_rpc_credentials.certificate_pem)
+            .context("INTERNAL_RPC_CERTIFICATE is not a readable certificate")?;
+    let auth_service_client = authentication_service_rpc::client::AuthRpcClient::connect(
+        &AuthServiceRpcUrl::new()?,
+        &AuthServiceRpcIdentity::new()?,
+        &internal_rpc_credentials,
+    )
+    .context("failed to build the authentication service client")?;
 
     let redis_inner_client = redis::Client::open(config.redis_uri.as_ref())
         .inspect(|client| {
@@ -381,17 +422,34 @@ async fn main() -> anyhow::Result<()> {
             email_api_client_core::ports::AlwaysAllowRateLimiter,
         );
         // Newest-first imports and the live pass beside them follow
-        // `enable-outlook-import-live-pass`; without a PostHog key they are off.
-        let feature_flags = email_service::outlook_flags::posthog(&config)?;
+        // `enable-outlook-import-live-pass`.
+        let feature_flags = flags.clone();
         let live_import_pass = email_core::mailbox::live_pass::LiveImportPass::default();
         let switch = live_import_pass.clone();
         worker_tracker.spawn(email_service::outlook_flags::run(
             feature_flags,
-            email_service::outlook_flags::OutlookFlag {
+            email_service::outlook_flags::ServiceFlag {
                 key: email_service::outlook_flags::LIVE_IMPORT_PASS_FLAG,
+                context: email_service::outlook_flags::OUTLOOK_SYNC_CONTEXT,
                 name: "outlook import live pass",
                 set: move |on| switch.set(on),
             },
+            flag_refresh,
+            worker_cancellation_token.clone(),
+        ));
+        // Reading Recoverable Items, and settling mail found there as
+        // deleted for good, follows `enable-outlook-recoverable-items`.
+        let recoverable_items = email_core::mailbox::recoverable_items::RecoverableItems::default();
+        let switch = recoverable_items.clone();
+        worker_tracker.spawn(email_service::outlook_flags::run(
+            flags.clone(),
+            email_service::outlook_flags::ServiceFlag {
+                key: email_service::outlook_flags::RECOVERABLE_ITEMS_FLAG,
+                context: email_service::outlook_flags::OUTLOOK_SYNC_CONTEXT,
+                name: "outlook recoverable items",
+                set: move |on| switch.set(on),
+            },
+            flag_refresh,
             worker_cancellation_token.clone(),
         ));
         let mailbox_sync = email_core::mailbox::MailboxSyncService::new(
@@ -400,7 +458,8 @@ async fn main() -> anyhow::Result<()> {
             email_service::outbound::email_api::ProviderMailboxGateway(outlook_import_api),
             mailbox_repository.clone(),
         )
-        .with_live_import_pass(live_import_pass);
+        .with_live_import_pass(live_import_pass)
+        .with_recoverable_items(recoverable_items);
         worker_tracker.spawn(email_service::mailbox_sync_worker::run_health(
             email_core::mailbox::progress::MailboxProgressService::new(
                 mailbox_repository.clone(),
@@ -452,6 +511,22 @@ async fn main() -> anyhow::Result<()> {
         config.internal_api_key.to_string(),
         ConnectionGatewayUrl::new()?.to_string(),
     );
+    // Stalled removals finish once `enable-email-link-removal-recovery` is on.
+    let removal_recovery = email_core::mailbox::lifecycle::RemovalRecovery::default();
+    worker_tracker.spawn(email_service::outlook_flags::run(
+        flags.clone(),
+        email_service::outlook_flags::ServiceFlag {
+            key: email_service::outlook_flags::REMOVAL_RECOVERY_FLAG,
+            context: email_service::outlook_flags::INBOX_LIFECYCLE_CONTEXT,
+            name: "inbox removal recovery",
+            set: {
+                let switch = removal_recovery.clone();
+                move |on| switch.set(on)
+            },
+        },
+        flag_refresh,
+        worker_cancellation_token.clone(),
+    ));
     worker_tracker.spawn(email_service::mailbox_sync_worker::run_lifecycle(
         email_service::composition::inbox_lifecycle(
             engine.clone(),
@@ -460,7 +535,8 @@ async fn main() -> anyhow::Result<()> {
             auth_service_client.clone(),
             sqs_client.clone(),
             connection_gateway_client.clone(),
-        ),
+        )
+        .with_removal_recovery(removal_recovery),
         worker_cancellation_token.clone(),
     ));
 
@@ -488,10 +564,15 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // Backfill workers run against a dedicated pool to keep their writes
-    // off the primary worker pool. CRM writes are part of the backfill
-    // flow, so route them through `db_backfill` too.
+    // off the primary worker pool. CRM writes that are part of the backfill
+    // flow route through `db_backfill` too.
     let crm_service_backfill = crm_core::service::CrmServiceImpl::new(
         crm_outbound::companies_repo::CompaniesRepositoryImpl::new(db_backfill.clone()),
+        metadata_resolver.clone(),
+    );
+    // Contact population runs on its own pool and workers.
+    let crm_service_population = crm_core::service::CrmServiceImpl::new(
+        crm_outbound::companies_repo::CompaniesRepositoryImpl::new(db_crm_population.clone()),
         metadata_resolver,
     );
     worker_tracker.spawn(email_service::email_policy_worker::run(
@@ -513,6 +594,12 @@ async fn main() -> anyhow::Result<()> {
             worker_cancellation_token.clone(),
         ));
     }
+    worker_tracker.spawn(email_service::composition::workers::run_label_refresh(
+        db.clone(),
+        email_api_live.clone(),
+        sqs_client.clone(),
+        worker_cancellation_token.clone(),
+    ));
     worker_tracker.spawn(email_service::mailbox_sync_worker::run_settings(
         email_core::mailbox::settings::MailboxSettingsService::new(
             mailbox_repository.clone(),
@@ -598,7 +685,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writes_enabled(config.outlook_writes_enabled),
         worker_cancellation_token.clone(),
     ));
-    let imap_flags = email_service::composition::imap_enrollment(&config)?;
+    let imap_flags = email_service::composition::imap_enrollment(flags.clone());
     worker_tracker.spawn(email_service::imap_runtime::recover(
         email_core::mailbox::imap_connection::ImapConnectionService {
             repository: email_service::outbound::imap_connection::PgImapConnections(db.clone()),
@@ -690,6 +777,10 @@ async fn main() -> anyhow::Result<()> {
                 notification: notification_ingress_service.clone(),
                 contacts: contacts_ingress.clone(),
                 queue: sqs_client.clone(),
+                crm_population: email_service::outbound::crm_population::requests(
+                    redis_client.clone(),
+                    sqs_client.clone(),
+                ),
                 gateway: connection_gateway_client.clone(),
                 dss: dss_client.clone(),
                 sfs: sfs_client.clone(),
@@ -697,6 +788,22 @@ async fn main() -> anyhow::Result<()> {
                 notifications_enabled: config.notifications_enabled,
             },
         ),
+        worker_cancellation_token.clone(),
+    ));
+
+    // Reading Gmail's label list for a push that records no message change
+    // follows `enable-gmail-label-change-reads`.
+    let label_change_reads = email_core::mailbox::inbox_sync::LabelChangeReads::default();
+    let switch = label_change_reads.clone();
+    worker_tracker.spawn(email_service::outlook_flags::run(
+        flags.clone(),
+        email_service::outlook_flags::ServiceFlag {
+            key: email_service::outlook_flags::LABEL_CHANGE_READS_FLAG,
+            context: email_service::outlook_flags::GMAIL_INBOX_SYNC_CONTEXT,
+            name: "gmail label change reads",
+            set: move |on| switch.set(on),
+        },
+        flag_refresh,
         worker_cancellation_token.clone(),
     ));
 
@@ -714,6 +821,7 @@ async fn main() -> anyhow::Result<()> {
         let system_properties_service_inbox_sync = system_properties_service.clone();
         let crm_service_inbox_sync = crm_service.clone();
         let macro_event_broker_inbox_sync = macro_event_broker.clone();
+        let label_change_reads_inbox_sync = label_change_reads.clone();
         let cancellation_token = worker_cancellation_token.clone();
         worker_tracker.spawn(async move {
             email_service::pubsub::inbox_sync::worker::run_worker_with_cancellation(
@@ -731,6 +839,7 @@ async fn main() -> anyhow::Result<()> {
                 crm_service_inbox_sync,
                 macro_event_broker_inbox_sync,
                 config.notifications_enabled,
+                label_change_reads_inbox_sync,
                 false,
                 cancellation_token,
             )
@@ -756,6 +865,7 @@ async fn main() -> anyhow::Result<()> {
         let system_properties_service_inbox_sync = system_properties_service.clone();
         let crm_service_inbox_sync = crm_service.clone();
         let macro_event_broker_inbox_sync = macro_event_broker.clone();
+        let label_change_reads_inbox_sync = label_change_reads.clone();
         let cancellation_token = worker_cancellation_token.clone();
         worker_tracker.spawn(async move {
             email_service::pubsub::inbox_sync::worker::run_worker_with_cancellation(
@@ -773,6 +883,7 @@ async fn main() -> anyhow::Result<()> {
                 crm_service_inbox_sync,
                 macro_event_broker_inbox_sync,
                 config.notifications_enabled,
+                label_change_reads_inbox_sync,
                 true,
                 cancellation_token,
             )
@@ -871,6 +982,23 @@ async fn main() -> anyhow::Result<()> {
         "backfill workers started"
     );
 
+    for worker in crm_population_workers {
+        worker_tracker.spawn(
+            email_service::pubsub::crm_population::worker::run_worker_with_cancellation(
+                db_crm_population.clone(),
+                worker,
+                sqs_client.clone(),
+                redis_client.clone(),
+                crm_service_population.clone(),
+                worker_cancellation_token.clone(),
+            ),
+        );
+    }
+    tracing::info!(
+        num_workers = config.crm_population_queue_workers,
+        "crm population workers started"
+    );
+
     // nightly crm cleanup: pages crm_cleanup_candidates and depopulates
     // contacts whose links no longer have messages with them
     for worker in crm_cleanup_workers {
@@ -945,6 +1073,7 @@ async fn main() -> anyhow::Result<()> {
     let attachment_bucket_scheduled = config.attachment_bucket.to_string();
     let macro_event_broker_scheduled = macro_event_broker.clone();
     let sqs_client_scheduled = sqs_client.clone();
+    let contacts_ingress_scheduled = contacts_ingress.clone();
     let cancellation_token = worker_cancellation_token.clone();
     // send scheduled emails
     worker_tracker.spawn(async move {
@@ -959,6 +1088,7 @@ async fn main() -> anyhow::Result<()> {
                 macro_event_broker_scheduled,
                 read_receipts,
                 sqs_client_scheduled,
+                contacts_ingress_scheduled,
             ),
             cancellation_token,
         )

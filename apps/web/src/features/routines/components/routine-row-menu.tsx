@@ -45,6 +45,8 @@ export type RoutineRowMenuActions = {
   canOpenInNewSplit(): boolean;
   /** Omit where the host can't open a routine in a new desktop tab. */
   onOpenInNewTab?(row: RoutineRow): void;
+  /** Omit where the host can't open an agent conversation beside the list. */
+  onAskMacro?(row: RoutineRow): void;
   onRun(row: RoutineRow): void;
   /** "Run now" was chosen and the server hasn't answered yet. */
   runPending(row: RoutineRow): boolean;
@@ -117,6 +119,9 @@ function routineMenuEntry(
         actions.onOpenInNewTab?.(row)
       )
     )
+    .with('ask-macro', () =>
+      entry(t('entityActions.askMacro'), (row) => actions.onAskMacro?.(row))
+    )
     .with('run-now', () =>
       entry(
         t('routineMenu.runNow'),
@@ -176,6 +181,7 @@ function createRoutineMenuEntries(
         nested: Boolean(props.nested),
         splits: desktop && Boolean(actions().onOpenInNewSplit),
         tabs: desktop && Boolean(actions().onOpenInNewTab) && canOpenInNewTab(),
+        askMacro: Boolean(actions().onAskMacro),
         share: Boolean(actions().onShare),
       });
     },
@@ -293,7 +299,8 @@ export function RoutineRowMenu(props: ParentProps<RoutineRowMenuProps>) {
 
 /**
  * The same actions as the row's right-click menu, behind a "…" button for a
- * routine card. It shows on the card's hover or focus, and stays while open.
+ * routine card. It is always visible on touch and appears on hover or focus
+ * with a pointer.
  */
 export function RoutineRowMenuButton(
   props: RoutineRowMenuProps & { actions: RoutineRowMenuActions }
@@ -305,7 +312,7 @@ export function RoutineRowMenuButton(
         variant="ghost"
         size="icon-xs"
         aria-label={t('routinesList.moreFor', { name: props.row.name })}
-        class="opacity-0 group-hover/routine-card:opacity-100 focus-visible:opacity-100 data-expanded:opacity-100"
+        class="not-touch:opacity-0 group-hover/routine-card:opacity-100 focus-visible:opacity-100 data-expanded:opacity-100"
         onClick={(event: MouseEvent) => event.stopPropagation()}
       >
         <DotsThreeIcon class="size-4" />

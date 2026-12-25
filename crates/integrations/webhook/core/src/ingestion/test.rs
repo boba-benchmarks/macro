@@ -541,7 +541,6 @@ type TestService = WebhookEventIngestionServiceImpl<
     MockAccessService,
     MockRepository,
     MockEnqueuer,
-    NoPreview,
     Members,
     Unconfigured,
 >;
@@ -667,6 +666,7 @@ fn document_event_cases() -> Vec<EventCase> {
         EventCase::new(
             TestBrokerEvent::Document(Event::with_schema_version(
                 DocumentTopicEvent::Updated(DocumentUpdatedMetadata {
+                    is_task: None,
                     appearance_change: None,
                     document_id: DOCUMENT_ID.to_string(),
                     owner: Owner::User(user_id("macro|owner@example.com")),
@@ -844,6 +844,7 @@ fn message_event_cases() -> Vec<EventCase> {
     let channel = MessageParent::Channel(channel_id);
     let document = MessageParent::parse("document", DOCUMENT_ID).unwrap();
     let posted = |parent: MessageParent| MessagePostedMetadata {
+        silent: false,
         parent,
         message_id,
         thread_id: None,
@@ -918,6 +919,7 @@ fn message_event_cases() -> Vec<EventCase> {
         EventCase::new(
             TestBrokerEvent::Message(Event::with_schema_version(
                 MessageTopicEvent::AttachmentCreated(MessageAttachmentCreatedMetadata {
+                    triggered_by: None,
                     parent: channel.clone(),
                     message_id,
                     thread_id: None,
@@ -996,6 +998,7 @@ fn message_event_cases() -> Vec<EventCase> {
                     thread_id: None,
                     root_id: message_id,
                     sender: sender(member),
+                    triggered_by: None,
                     content: "hello bot".to_string(),
                     mentioned: SimpleMention {
                         entity_type: "bot".to_string(),
@@ -1463,6 +1466,7 @@ async fn fans_out_exact_envelope_once_per_personal_and_team_webhook() {
 #[tokio::test]
 async fn an_unshared_document_update_does_not_tell_subscribers_who_was_left_out() {
     let event = Event::new(DocumentTopicEvent::Updated(DocumentUpdatedMetadata {
+        is_task: None,
         appearance_change: None,
         document_id: DOCUMENT_ID.to_string(),
         owner: Owner::User(user_id("macro|owner@example.com")),
@@ -1652,6 +1656,7 @@ fn agent_trigger_document_event() -> Event<agent_trigger_core::broker_events::Ag
         NewAgentSessionEvent::Mentioned(AgentMentionedEvent {
             bot_id: bot_id::BotId::new_from_uuid(uuid::Uuid::from_u128(0xB07)),
             message: messages_core::events::MessagePostedMetadata {
+                silent: false,
                 parent: messages_core::models::MessageParent::parse("document", "doc-1").unwrap(),
                 message_id: uuid::Uuid::from_u128(2),
                 thread_id: None,
@@ -2358,31 +2363,13 @@ fn agent_conversation_messages_stay_undelivered() {
     assert!(normalize(&event).unwrap().is_none());
 }
 
-mod preview_and_wildcards {
+mod wildcards {
+    use super::super::admitted_webhooks;
     use super::*;
     use crate::models::WebhookFilter;
-    use event_stream_core::ports::PreviewFlag;
-    use macro_event_broker_core::access::Stage;
 
-    const FLAGGED: &str = "macro|flagged@example.com";
-
-    #[derive(Clone, Copy)]
-    struct OnlyFlagged;
-
-    impl PreviewFlag for OnlyFlagged {
-        async fn enabled_for(&self, user: &MacroUserIdStr<'static>) -> bool {
-            user.as_ref() == FLAGGED
-        }
-    }
-
-    fn webhook_with(
-        id: &str,
-        owner: &str,
-        events: &[&str],
-        entity_types: Option<&[&str]>,
-    ) -> Webhook {
-        let mut webhook = webhook(id, owner);
-        webhook.created_by_user_id = owner.to_string();
+    fn webhook_with(id: &str, events: &[&str], entity_types: Option<&[&str]>) -> Webhook {
+        let mut webhook = webhook(id, PERSONAL_WORKSPACE_ID);
         webhook.filters = vec![WebhookFilter {
             events: events.iter().map(|event| (*event).to_string()).collect(),
             ids: None,
@@ -2409,104 +2396,28 @@ mod preview_and_wildcards {
         webhooks.iter().map(|webhook| webhook.id.as_str()).collect()
     }
 
-    fn flagged_service() -> WebhookEventIngestionServiceImpl<
-        MockAccessService,
-        MockRepository,
-        MockEnqueuer,
-        OnlyFlagged,
-        Members,
-        Unconfigured,
-    > {
-        service(
-            MockAccessService::with_users(Vec::new()),
-            MockRepository::new(Vec::new()),
-            MockEnqueuer::default(),
-        )
-        .with_preview_flag(Arc::new(OnlyFlagged))
-    }
-
-    #[tokio::test]
-    async fn a_wildcard_matches_only_for_a_flagged_creator() {
+    #[test]
+    fn wildcards_match_their_family_and_every_event() {
         let candidates = vec![
-            webhook_with("wh_flagged", FLAGGED, &["document.*"], None),
-            webhook_with("wh_unflagged", PERSONAL_WORKSPACE_ID, &["document.*"], None),
-            webhook_with(
-                "wh_exact",
-                PERSONAL_WORKSPACE_ID,
-                &["document.updated"],
-                None,
-            ),
+            webhook_with("wh_family", &["document.*"], None),
+            webhook_with("wh_star", &["*"], None),
+            webhook_with("wh_other_family", &["channel.*"], None),
+            webhook_with("wh_exact", &["document.updated"], None),
         ];
 
-        let admitted = flagged_service()
-            .admitted_webhooks(candidates, &document_updated(), Stage::Stable)
-            .await;
+        let admitted = admitted_webhooks(candidates, &document_updated());
 
-        assert_eq!(ids(&admitted), vec!["wh_flagged", "wh_exact"]);
+        assert_eq!(ids(&admitted), vec!["wh_family", "wh_star", "wh_exact"]);
     }
 
-    #[tokio::test]
-    async fn a_preview_event_reaches_only_flagged_creators() {
+    #[test]
+    fn entity_types_narrow_a_match() {
         let candidates = vec![
-            webhook_with("wh_flagged", FLAGGED, &["document.updated"], None),
-            webhook_with(
-                "wh_unflagged",
-                PERSONAL_WORKSPACE_ID,
-                &["document.updated"],
-                None,
-            ),
+            webhook_with("wh_document", &["document.updated"], Some(&["document"])),
+            webhook_with("wh_channel", &["document.updated"], Some(&["channel"])),
         ];
 
-        let admitted = flagged_service()
-            .admitted_webhooks(candidates, &document_updated(), Stage::Preview)
-            .await;
-
-        assert_eq!(ids(&admitted), vec!["wh_flagged"]);
-    }
-
-    #[tokio::test]
-    async fn with_the_flag_off_for_everyone_preview_events_and_wildcards_never_match() {
-        let candidates = vec![
-            webhook_with("wh_star", FLAGGED, &["*"], None),
-            webhook_with("wh_exact", FLAGGED, &["document.updated"], None),
-        ];
-        let unflagged = service(
-            MockAccessService::with_users(Vec::new()),
-            MockRepository::new(Vec::new()),
-            MockEnqueuer::default(),
-        );
-
-        let stable = unflagged
-            .admitted_webhooks(candidates.clone(), &document_updated(), Stage::Stable)
-            .await;
-        let preview = unflagged
-            .admitted_webhooks(candidates, &document_updated(), Stage::Preview)
-            .await;
-
-        assert_eq!(ids(&stable), vec!["wh_exact"]);
-        assert!(preview.is_empty());
-    }
-
-    #[tokio::test]
-    async fn entity_types_narrow_a_match() {
-        let candidates = vec![
-            webhook_with(
-                "wh_document",
-                PERSONAL_WORKSPACE_ID,
-                &["document.updated"],
-                Some(&["document"]),
-            ),
-            webhook_with(
-                "wh_channel",
-                PERSONAL_WORKSPACE_ID,
-                &["document.updated"],
-                Some(&["channel"]),
-            ),
-        ];
-
-        let admitted = flagged_service()
-            .admitted_webhooks(candidates, &document_updated(), Stage::Stable)
-            .await;
+        let admitted = admitted_webhooks(candidates, &document_updated());
 
         assert_eq!(ids(&admitted), vec!["wh_document"]);
     }
@@ -2537,7 +2448,6 @@ async fn an_access_floor_audience_reaches_only_accessors_at_that_level() {
     service
         .resolve_audience_and_enqueue(
             event,
-            macro_event_broker_core::access::Stage::Stable,
             &Audience::EntityAtLeast {
                 entity_type: EntityType::Form,
                 entity_id: "0193b3a0-0000-7000-8000-0000000f0f00".to_string(),
@@ -2565,7 +2475,7 @@ async fn an_access_floor_audience_reaches_only_accessors_at_that_level() {
 mod team_and_installation_audiences {
     use super::*;
     use event_stream_core::ports::{GithubClaims, InstallationOwners, TeamDirectory, TeamRole};
-    use macro_event_broker_core::access::{MinTeamRole, Stage};
+    use macro_event_broker_core::access::MinTeamRole;
 
     const TEAM: uuid::Uuid = uuid::Uuid::from_u128(0x7ea);
     const ADMIN: &str = "macro|admin@example.com";
@@ -2658,7 +2568,7 @@ mod team_and_installation_audiences {
         )
         .with_audience_directories(directories.clone(), directories.clone());
         service
-            .resolve_audience_and_enqueue(event("team.invite_created"), Stage::Stable, &audience)
+            .resolve_audience_and_enqueue(event("team.invite_created"), &audience)
             .await
             .unwrap();
         let mut workspaces = lock(&repository.state)
@@ -2752,7 +2662,6 @@ mod team_and_installation_audiences {
         service
             .resolve_audience_and_enqueue(
                 event("github_webhook.received"),
-                Stage::Stable,
                 &Audience::GithubInstallation {
                     installation_id: INSTALLATION.to_string(),
                 },
@@ -2779,7 +2688,6 @@ mod team_and_installation_audiences {
         let result = service
             .resolve_audience_and_enqueue(
                 event("team.invite_created"),
-                Stage::Stable,
                 &Audience::Team {
                     team_id: TEAM,
                     min_role: MinTeamRole::Admin,
@@ -2810,7 +2718,6 @@ mod team_and_installation_audiences {
         service
             .resolve_audience_and_enqueue(
                 event("team.updated"),
-                Stage::Stable,
                 &Audience::Team {
                     team_id: TEAM,
                     min_role: MinTeamRole::Member,
@@ -2841,6 +2748,7 @@ async fn a_revocation_just_before_an_event_excludes_the_user_from_matching() {
     let event = Event::new(DocumentTopicEvent::Updated(DocumentUpdatedMetadata {
         appearance_change: None,
         document_id: DOCUMENT_ID.to_string(),
+        is_task: None,
         owner: Owner::User(user_id(kept)),
         actor_user_id: Some(user_id(kept)),
         actor: None,
@@ -2879,6 +2787,7 @@ async fn an_event_no_webhook_names_resolves_no_audience() {
     let event = Event::new(DocumentTopicEvent::Updated(DocumentUpdatedMetadata {
         appearance_change: None,
         document_id: DOCUMENT_ID.to_string(),
+        is_task: None,
         owner: Owner::User(user_id("macro|reader@example.com")),
         actor_user_id: None,
         actor: None,
@@ -3022,6 +2931,7 @@ mod team_workspaces {
         let message_id = Uuid::parse_str("55555555-5555-5555-5555-555555555555").unwrap();
         TestBrokerEvent::Message(Event::with_schema_version(
             MessageTopicEvent::Posted(MessagePostedMetadata {
+                silent: false,
                 parent: MessageParent::parse("crm_company", &company.to_string()).unwrap(),
                 message_id,
                 thread_id: None,
@@ -3086,11 +2996,7 @@ mod team_workspaces {
         };
 
         service
-            .resolve_audience_and_enqueue(
-                event,
-                macro_event_broker_core::access::Stage::Stable,
-                &Audience::Owner { user_id: owner },
-            )
+            .resolve_audience_and_enqueue(event, &Audience::Owner { user_id: owner })
             .await
             .unwrap();
 
@@ -3236,4 +3142,53 @@ async fn a_mail_change_hint_reaches_no_webhook() {
 
     assert!(lock(&repository.state).match_calls.is_empty());
     assert!(lock(&enqueuer.state).attempted_messages.is_empty());
+}
+
+/// Webhooks naming events, by exact name, for topic-level interest tests.
+struct Names(&'static [&'static str]);
+
+impl crate::ports::WebhookInterest for Names {
+    type Err = std::convert::Infallible;
+    async fn any_webhook_names(&self, event_name: &str) -> Result<bool, Self::Err> {
+        Ok(self.0.contains(&event_name))
+    }
+}
+
+/// A public topic nobody's webhooks name an event of is not wanted, so its
+/// records can be skipped before decoding; one named event makes it wanted.
+#[tokio::test]
+async fn a_public_topic_is_wanted_only_when_a_webhook_names_one_of_its_events() {
+    let unwanted = service(
+        MockAccessService::with_users(Vec::new()),
+        MockRepository::new(Vec::new()),
+        MockEnqueuer::default(),
+    )
+    .with_interest(Arc::new(Names(&["document.updated"])));
+    assert!(!unwanted.wants_public_topic("macro.email").await.unwrap());
+
+    let wanted = service(
+        MockAccessService::with_users(Vec::new()),
+        MockRepository::new(Vec::new()),
+        MockEnqueuer::default(),
+    )
+    .with_interest(Arc::new(Names(&["email.link_connected"])));
+    assert!(wanted.wants_public_topic("macro.email").await.unwrap());
+}
+
+/// A topic with no registered public events is always wanted: it can't be
+/// judged by name.
+#[tokio::test]
+async fn a_topic_without_registered_public_events_is_always_wanted() {
+    let service = service(
+        MockAccessService::with_users(Vec::new()),
+        MockRepository::new(Vec::new()),
+        MockEnqueuer::default(),
+    )
+    .with_interest(Arc::new(Names(&[])));
+    assert!(
+        service
+            .wants_public_topic("macro.not_a_topic")
+            .await
+            .unwrap()
+    );
 }

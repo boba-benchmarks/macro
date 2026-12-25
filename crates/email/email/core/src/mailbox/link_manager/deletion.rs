@@ -57,7 +57,11 @@ where
     B: MacroEventBroker,
 {
     /// notifies downstream dependencies of link deletion, and deletes link (and all data) from database
-    #[tracing::instrument(skip(self), fields(link = ?link), err)]
+    #[tracing::instrument(
+        skip(self, link),
+        fields(link_id = %link.id, provider = link.provider.as_str()),
+        err
+    )]
     async fn handle_delete(
         &self,
         link: &Link,
@@ -88,13 +92,19 @@ where
         // upcoming `purge_link` deletes the link row, so the link-scoped source rows go
         // away regardless), so we log and continue rather than bailing.
         let macro_id_str = link.macro_id.to_string();
-        match self.crm.get_team_id_for_user(&macro_id_str).await {
-            Ok(Some(team_id)) => {
-                if let Err(e) = self.crm.depopulate_link_in_team(&team_id, &link.id).await {
-                    tracing::error!(error=?e, team_id=%team_id, link_id=%link.id, "Failed to depopulate CRM rows before link delete; orphan crm_contacts/crm_companies may remain");
+        match self
+            .crm
+            .get_team_ids_for_link(&link.id, &macro_id_str, false)
+            .await
+        {
+            Ok(teams) if !teams.is_empty() => {
+                for team_id in teams {
+                    if let Err(e) = self.crm.depopulate_link_in_team(&team_id, &link.id).await {
+                        tracing::error!(error=?e, team_id=%team_id, link_id=%link.id, "Failed to depopulate CRM rows before link delete; orphan crm_contacts/crm_companies may remain");
+                    }
                 }
             }
-            Ok(None) => {
+            Ok(_) => {
                 tracing::debug!("User has no team; skipping CRM teardown before link delete");
             }
             Err(e) => {

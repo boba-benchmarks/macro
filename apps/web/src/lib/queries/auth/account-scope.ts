@@ -11,6 +11,7 @@ import { channelKeys } from '../channel/keys';
 import { forgetOwnChannelWrites } from '../channel/own-writes';
 import { queryClient } from '../client';
 import { emailKeys } from '../email/keys';
+import { forgetInboxRemovals } from '../email/link-removal';
 import { storageKeys } from '../storage/keys';
 import { authKeys } from './keys';
 
@@ -22,7 +23,7 @@ const ACCOUNT_SOURCE_PREFIXES = [
   emailKeys.inboxSuggestion._def,
   authKeys.emailConnectionProviders._def,
   emailKeys.linksHealthProbe._def,
-  emailKeys.userLabels._def,
+  emailKeys.correspondents._def,
   authKeys.userNameSelf._def,
   scheduledActionKeys.draftJobs.queryKey,
   storageKeys.deleted.list.queryKey,
@@ -120,6 +121,7 @@ export async function resetQueryAccountSession(): Promise<void> {
   const epoch = session().epoch + 1;
   setSession({ epoch, pending: true });
   forgetOwnChannelWrites(queryClient);
+  forgetInboxRemovals(queryClient);
   const cache = queryClient.getQueryCache();
   for (const query of cache.findAll({
     predicate: (query) =>

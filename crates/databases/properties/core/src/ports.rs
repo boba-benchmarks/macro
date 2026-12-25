@@ -30,6 +30,22 @@ use super::model::{
     UpdatePropertyOptionOutcome, ViewReceipt,
 };
 
+/// Outcome of an atomic task dependency replacement.
+#[derive(Debug)]
+pub enum TaskDependencyLinkOutcome {
+    /// The requested property now reflects the persisted edges.
+    Updated(
+        EntityPropertyMutationSnapshot,
+        Vec<EntityPropertyMutationSnapshot>,
+    ),
+    /// The relationship changed after authorization; retry with fresh permissions.
+    Stale,
+    /// The requested edge forms a dependency cycle.
+    Cycle,
+    /// An endpoint lacks its required task property assignment.
+    MissingTask,
+}
+
 /// Repository trait for property operations.
 ///
 /// This trait abstracts the database layer, allowing for different implementations
@@ -37,20 +53,6 @@ use super::model::{
 #[cfg_attr(any(test, feature = "mock"), mockall::automock(type Err = anyhow::Error;))]
 pub trait PropertiesRepo: Send + Sync + 'static {
     type Err;
-
-    /// Company values whose current snapshot is recorded by the additive deal copy.
-    /// Other entity types never participate in company-field retirement.
-    fn copied_company_deal_properties(
-        &self,
-        companies: &[Uuid],
-    ) -> impl Future<Output = Result<Vec<(Uuid, Uuid)>, Self::Err>> + Send;
-
-    /// Recorded retired definition identities for company definition listings.
-    /// Names alone do not establish retirement; other entity catalogs keep them.
-    fn retired_company_deal_definitions(
-        &self,
-        definitions: &[Uuid],
-    ) -> impl Future<Output = Result<Vec<Uuid>, Self::Err>> + Send;
 
     /// Get a property definition by ID.
     /// Returns `None` if the property definition doesn't exist.
@@ -297,6 +299,8 @@ pub trait PropertiesRepo: Send + Sync + 'static {
     /// If the property doesn't exist, it will be created and attached to the entity.
     /// If it exists, the value will be updated. Returns the persisted
     /// assignment together with the pre-write value.
+    /// Task completion must reject unfinished dependencies when the owning team's
+    /// completion policy is enabled, in the same transaction as persistence.
     fn upsert_entity_property(
         &self,
         entity_id: &str,
@@ -305,15 +309,26 @@ pub trait PropertiesRepo: Send + Sync + 'static {
         value: Option<PropertyValue>,
     ) -> impl Future<Output = Result<EntityPropertyMutationSnapshot, Self::Err>> + Send;
 
-    /// Append entity references atomically while preserving current references.
-    /// Duplicates are ignored and the snapshot captures the locked previous value.
-    fn add_entity_property_references(
+    /// Attach a property to an entity without a value, only where the entity
+    /// lacks it. Answers whether it was attached; a stored value is untouched.
+    fn attach_entity_property_if_absent(
         &self,
         entity_id: &str,
         entity_type: EntityType,
         property_definition_id: Uuid,
-        references: Vec<EntityReference>,
-    ) -> impl Future<Output = Result<EntityPropertyMutationSnapshot, Self::Err>> + Send;
+    ) -> impl Future<Output = Result<bool, Self::Err>> + Send;
+
+    /// Append `agent` to an Assignees value atomically, preserving the
+    /// references already there, unless the value already holds an agent
+    /// (a `bot|` user): then nothing is written and the answer is `None`.
+    /// The snapshot captures the locked previous value.
+    fn add_agent_assignee_unless_assigned(
+        &self,
+        entity_id: &str,
+        entity_type: EntityType,
+        property_definition_id: Uuid,
+        agent: EntityReference,
+    ) -> impl Future<Output = Result<Option<EntityPropertyMutationSnapshot>, Self::Err>> + Send;
 
     /// Atomically add one option to a multi-select entity property value,
     /// attaching the property if needed. Re-adding a present option is deduped.
@@ -379,6 +394,37 @@ pub trait PropertiesRepo: Send + Sync + 'static {
         subtask_ids: Vec<Uuid>,
     ) -> impl Future<Output = Result<Option<EntityProperty>, Self::Err>> + Send;
 
+    /// Keep only desired task IDs that still have a task assignment.
+    fn existing_task_dependency_targets(
+        &self,
+        task_ids: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<Uuid>, Self::Err>> + Send;
+
+    /// Read current endpoints for snapshot validation and changed-endpoint authorization.
+    fn task_dependency_targets(
+        &self,
+        task_id: Uuid,
+        property_definition_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<Uuid>, Self::Err>> + Send;
+
+    /// Replace a task's dependencies or dependents using the complete expected snapshot.
+    /// The repository serializes writers and checks the snapshot and cycles.
+    fn link_task_dependencies(
+        &self,
+        task_id: Uuid,
+        property_definition_id: Uuid,
+        expected: Vec<Uuid>,
+        desired: Vec<Uuid>,
+    ) -> impl Future<Output = Result<TaskDependencyLinkOutcome, Self::Err>> + Send;
+
+    /// Apply requested edge changes to the current graph under endpoint locks.
+    fn apply_task_dependency_delta(
+        &self,
+        task_id: Uuid,
+        property_definition_id: Uuid,
+        delta: super::model::TaskDependencyDelta,
+    ) -> impl Future<Output = Result<TaskDependencyLinkOutcome, Self::Err>> + Send;
+
     /// Get a property value for a specific entity and property definition.
     /// Returns `None` if the property is not attached to the entity.
     fn get_entity_property_value(
@@ -387,6 +433,29 @@ pub trait PropertiesRepo: Send + Sync + 'static {
         entity_type: EntityType,
         property_definition_id: Uuid,
     ) -> impl Future<Output = Result<Option<PropertyValue>, Self::Err>> + Send;
+
+    /// The task's own catalog option for a Status option outside its
+    /// catalog, else `option_id`'s own row.
+    fn task_catalog_status_option(
+        &self,
+        task_id: &str,
+        option_id: Uuid,
+    ) -> impl Future<Output = Result<PropertyOption, Self::Err>> + Send;
+
+    /// `task_catalog_status_option_by_name`: the option of the task's catalog
+    /// a writer means by a Status name, `None` when nothing has the name.
+    fn task_catalog_status_option_by_name(
+        &self,
+        task_id: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<PropertyOption>, Self::Err>> + Send;
+
+    /// Whether a task's stored Status group is completed or canceled. A task
+    /// without Status is open.
+    fn task_status_is_closed(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<bool, Self::Err>> + Send;
 
     /// Get only set values for the requested definition IDs on one entity.
     /// Empty IDs return an empty map.
@@ -415,10 +484,14 @@ pub trait PropertiesRepo: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<PropertyDefinitionWithOptions>, Self::Err>> + Send;
 
     /// Get all properties attached to multiple entities, keyed by entity id and type.
-    /// Returns properties sorted by display name for each entity.
-    fn get_entity_properties_batch(
+    /// Returns properties sorted by display name for each entity. Options are
+    /// attached for `viewer` when set (see `get_entity_properties_with_definitions`).
+    // Explicit lifetime required by mockall's automock expansion.
+    #[allow(clippy::needless_lifetimes)]
+    fn get_entity_properties_batch<'a>(
         &self,
         entity_refs: Vec<EntityReference>,
+        viewer: Option<&'a str>,
     ) -> impl Future<
         Output = Result<HashMap<EntityPropertiesKey, Vec<EntityPropertyWithDefinition>>, Self::Err>,
     > + Send;
@@ -439,11 +512,15 @@ pub trait PropertiesRepo: Send + Sync + 'static {
     > + Send;
 
     /// Get an entity's properties with definitions, values, and options,
-    /// sorted by display name.
-    fn get_entity_properties_with_definitions(
+    /// sorted by display name. A select property carries its unowned options,
+    /// the selected ones, and `viewer`'s own and their teams' when set.
+    // Explicit lifetime required by mockall's automock expansion.
+    #[allow(clippy::needless_lifetimes)]
+    fn get_entity_properties_with_definitions<'a>(
         &self,
         entity_id: &str,
         entity_type: EntityType,
+        viewer: Option<&'a str>,
     ) -> impl Future<Output = Result<Vec<EntityPropertyWithDefinition>, Self::Err>> + Send;
 
     /// Look up an entity property by its ID.
@@ -464,7 +541,7 @@ pub trait PropertiesRepo: Send + Sync + 'static {
     fn delete_entity_properties(
         &self,
         entity_reference: &EntityReference,
-    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+    ) -> impl Future<Output = Result<Vec<crate::model::EntityPropertyMutationSnapshot>, Self::Err>> + Send;
 
     /// Resolve document subtype facts in one batch.
     ///
@@ -533,6 +610,34 @@ pub trait PermissionService: Send + Sync + 'static {
         entity_type: AccessEntityType,
     ) -> impl Future<Output = Result<EditReceipt, Self::Err>> + Send;
 
+    /// Mint view receipts for every document, retaining actual permission levels.
+    /// Errors if any requested document is missing or inaccessible.
+    fn mint_document_view_receipts<'a>(
+        &self,
+        user_id: &MacroUserIdStr<'a>,
+        document_ids: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<ViewReceipt>, Self::Err>> + Send;
+    /// Mint edit receipts for every document, preserving each actual permission level.
+    /// Errors if any document is omitted or lacks edit access.
+    fn mint_document_edit_receipts<'a>(
+        &self,
+        user_id: &MacroUserIdStr<'a>,
+        document_ids: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<EditReceipt>, Self::Err>> + Send;
+
+    /// Refuse newly added CRM company or contact references only when any
+    /// target is a private record (or contact under a private company) that
+    /// `user_id` cannot view (`None` restricts team/channel bots to
+    /// Team-visible records). Missing and Team-visible records succeed.
+    // Explicit lifetime required by mockall's automock expansion.
+    #[allow(clippy::needless_lifetimes)]
+    fn check_crm_reference_visibility<'a>(
+        &self,
+        user_id: Option<&'a MacroUserIdStr<'a>>,
+        company_ids: &[Uuid],
+        contact_ids: &[Uuid],
+    ) -> impl Future<Output = Result<(), Self::Err>> + Send;
+
     /// Grant edit permissions to users for a task.
     /// This is used when task assignees are updated to ensure they can edit the task.
     fn grant_permissions_to_task<'a>(
@@ -569,6 +674,29 @@ pub trait InitiativeAssigneeService: std::fmt::Debug + Send + Sync + 'static {
         access: &'a EditReceipt,
         user_ids: Vec<MacroUserIdStr<'static>>,
     ) -> Pin<Box<dyn Future<Output = Result<(), super::error::PropertiesErr>> + Send + 'a>>;
+}
+
+/// An agent named in an Assignees write, as the person making the write sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssigneeAgent {
+    /// The agent's display name, for messages.
+    pub name: String,
+    /// Whether the person may assign it: a system agent that runs sessions,
+    /// or an active agent they own or share through their team.
+    pub assignable: bool,
+}
+
+/// Agent facts the bots domain owns, needed to accept an agent in Assignees.
+/// Hosts hold it as `Arc<dyn AgentAssignees>`, hence the boxed futures.
+pub trait AgentAssignees: std::fmt::Debug + Send + Sync + 'static {
+    /// The active agent `bot_id`, with whether `user` may assign it (always
+    /// false without a user), or `None` when there is no such active agent:
+    /// deleted, never existed, or a bot that runs no sessions.
+    fn agent<'a>(
+        &'a self,
+        user: Option<&'a MacroUserIdStr<'static>>,
+        bot_id: bot_id::BotId,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<AssigneeAgent>, anyhow::Error>> + Send + 'a>>;
 }
 
 /// Whether a user's dates without a time are written and read as calendar

@@ -5,18 +5,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@core/constant/featureFlags', () => ({
-  enableSupportedSoupForeignEntities: {
-    key: 'enable-supported-soup-foreign-entities',
-  },
   isCalendarSearchUiEnabled: () => mocks.calendarSearchEnabled,
-  isFeatureEnabled: (flag: { key?: string }) => {
-    switch (flag.key) {
-      case 'enable-supported-soup-foreign-entities':
-        return false;
-      default:
-        return false;
-    }
-  },
 }));
 
 afterEach(() => {
@@ -122,7 +111,12 @@ describe('task view presets', () => {
     ]);
     expect(preset?.clientFilters).toEqual({
       and: ['task', 'my-tasks'],
-      or: ['task-not-started', 'task-in-progress', 'task-in-review'],
+      or: [
+        'task-backlog',
+        'task-not-started',
+        'task-in-progress',
+        'task-in-review',
+      ],
     });
     expect(preset?.groupBy).toBe(`property:${SYSTEM_PROPERTY_IDS.PRIORITY}`);
     expect(

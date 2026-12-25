@@ -1,0 +1,988 @@
+# Fork benchmark of macro-inc/macro at e09a25fd0. The same three shards as
+# email_e2e_browser.yml, with 90/60 minute limits for the cold first run that builds
+# the branch's saved machine. Unscored. Run on the matching source tree.
+# Generated upstream from tooling/xtask/crates/xtask_workflows/src/workflows/email_e2e_browser.rs
+name: Email end-to-end (browser) (prime)
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: limited
+  CARGO_PROFILE_TEST_DEBUG: limited
+  RUST_BACKTRACE: '1'
+  RUSTFLAGS: -C link-arg=-fuse-ld=lld
+on:
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Turbo (true) or Standard (false)
+        type: boolean
+        default: false
+      known_bugs:
+        description: Also report the tests kept for known bugs, as the daily sweep does
+        type: boolean
+jobs:
+  email-e2e-browser:
+    name: Email end-to-end (browser) (${{ matrix.shard }}/3) (${{ inputs.turbo && 'Turbo' || 'Standard' }})
+    runs-on: coldtea-boba
+    env:
+      EMAIL_E2E_SHARD: ${{ matrix.shard }}/3
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
+      SQLX_OFFLINE: 'true'
+      SCCACHE_IDLE_TIMEOUT: '0'
+      EMAIL_E2E_DATABASE_URL: postgres://user:password@127.0.0.1:5432/macrodb
+      EMAIL_E2E_REDIS_URL: redis://127.0.0.1:6379
+      EMAIL_E2E_SQS_URL: http://127.0.0.1:9324
+      EMAIL_E2E_KAFKA_BROKERS: '127.0.0.1:9092'
+      EMAIL_E2E_BROWSER_WORKERS: '8'
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: pgvector/pgvector:pg14
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: macrodb
+        ports:
+          - '5432:5432'
+        options: --health-cmd pg_isready --health-interval 1s --health-start-period 30s --health-timeout 5s --health-retries 5 --shm-size 1g -v /dev/shm/pgdata:/var/lib/postgresql/data
+      redis:
+        image: redis:7
+        ports:
+          - '6379:6379'
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-start-period 30s --health-timeout 5s --health-retries 5
+      sqs:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - '9324:9324'
+      kafka:
+        image: apache/kafka:3.9.1
+        env:
+          KAFKA_NODE_ID: '1'
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+        ports:
+          - '9092:9092'
+        options: --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1" --health-interval 2s --health-start-period 60s --health-timeout 10s --health-retries 20
+    strategy:
+      matrix:
+        shard:
+          - 1
+          - 2
+          - 3
+      fail-fast: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          clean: 'false'
+          persist-credentials: 'false'
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '10000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      # Upstream mounts these folders from its cache volume. Boba's pantry keeps
+      # the same folders from one run to the next.
+      - name: Mount Boba pantry
+        uses: ./.github/actions/boba-pantry
+        with:
+          path: |-
+            /nix
+            ./target
+            /home/runner/.cargo/registry
+            /home/runner/.cargo/git
+            /home/runner/.cargo/.global-cache
+        continue-on-error: true
+      - name: Reuse the kept cargo target
+        run: |
+          node --disable-warning=ExperimentalWarning --input-type=module-typescript <<'NODE_SCRIPT'
+          // Lets cargo reuse the `target` directory a CI job keeps on its cache
+          // volume. Cargo counts a workspace crate as built when none of its
+          // sources is newer than its last build, and a checkout stamps every file with
+          // the current time, so without this every workspace crate rebuilds.
+          //
+          // The volume keeps, next to `target`, the time each tracked path's current
+          // contents were first seen (`RECORD`). A path whose mode and object match the
+          // record keeps that time; a changed or added path, and every directory above a
+          // change (its tree object changes), gets the current time. A build made while
+          // the contents were what they are now is newer than that time and stays fresh.
+          // A build of other contents is older than it: units only an earlier, different
+          // build left behind (other features, other dependencies) rebuild too.
+          //
+          // Some changes cargo can't see:
+          // - sqlx reads `.sqlx` query data without telling rustc. A new query's data
+          //   comes with the query's new source, so only changed data dates every path
+          //   now and rebuilds every workspace crate. Removed data is not: another
+          //   pull request's query, missing from this tree, is the common case. A job
+          //   rebuilds everything when its own pull request changes data (see
+          //   `CARGO_TARGET_REBUILD_ALL` below); data that the base branch removed while
+          //   an unchanged query still needs it fails only a full build.
+          // - rustc lists the file a symlink pointed to when it built, so a symlink that
+          //   changed, appeared or went away dates the files it pointed to, before and
+          //   after, now. A link is resolved by its text alone: one through another
+          //   symlinked directory, or out of the repository, dates nothing.
+          // Migrations need nothing here: `sqlx::migrate!` includes each file and
+          // `macro_db_migrator`'s build script watches the directory. A build that checks
+          // queries against a live database depends on the schema too; Cloud Storage's
+          // test job dates those crates itself.
+          //
+          // A job sets `CARGO_TARGET_REBUILD_ALL` to a reason to rebuild every workspace
+          // crate anyway: Cloud Storage's jobs do when the pull request changes query
+          // data.
+          //
+          // Units dated after now (another clock, or anything else writing `target`)
+          // would look fresh against every change, so `target` starts over then.
+          //
+          // A job that builds into `target` without dating its checkout first (one whose
+          // workflow predates this step, or a re-run of one) leaves units the record
+          // doesn't describe. So the last step of a job that did date it writes `SEAL`,
+          // and a unit newer than the seal rebuilds every workspace crate.
+          //
+          // It runs on a fresh checkout: it dates the index, not the work tree.
+
+          import { execFileSync } from "node:child_process";
+          import {
+          	existsSync,
+          	lutimesSync,
+          	mkdirSync,
+          	readdirSync,
+          	readFileSync,
+          	readlinkSync,
+          	rmSync,
+          	statfsSync,
+          	statSync,
+          	writeFileSync,
+          } from "node:fs";
+          import { dirname, join, posix } from "node:path";
+
+          export const TARGET = "target";
+          export const RECORD = `${TARGET}/.macro-source-times`;
+          // Written by the last step of a job that dated its checkout; a unit newer than
+          // it was built by a job that did not.
+          export const SEAL = `${TARGET}/.macro-sealed`;
+          // Dependency upgrades leave old artifacts in `target`; start over if the volume
+          // is nearly full. Namespace grows a volume as it fills (about 97 GB free at any
+          // use, up to 100 GB used), so this guards a full disk, not the volume's size.
+          const MIN_FREE_BYTES = 20 * 1024 ** 3;
+          const SYMLINK = "120000 ";
+          // Directories under a profile that hold build outputs, not more profiles.
+          const UNIT_OUTPUTS = new Set(["deps", "incremental", "examples", "doc"]);
+
+          /** Path to `<mode> <type> <object>`. */
+          export type Tree = Map<string, string>;
+          /** Path to its signature and the time (seconds) those contents were first seen. */
+          export type SourceTimes = Map<string, { signature: string; time: number }>;
+
+          export type Plan = {
+          	/** What to date each tracked path, and to keep for the next run. */
+          	record: SourceTimes;
+          	changed: number;
+          	/** Why every path is dated now, when it is. */
+          	rebuildAll?: string;
+          };
+
+          /** `git ls-tree -r -t -z` output. */
+          export function parseTree(output: string): Tree {
+          	const tree: Tree = new Map();
+          	for (const entry of output.split("\0")) {
+          		const tab = entry.indexOf("\t");
+          		if (tab > 0) tree.set(entry.slice(tab + 1), entry.slice(0, tab));
+          	}
+          	return tree;
+          }
+
+          export function parseRecord(text: string): SourceTimes {
+          	const record: SourceTimes = new Map();
+          	for (const entry of text.split("\0")) {
+          		const tab = entry.indexOf("\t");
+          		const space = entry.indexOf(" ");
+          		if (tab < 0 || space < 0 || space > tab) continue;
+          		record.set(entry.slice(tab + 1), {
+          			time: Number(entry.slice(0, space)),
+          			signature: entry.slice(space + 1, tab),
+          		});
+          	}
+          	return record;
+          }
+
+          export function formatRecord(record: SourceTimes): string {
+          	return [...record]
+          		.map(([path, { time, signature }]) => `${time} ${signature}\t${path}\0`)
+          		.join("");
+          }
+
+          /** A symlink's signature carries what it points to, which the next run needs. */
+          function signatureOf(mode: string, link: string | undefined): string {
+          	return link === undefined ? mode : `${mode} ${JSON.stringify(link)}`;
+          }
+
+          /** The repository path a symlink at `path` resolves to, when it stays inside. */
+          function linkTarget(path: string, signature: string): string | undefined {
+          	if (!signature.startsWith(SYMLINK)) return;
+          	const quoted = signature.indexOf(' "');
+          	if (quoted < 0) return;
+          	const target = posix.normalize(
+          		posix.join(posix.dirname(path), JSON.parse(signature.slice(quoted + 1))),
+          	);
+          	return target.startsWith("../") || posix.isAbsolute(target)
+          		? undefined
+          		: target;
+          }
+
+          /** `links` holds what each tracked symlink in `tree` points to. */
+          export function plan(
+          	previous: SourceTimes | undefined,
+          	tree: Tree,
+          	links: Map<string, string>,
+          	now: number,
+          	forced?: string,
+          ): Plan {
+          	const record: SourceTimes = new Map();
+          	const linkedTo = new Set<string>();
+          	const linked = (path: string, signature: string) => {
+          		const target = linkTarget(path, signature);
+          		if (target !== undefined) linkedTo.add(target);
+          	};
+          	let changed = 0;
+          	let rebuildAll =
+          		forced || (previous ? undefined : "no record of earlier builds");
+          	for (const [path, mode] of tree) {
+          		const signature = signatureOf(mode, links.get(path));
+          		const before = previous?.get(path);
+          		if (before?.signature === signature) {
+          			record.set(path, before);
+          			continue;
+          		}
+          		changed++;
+          		record.set(path, { signature, time: now });
+          		linked(path, signature);
+          		if (before) linked(path, before.signature);
+          		if (before && /(^|\/)\.sqlx\//.test(path)) {
+          			rebuildAll ??= `${path} (sqlx query data) changed`;
+          		}
+          	}
+          	for (const [path, { signature }] of previous ?? []) {
+          		if (tree.has(path)) continue;
+          		changed++;
+          		linked(path, signature);
+          	}
+          	const targets = [...linkedTo];
+          	for (const [path, { signature, time }] of record) {
+          		const dated =
+          			rebuildAll !== undefined ||
+          			targets.some(
+          				(target) => path === target || path.startsWith(`${target}/`),
+          			);
+          		if (dated && time !== now) record.set(path, { signature, time: now });
+          	}
+          	return { record, changed, rebuildAll };
+          }
+
+          function git(...args: string[]): string {
+          	return execFileSync("git", args, { encoding: "utf8", maxBuffer: 1024 ** 3 });
+          }
+
+          /**
+           * The newest time cargo compares sources against: a unit's fingerprint files
+           * and, for a build script's `rerun-if-changed`, its `output`. Profiles sit in
+           * `target/<profile>`, and deeper under another `CARGO_TARGET_DIR` inside it or
+           * a `--target` triple (`target/cache-wasm/wasm32-unknown-unknown/release`).
+           */
+          function newestUnit(): number {
+          	let newest = 0;
+          	const consider = (path: string) => {
+          		if (existsSync(path)) {
+          			newest = Math.max(newest, statSync(path).mtimeMs / 1000);
+          		}
+          	};
+          	const children = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
+          	const subdirectories = (dir: string) =>
+          		existsSync(dir)
+          			? readdirSync(dir, { withFileTypes: true })
+          					.filter((entry) => entry.isDirectory())
+          					.map((entry) => entry.name)
+          			: [];
+          	const walk = (dir: string, depth: number) => {
+          		for (const name of subdirectories(dir)) {
+          			const path = join(dir, name);
+          			if (name === ".fingerprint") {
+          				for (const unit of children(path)) {
+          					for (const file of children(join(path, unit))) {
+          						consider(join(path, unit, file));
+          					}
+          				}
+          			} else if (name === "build") {
+          				for (const unit of children(path)) consider(join(path, unit, "output"));
+          			} else if (depth > 0 && !UNIT_OUTPUTS.has(name)) {
+          				walk(path, depth - 1);
+          			}
+          		}
+          	};
+          	walk(TARGET, 3);
+          	return newest;
+          }
+
+          function emptyTarget(why: string) {
+          	console.log(`Emptying ${TARGET}: ${why}`);
+          	for (const entry of readdirSync(TARGET))
+          		rmSync(join(TARGET, entry), { recursive: true, force: true });
+          }
+
+          export async function main() {
+          	const now = Date.now() / 1000;
+          	mkdirSync(TARGET, { recursive: true });
+          	const sealed = existsSync(SEAL) ? Number(readFileSync(SEAL, "utf8")) : 0;
+          	rmSync(SEAL, { force: true });
+          	const { bavail, bsize } = statfsSync(TARGET);
+          	console.log(
+          		`${Math.round((bavail * bsize) / 1024 ** 3)} GB free on the cache volume`,
+          	);
+          	const newest = newestUnit();
+          	if (bavail * bsize < MIN_FREE_BYTES) {
+          		emptyTarget("the cache volume is running out of space");
+          	} else if (newest > now) {
+          		emptyTarget("a unit in it is dated after now");
+          	}
+
+          	const tree = parseTree(
+          		git("ls-tree", "-r", "-t", "-z", git("write-tree").trim()),
+          	);
+          	const links = new Map<string, string>();
+          	for (const [path, mode] of tree) {
+          		if (mode.startsWith(SYMLINK) && existsSync(dirname(path))) {
+          			links.set(path, readlinkSync(path));
+          		}
+          	}
+          	const previous = existsSync(RECORD)
+          		? parseRecord(readFileSync(RECORD, "utf8"))
+          		: undefined;
+          	const { record, changed, rebuildAll } = plan(
+          		previous,
+          		tree,
+          		links,
+          		now,
+          		process.env.CARGO_TARGET_REBUILD_ALL ||
+          			(previous && !(newest <= sealed)
+          				? "a job built into it without dating its checkout"
+          				: undefined),
+          	);
+          	for (const [path, { time }] of record) {
+          		try {
+          			lutimesSync(path, time, time);
+          		} catch (error) {
+          			// Paths outside a sparse checkout are not in the work tree.
+          			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          		}
+          	}
+          	writeFileSync(RECORD, formatRecord(record));
+          	console.log(
+          		rebuildAll
+          			? `Every workspace crate rebuilds: ${rebuildAll}`
+          			: `Reusing ${TARGET}: ${changed} paths differ from the last run`,
+          	);
+          }
+
+          /** The last step of a job that ran `main`: every unit it built is older than this. */
+          export async function seal() {
+          	writeFileSync(SEAL, String(Date.now() / 1000));
+          	console.log(`Sealed ${TARGET} for the next run`);
+          }
+
+          await main();
+          NODE_SCRIPT
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          seed-cache: sccache-ci
+      - name: Setup
+        uses: ./.github/actions/setup-reqs-web
+        with:
+          playwright: 'true'
+      - name: Start sccache server
+        run: sccache --start-server
+      - name: Build code-mode assets
+        run: |
+          set -euo pipefail
+
+          # Build the code-mode assets once per SDK state, not once per job. Cache volumes
+          # are forks of past jobs, so most jobs miss the store path another job just built.
+          # The key is the store path, which covers every input of the build.
+          assets="$(nix eval --raw .#code-mode-assets.outPath)"
+          echo "CODE_MODE_ASSETS_DIR=$assets" >> "$GITHUB_ENV"
+
+          if nix-store --check-validity "$assets" 2>/dev/null; then
+            echo "Code-mode assets already in the store"
+            exit 0
+          fi
+
+          # Forks have no remote cache credentials. `Main Tests` on `main` sets
+          # CODE_MODE_ASSETS_LOCAL: its verdict takes nothing from a cache pull requests
+          # write, and its own volume keeps the store path.
+          if [ -z "${SCCACHE_WEBDAV_ENDPOINT:-}" ] || [ -n "${CODE_MODE_ASSETS_LOCAL:-}" ]; then
+            nix build --no-link --print-build-logs .#code-mode-assets
+            exit 0
+          fi
+
+          cache_url="$SCCACHE_WEBDAV_ENDPOINT/code-mode-assets/$(basename "$assets").closure.gz"
+
+          # The token goes through a config descriptor so it stays out of curl's arguments.
+          cache_request() {
+            curl --fail --silent --show-error --max-time 30 --retry 2 \
+              -K <(printf 'header = "Authorization: Bearer %s"\n' "$SCCACHE_WEBDAV_TOKEN") "$@"
+          }
+
+          if cache_request "$cache_url" | gunzip | nix-store --import; then
+            echo "Code-mode assets restored from the remote cache"
+            exit 0
+          fi
+
+          # Installing node_modules is most of a build and changes far less often than the SDK,
+          # so it has its own entry.
+          modules="$(nix eval --raw .#macro-js-node-modules.outPath)"
+          modules_url="$SCCACHE_WEBDAV_ENDPOINT/code-mode-assets/$(basename "$modules").zst"
+          save_modules=false
+
+          if ! nix-store --check-validity "$modules" 2>/dev/null; then
+            # No retries: a retry would restart the stream into the same pipe, and past the limit
+            # a rebuild is faster.
+            if cache_request --retry 0 --max-time 60 "$modules_url" | zstd -d | nix-store --import; then
+              echo "node_modules restored from the remote cache"
+            else
+              save_modules=true
+            fi
+          fi
+
+          nix build --no-link --print-build-logs .#code-mode-assets
+
+          if [ "$save_modules" = true ] \
+            && ! nix-store --export "$modules" | zstd -T0 -3 | cache_request --max-time 120 --upload-file - "$modules_url"; then
+            echo "::warning::Could not save node_modules to the remote cache"
+          fi
+
+          # Losing the upload costs the next job a rebuild, not a failure.
+          if nix-store --export "$assets" | gzip | cache_request --upload-file - "$cache_url"; then
+            echo "Code-mode assets saved to the remote cache"
+          else
+            echo "::warning::Could not save code-mode assets to the remote cache"
+          fi
+      - name: raise the postgres connection limit
+        run: |
+          set -euo pipefail
+
+          # Every scenario runs two services with their own connection pools, and
+          # several scenarios run at once. The setting takes effect when the next step
+          # restarts the server.
+          postgres_container="$(docker ps --format '{{.ID}} {{.Image}}' | awk '$2 == "pgvector/pgvector:pg14" { print $1; exit }')"
+          docker exec "$postgres_container" psql -U user -d macrodb -c "ALTER SYSTEM SET max_connections = 600;"
+      - name: configure postgres for concurrent tests
+        run: |
+          postgres_container="$(docker ps --format '{{.ID}} {{.Image}}' | awk '$2 == "pgvector/pgvector:pg14" { print $1; exit }')"
+          if [ -z "$postgres_container" ]; then
+            echo "pgvector/pgvector:pg14 service container not found" >&2
+            docker ps
+            exit 1
+          fi
+
+          docker exec -i "$postgres_container" psql -U user -d macrodb <<'SQL'
+          ALTER SYSTEM SET fsync = off;
+          ALTER SYSTEM SET synchronous_commit = off;
+          ALTER SYSTEM SET full_page_writes = off;
+          ALTER SYSTEM SET max_wal_size = '4GB';
+          ALTER SYSTEM SET checkpoint_timeout = '30min';
+          ALTER SYSTEM SET max_locks_per_transaction = 8192;
+          ALTER SYSTEM SET max_connections = 600;
+          SQL
+          docker restart "$postgres_container"
+          until docker exec "$postgres_container" pg_isready -U user -d macrodb; do
+            sleep 1
+          done
+          docker exec "$postgres_container" psql -U user -d macrodb -c "SHOW max_locks_per_transaction;"
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
+      - name: build the email suite
+        id: build
+        run: |
+          set -euo pipefail
+
+          bundle_log="$RUNNER_TEMP/email-e2e-bundle.log"
+          renderer_log="$RUNNER_TEMP/email-e2e-renderer.log"
+          bundle_built="$RUNNER_TEMP/email-e2e-bundle.built"
+          rm -f -- "$bundle_built"
+
+          # Finish both processes before Boba saves the runner.
+          (
+            cd apps/web
+            unset RUSTFLAGS
+            just build-email-e2e > "$bundle_log" 2>&1 || exit 90
+            touch "$bundle_built"
+            just test-email-renderer-browser --shard "$EMAIL_E2E_SHARD" > "$renderer_log" 2>&1
+          ) &
+          web=$!
+          # A service that does not compile ends the step: say what the web side was
+          # doing and stop it.
+          trap 'pkill -P "$web" 2>/dev/null || true; kill "$web" 2>/dev/null || true; tail -n 40 "$bundle_log" || true' ERR
+
+          # The same builds as the Rust suite, so both share sccache entries.
+          flags=(--locked --config 'profile.dev.package."*".debug=false')
+          cargo test --no-run "${flags[@]}" -p email_service --test service_binary_builds
+          cargo build "${flags[@]}" -p email_scheduled_handler
+          cargo test --no-run "${flags[@]}" -p document_storage_service --test service_binary_builds
+          # The server that starts a stack for each browser test.
+          cargo build "${flags[@]}" -p email_e2e --bin email_e2e_stacks
+          trap - ERR
+
+          renderer_status=0
+          wait "$web" || renderer_status=$?
+          if [ ! -e "$bundle_built" ]; then
+            cat "$bundle_log"
+            echo "the web bundle did not build" >&2
+            exit 1
+          fi
+          tail -n 5 "$bundle_log"
+
+          if [ "$renderer_status" -eq 0 ]; then
+            # Report counts and name tests that passed only on a retry. Print the
+            # whole log when the renderer suite fails.
+            awk '/^Running|^ +[0-9]+ (passed|skipped|did not run)/ { names = 0; print; next }
+              /^ +[0-9]+ flaky$/ { names = 1; print; next }
+              names && /^    / { print; next }
+              { names = 0 }' "$renderer_log"
+          else
+            cat "$renderer_log"
+          fi
+          echo "renderer_status=$renderer_status" >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_PSD_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_PSD_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_AI_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
+          WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
+          WASM_PKG_HTTP_CACHE: '1'
+      - name: run the email browser suite on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          command: env -u LD_LIBRARY_PATH bunx playwright test
+          working-directory: apps/web
+          config: apps/web/tests/email-e2e/playwright.config.ts
+          playwright-args: --shard ${{ env.EMAIL_E2E_SHARD }}
+          outputs: apps/web/tests/email-e2e/ledger-results/gating/evidence
+          turbo: ${{ inputs.turbo }}
+          check-name: Boba (${{ matrix.shard }}/3)
+          fail-fast: false
+          timeout-minutes: 60
+        env:
+          CARGO_PROFILE_FIG_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_FIG_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_PSD_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_PSD_ENGINE_WASM_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_AI_ENGINE_WASM_LTO: 'off'
+          CARGO_PROFILE_AI_ENGINE_WASM_CODEGEN_UNITS: '16'
+          WASM_PKG_CACHE_DIR: /home/runner/.cache/wasm-pkgs
+          WASM_PKG_HTTP_CACHE: '1'
+          # One test at a time per Boba fork: the fork is 4 vCPU, their runner 32.
+          EMAIL_E2E_BROWSER_WORKERS: '1'
+      - name: Require the renderer suite to pass
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        env:
+          RENDERER_STATUS: ${{ steps.build.outputs.renderer_status }}
+        run: test "$RENDERER_STATUS" = 0
+      - name: report tests for known bugs
+        if: '!cancelled() && (github.event_name == ''schedule'' || inputs.known_bugs == true)'
+        run: just test-email-e2e-browser --pass-with-no-tests --retries 0 --shard "$EMAIL_E2E_SHARD" --output tests/email-e2e/test-results/known-bugs
+        env:
+          EMAIL_E2E_KNOWN_BUGS: '1'
+        continue-on-error: true
+        working-directory: apps/web
+      - name: Upload email-e2e-browser-recorded-${{ matrix.shard }} artifact
+        if: '!cancelled()'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/ledger-results
+          name: email-e2e-browser-recorded-${{ github.run_attempt }}-${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: '7'
+          overwrite: 'true'
+      - name: Upload email-e2e-browser-logs-${{ matrix.shard }} artifact
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: target/debug/email-e2e
+          name: email-e2e-browser-logs-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: '7'
+          overwrite: 'true'
+      - name: Upload email-e2e-browser-traces-${{ matrix.shard }} artifact
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/test-results
+          name: email-e2e-browser-traces-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: '7'
+          overwrite: 'true'
+      - name: show sccache stats
+        if: always()
+        run: sccache --show-stats || true
+      - name: Seal the kept cargo target
+        run: |
+          node --disable-warning=ExperimentalWarning --input-type=module-typescript <<'NODE_SCRIPT'
+          // Lets cargo reuse the `target` directory a CI job keeps on its cache
+          // volume. Cargo counts a workspace crate as built when none of its
+          // sources is newer than its last build, and a checkout stamps every file with
+          // the current time, so without this every workspace crate rebuilds.
+          //
+          // The volume keeps, next to `target`, the time each tracked path's current
+          // contents were first seen (`RECORD`). A path whose mode and object match the
+          // record keeps that time; a changed or added path, and every directory above a
+          // change (its tree object changes), gets the current time. A build made while
+          // the contents were what they are now is newer than that time and stays fresh.
+          // A build of other contents is older than it: units only an earlier, different
+          // build left behind (other features, other dependencies) rebuild too.
+          //
+          // Some changes cargo can't see:
+          // - sqlx reads `.sqlx` query data without telling rustc. A new query's data
+          //   comes with the query's new source, so only changed data dates every path
+          //   now and rebuilds every workspace crate. Removed data is not: another
+          //   pull request's query, missing from this tree, is the common case. A job
+          //   rebuilds everything when its own pull request changes data (see
+          //   `CARGO_TARGET_REBUILD_ALL` below); data that the base branch removed while
+          //   an unchanged query still needs it fails only a full build.
+          // - rustc lists the file a symlink pointed to when it built, so a symlink that
+          //   changed, appeared or went away dates the files it pointed to, before and
+          //   after, now. A link is resolved by its text alone: one through another
+          //   symlinked directory, or out of the repository, dates nothing.
+          // Migrations need nothing here: `sqlx::migrate!` includes each file and
+          // `macro_db_migrator`'s build script watches the directory. A build that checks
+          // queries against a live database depends on the schema too; Cloud Storage's
+          // test job dates those crates itself.
+          //
+          // A job sets `CARGO_TARGET_REBUILD_ALL` to a reason to rebuild every workspace
+          // crate anyway: Cloud Storage's jobs do when the pull request changes query
+          // data.
+          //
+          // Units dated after now (another clock, or anything else writing `target`)
+          // would look fresh against every change, so `target` starts over then.
+          //
+          // A job that builds into `target` without dating its checkout first (one whose
+          // workflow predates this step, or a re-run of one) leaves units the record
+          // doesn't describe. So the last step of a job that did date it writes `SEAL`,
+          // and a unit newer than the seal rebuilds every workspace crate.
+          //
+          // It runs on a fresh checkout: it dates the index, not the work tree.
+
+          import { execFileSync } from "node:child_process";
+          import {
+          	existsSync,
+          	lutimesSync,
+          	mkdirSync,
+          	readdirSync,
+          	readFileSync,
+          	readlinkSync,
+          	rmSync,
+          	statfsSync,
+          	statSync,
+          	writeFileSync,
+          } from "node:fs";
+          import { dirname, join, posix } from "node:path";
+
+          export const TARGET = "target";
+          export const RECORD = `${TARGET}/.macro-source-times`;
+          // Written by the last step of a job that dated its checkout; a unit newer than
+          // it was built by a job that did not.
+          export const SEAL = `${TARGET}/.macro-sealed`;
+          // Dependency upgrades leave old artifacts in `target`; start over if the volume
+          // is nearly full. Namespace grows a volume as it fills (about 97 GB free at any
+          // use, up to 100 GB used), so this guards a full disk, not the volume's size.
+          const MIN_FREE_BYTES = 20 * 1024 ** 3;
+          const SYMLINK = "120000 ";
+          // Directories under a profile that hold build outputs, not more profiles.
+          const UNIT_OUTPUTS = new Set(["deps", "incremental", "examples", "doc"]);
+
+          /** Path to `<mode> <type> <object>`. */
+          export type Tree = Map<string, string>;
+          /** Path to its signature and the time (seconds) those contents were first seen. */
+          export type SourceTimes = Map<string, { signature: string; time: number }>;
+
+          export type Plan = {
+          	/** What to date each tracked path, and to keep for the next run. */
+          	record: SourceTimes;
+          	changed: number;
+          	/** Why every path is dated now, when it is. */
+          	rebuildAll?: string;
+          };
+
+          /** `git ls-tree -r -t -z` output. */
+          export function parseTree(output: string): Tree {
+          	const tree: Tree = new Map();
+          	for (const entry of output.split("\0")) {
+          		const tab = entry.indexOf("\t");
+          		if (tab > 0) tree.set(entry.slice(tab + 1), entry.slice(0, tab));
+          	}
+          	return tree;
+          }
+
+          export function parseRecord(text: string): SourceTimes {
+          	const record: SourceTimes = new Map();
+          	for (const entry of text.split("\0")) {
+          		const tab = entry.indexOf("\t");
+          		const space = entry.indexOf(" ");
+          		if (tab < 0 || space < 0 || space > tab) continue;
+          		record.set(entry.slice(tab + 1), {
+          			time: Number(entry.slice(0, space)),
+          			signature: entry.slice(space + 1, tab),
+          		});
+          	}
+          	return record;
+          }
+
+          export function formatRecord(record: SourceTimes): string {
+          	return [...record]
+          		.map(([path, { time, signature }]) => `${time} ${signature}\t${path}\0`)
+          		.join("");
+          }
+
+          /** A symlink's signature carries what it points to, which the next run needs. */
+          function signatureOf(mode: string, link: string | undefined): string {
+          	return link === undefined ? mode : `${mode} ${JSON.stringify(link)}`;
+          }
+
+          /** The repository path a symlink at `path` resolves to, when it stays inside. */
+          function linkTarget(path: string, signature: string): string | undefined {
+          	if (!signature.startsWith(SYMLINK)) return;
+          	const quoted = signature.indexOf(' "');
+          	if (quoted < 0) return;
+          	const target = posix.normalize(
+          		posix.join(posix.dirname(path), JSON.parse(signature.slice(quoted + 1))),
+          	);
+          	return target.startsWith("../") || posix.isAbsolute(target)
+          		? undefined
+          		: target;
+          }
+
+          /** `links` holds what each tracked symlink in `tree` points to. */
+          export function plan(
+          	previous: SourceTimes | undefined,
+          	tree: Tree,
+          	links: Map<string, string>,
+          	now: number,
+          	forced?: string,
+          ): Plan {
+          	const record: SourceTimes = new Map();
+          	const linkedTo = new Set<string>();
+          	const linked = (path: string, signature: string) => {
+          		const target = linkTarget(path, signature);
+          		if (target !== undefined) linkedTo.add(target);
+          	};
+          	let changed = 0;
+          	let rebuildAll =
+          		forced || (previous ? undefined : "no record of earlier builds");
+          	for (const [path, mode] of tree) {
+          		const signature = signatureOf(mode, links.get(path));
+          		const before = previous?.get(path);
+          		if (before?.signature === signature) {
+          			record.set(path, before);
+          			continue;
+          		}
+          		changed++;
+          		record.set(path, { signature, time: now });
+          		linked(path, signature);
+          		if (before) linked(path, before.signature);
+          		if (before && /(^|\/)\.sqlx\//.test(path)) {
+          			rebuildAll ??= `${path} (sqlx query data) changed`;
+          		}
+          	}
+          	for (const [path, { signature }] of previous ?? []) {
+          		if (tree.has(path)) continue;
+          		changed++;
+          		linked(path, signature);
+          	}
+          	const targets = [...linkedTo];
+          	for (const [path, { signature, time }] of record) {
+          		const dated =
+          			rebuildAll !== undefined ||
+          			targets.some(
+          				(target) => path === target || path.startsWith(`${target}/`),
+          			);
+          		if (dated && time !== now) record.set(path, { signature, time: now });
+          	}
+          	return { record, changed, rebuildAll };
+          }
+
+          function git(...args: string[]): string {
+          	return execFileSync("git", args, { encoding: "utf8", maxBuffer: 1024 ** 3 });
+          }
+
+          /**
+           * The newest time cargo compares sources against: a unit's fingerprint files
+           * and, for a build script's `rerun-if-changed`, its `output`. Profiles sit in
+           * `target/<profile>`, and deeper under another `CARGO_TARGET_DIR` inside it or
+           * a `--target` triple (`target/cache-wasm/wasm32-unknown-unknown/release`).
+           */
+          function newestUnit(): number {
+          	let newest = 0;
+          	const consider = (path: string) => {
+          		if (existsSync(path)) {
+          			newest = Math.max(newest, statSync(path).mtimeMs / 1000);
+          		}
+          	};
+          	const children = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
+          	const subdirectories = (dir: string) =>
+          		existsSync(dir)
+          			? readdirSync(dir, { withFileTypes: true })
+          					.filter((entry) => entry.isDirectory())
+          					.map((entry) => entry.name)
+          			: [];
+          	const walk = (dir: string, depth: number) => {
+          		for (const name of subdirectories(dir)) {
+          			const path = join(dir, name);
+          			if (name === ".fingerprint") {
+          				for (const unit of children(path)) {
+          					for (const file of children(join(path, unit))) {
+          						consider(join(path, unit, file));
+          					}
+          				}
+          			} else if (name === "build") {
+          				for (const unit of children(path)) consider(join(path, unit, "output"));
+          			} else if (depth > 0 && !UNIT_OUTPUTS.has(name)) {
+          				walk(path, depth - 1);
+          			}
+          		}
+          	};
+          	walk(TARGET, 3);
+          	return newest;
+          }
+
+          function emptyTarget(why: string) {
+          	console.log(`Emptying ${TARGET}: ${why}`);
+          	for (const entry of readdirSync(TARGET))
+          		rmSync(join(TARGET, entry), { recursive: true, force: true });
+          }
+
+          export async function main() {
+          	const now = Date.now() / 1000;
+          	mkdirSync(TARGET, { recursive: true });
+          	const sealed = existsSync(SEAL) ? Number(readFileSync(SEAL, "utf8")) : 0;
+          	rmSync(SEAL, { force: true });
+          	const { bavail, bsize } = statfsSync(TARGET);
+          	console.log(
+          		`${Math.round((bavail * bsize) / 1024 ** 3)} GB free on the cache volume`,
+          	);
+          	const newest = newestUnit();
+          	if (bavail * bsize < MIN_FREE_BYTES) {
+          		emptyTarget("the cache volume is running out of space");
+          	} else if (newest > now) {
+          		emptyTarget("a unit in it is dated after now");
+          	}
+
+          	const tree = parseTree(
+          		git("ls-tree", "-r", "-t", "-z", git("write-tree").trim()),
+          	);
+          	const links = new Map<string, string>();
+          	for (const [path, mode] of tree) {
+          		if (mode.startsWith(SYMLINK) && existsSync(dirname(path))) {
+          			links.set(path, readlinkSync(path));
+          		}
+          	}
+          	const previous = existsSync(RECORD)
+          		? parseRecord(readFileSync(RECORD, "utf8"))
+          		: undefined;
+          	const { record, changed, rebuildAll } = plan(
+          		previous,
+          		tree,
+          		links,
+          		now,
+          		process.env.CARGO_TARGET_REBUILD_ALL ||
+          			(previous && !(newest <= sealed)
+          				? "a job built into it without dating its checkout"
+          				: undefined),
+          	);
+          	for (const [path, { time }] of record) {
+          		try {
+          			lutimesSync(path, time, time);
+          		} catch (error) {
+          			// Paths outside a sparse checkout are not in the work tree.
+          			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          		}
+          	}
+          	writeFileSync(RECORD, formatRecord(record));
+          	console.log(
+          		rebuildAll
+          			? `Every workspace crate rebuilds: ${rebuildAll}`
+          			: `Reusing ${TARGET}: ${changed} paths differ from the last run`,
+          	);
+          }
+
+          /** The last step of a job that ran `main`: every unit it built is older than this. */
+          export async function seal() {
+          	writeFileSync(SEAL, String(Date.now() / 1000));
+          	console.log(`Sealed ${TARGET} for the next run`);
+          }
+
+          await seal();
+          NODE_SCRIPT
+
+  email-e2e-browser-coverage:
+    needs:
+      - email-e2e-browser
+    if: '!cancelled()'
+    name: Email end-to-end (browser) coverage
+    runs-on: coldtea-boba
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          clean: 'false'
+          persist-credentials: 'false'
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '10000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+      - name: Clear any previous ledger results
+        run: |
+          git clean -fdx -- apps/web/tests/email-e2e/ledger-results
+          test ! -e apps/web/tests/email-e2e/ledger-results
+      - name: Setup Nix
+        uses: ./.github/actions/setup-nix
+        with:
+          seed-cache: sccache-ci
+      - name: Setup
+        uses: ./.github/actions/setup-reqs-web
+      - name: Download what the shards recorded
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: email-e2e-browser-recorded-${{ github.run_attempt }}-*
+          path: apps/web/tests/email-e2e/ledger-results
+          merge-multiple: 'true'
+      - name: Require the current gating report and evidence
+        run: |
+          for shard in 1 2 3; do test -s "apps/web/tests/email-e2e/ledger-results/gating/playwright-$shard.json"; done
+          test -n "$(find apps/web/tests/email-e2e/ledger-results/gating/evidence -type f -name '*.json' -print -quit)"
+      - name: check the coverage of the email UI
+        if: '!cancelled()'
+        run: just email-e2e-ledger --enforce ${WITHOUT_KNOWN_BUGS:+"$WITHOUT_KNOWN_BUGS"}
+        env:
+          WITHOUT_KNOWN_BUGS: ${{ !(github.event_name == 'schedule' || inputs.known_bugs == true) && '--without-known-bugs' || '' }}
+        working-directory: apps/web
+      - name: Upload email-e2e-browser-coverage artifact
+        if: '!cancelled()'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: apps/web/tests/email-e2e/ledger-results/report
+          name: email-e2e-browser-coverage
+          if-no-files-found: error
+          retention-days: '30'
+          overwrite: 'true'

@@ -15,6 +15,8 @@ mod mutations;
 mod objects;
 /// The viewer's tag sets.
 mod tags;
+/// Authorized task dependency read model and loader.
+mod task_dependencies;
 
 pub use catalog::{
     AddPropertyOptionInput, CreatePropertyDefinitionInput, GraphqlCreatePropertyScope,
@@ -32,8 +34,9 @@ pub use graphql_common::{
     GraphqlPropertiesBinaryExpr, GraphqlPropertiesExpr, GraphqlPropertyEntityType,
 };
 pub use loaders::{
-    EntityPropertiesDataLoader, EntityPropertiesLoader, EntityPropertyReader,
-    NoOpEntityPropertyReader, PropertiesEntityPropertyReader, entity_properties_loader,
+    DatabaseRowPropertyHydrator, EntityPropertiesDataLoader, EntityPropertiesLoader,
+    EntityPropertyReader, NoOpEntityPropertyReader, PropertiesEntityPropertyReader,
+    entity_properties_loader,
 };
 pub use mutations::{
     EntityPropertyOptionDelta, EntityPropertyWriter, GraphqlEntityReferenceInput,
@@ -47,3 +50,9 @@ pub use objects::{
     GraphqlStringPropertyValue, load_entity_properties,
 };
 pub use tags::{GraphqlTagScope, GraphqlTagSet, load_tag_sets};
+pub use task_dependencies::{
+    GraphqlTaskDependencyState, PropertiesTaskDependencyReader, TaskDependencyDataLoader,
+    TaskDependencyLoader, TaskDependencyReader, TaskStatePropertyLoader, load_blocker_tasks,
+    load_dependent_tasks, load_task_dependencies, load_task_dependency_batch,
+    prefetch_task_dependencies, task_dependency_loader, task_state_property_loader,
+};

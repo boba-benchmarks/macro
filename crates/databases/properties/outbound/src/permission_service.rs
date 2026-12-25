@@ -1,6 +1,9 @@
 //! Permission service implementation for properties.
 
-use std::sync::Arc;
+#[cfg(test)]
+mod test;
+
+use std::{collections::HashMap, sync::Arc};
 
 use entity_access_core::ports::EntityAccessService;
 use macro_user_id::cowlike::CowLike;
@@ -11,9 +14,9 @@ use properties_types::EntityType as StorageEntityType;
 use sqlx::{Pool, Postgres};
 use uuid::Uuid;
 use {
-    entity_access_core::models::AccessError, entity_access_core::models::Entity,
-    entity_access_core::models::EntityAccessAuth, entity_access_core::models::EntityAccessReceipt,
-    entity_access_core::models::EntityPermission,
+    entity_access_core::models::AccessError, entity_access_core::models::EditAccessLevel,
+    entity_access_core::models::Entity, entity_access_core::models::EntityAccessAuth,
+    entity_access_core::models::EntityAccessReceipt, entity_access_core::models::EntityPermission,
     entity_access_core::models::EntityType as AccessEntityType,
 };
 
@@ -118,6 +121,25 @@ fn access_receipt<T: entity_access_core::models::RequiredPermission>(
     )
 }
 
+/// Bulk view receipts retain actual access levels; upgrading enforces edit access
+/// without applying the property-view owner/deletion preprocessing.
+fn document_edit_receipts(
+    document_ids: &[String],
+    receipts: HashMap<String, ViewReceipt>,
+) -> anyhow::Result<Vec<EditReceipt>> {
+    document_ids
+        .iter()
+        .map(|id| {
+            receipts
+                .get(id)
+                .cloned()
+                .ok_or(properties_core::error::PropertiesErr::DependencyAccessDenied)?
+                .try_into_requirement::<EditAccessLevel>()
+                .map_err(|_| properties_core::error::PropertiesErr::DependencyAccessDenied.into())
+        })
+        .collect()
+}
+
 impl<Svc: EntityAccessService> PermissionService for PermissionServiceImpl<Svc> {
     type Err = anyhow::Error;
 
@@ -198,6 +220,65 @@ impl<Svc: EntityAccessService> PermissionService for PermissionServiceImpl<Svc> 
                 access_level,
             )?),
             Some(_) | None => anyhow::bail!("Access denied"),
+        }
+    }
+
+    #[tracing::instrument(skip(self, user_id, document_ids), fields(document_count = document_ids.len()), err)]
+    async fn mint_document_view_receipts<'a>(
+        &self,
+        user_id: &MacroUserIdStr<'a>,
+        document_ids: &[Uuid],
+    ) -> Result<Vec<ViewReceipt>, Self::Err> {
+        let document_ids = document_ids.iter().map(Uuid::to_string).collect::<Vec<_>>();
+        let receipts = self
+            .entity_access_service
+            .generate_document_view_access_receipts(user_id, &document_ids)
+            .await?;
+        document_ids
+            .iter()
+            .map(|id| {
+                receipts.get(id).cloned().ok_or_else(|| {
+                    properties_core::error::PropertiesErr::DependencyAccessDenied.into()
+                })
+            })
+            .collect()
+    }
+    #[tracing::instrument(skip(self, user_id, document_ids), fields(document_count = document_ids.len()), err)]
+    async fn mint_document_edit_receipts<'a>(
+        &self,
+        user_id: &MacroUserIdStr<'a>,
+        document_ids: &[Uuid],
+    ) -> Result<Vec<EditReceipt>, Self::Err> {
+        let document_ids = document_ids.iter().map(Uuid::to_string).collect::<Vec<_>>();
+        let receipts = self
+            .entity_access_service
+            .generate_document_view_access_receipts(user_id, &document_ids)
+            .await?;
+        document_edit_receipts(&document_ids, receipts)
+    }
+
+    #[tracing::instrument(
+        skip_all,
+        fields(company_count = company_ids.len(), contact_count = contact_ids.len()),
+        err
+    )]
+    async fn check_crm_reference_visibility<'a>(
+        &self,
+        user_id: Option<&'a MacroUserIdStr<'a>>,
+        company_ids: &[Uuid],
+        contact_ids: &[Uuid],
+    ) -> Result<(), Self::Err> {
+        if permission_queries::has_invisible_private_crm_reference(
+            &self.db,
+            user_id.map(|id| id.as_ref()),
+            company_ids,
+            contact_ids,
+        )
+        .await?
+        {
+            Err(properties_core::error::PropertiesErr::PermissionDenied.into())
+        } else {
+            Ok(())
         }
     }
 

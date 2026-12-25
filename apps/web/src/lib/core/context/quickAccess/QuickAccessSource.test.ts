@@ -30,6 +30,10 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import {
+  PROPERTY_OPTION_IDS,
+  SYSTEM_PROPERTY_IDS,
+} from '@property/identifiers';
 import type { DirectoryChannel } from '@queries/channel/directory-core';
 import type { CachedGraphqlChannel } from '@queries/channel/graphql';
 import { directoryChannel } from '@queries/channel/tests/directory-channel';
@@ -37,6 +41,7 @@ import type { HistoryItem } from '@queries/history/types';
 import type { Link } from '@service-email/generated/schemas';
 import type { ScheduledAction } from '@service-scheduled-action/generated/schemas';
 import type { ListedDatabase } from '@service-storage/generated/schemas/listedDatabase';
+import type { SoupProperty } from '@service-storage/generated/schemas/soupProperty';
 import { render } from '@solidjs/testing-library';
 import {
   QueryClient,
@@ -91,6 +96,8 @@ const mocks = vi.hoisted(() => ({
   personPolicies: [] as Parameters<typeof createPersonList>[0]['policy'][],
   search: vi.fn<(args: SearchCacheArgs) => Promise<SearchCachePage>>(),
   history: [] as HistoryItem[],
+  projectedPermission: undefined as 'EDIT' | 'VIEW' | undefined,
+  projectedProperties: undefined as SoupProperty[] | undefined,
   channels: vi.fn<() => DirectoryChannel[]>(() => []),
   cachedChannels: (): CachedGraphqlChannel[] => [],
   projectedChannels: [] as CachedGraphqlChannel[],
@@ -211,11 +218,24 @@ vi.mock('@queries/history/graphql', () => ({
     documents: SearchDocumentWire[]
   ): Promise<HistoryItem[]> =>
     documents
-      .filter((document) => document.bucket === 'note')
+      .filter(
+        (document) => document.bucket === 'note' || document.bucket === 'task'
+      )
       .map((document) => ({
         id: document.recordKey.split(':')[1],
         type: 'document',
         fileType: 'md',
+        subType:
+          document.bucket === 'task'
+            ? { type: 'task', is_completed: false }
+            : null,
+        viewerPermission: mocks.projectedPermission
+          ? {
+              __typename: 'GraphqlAccessLevelPermission',
+              accessLevel: mocks.projectedPermission,
+            }
+          : null,
+        properties: mocks.projectedProperties,
         name: document.searchText,
         ownerId: 'owner',
       })),
@@ -265,7 +285,8 @@ vi.mock('@app/features/routines/queries/schedules', () => ({
 vi.mock('@service-storage/util/filename', () => ({
   formatDocumentName: (name: string) => name,
 }));
-vi.mock('@service-storage/graphql-soup', () => ({
+vi.mock('@service-storage/graphql-soup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@service-storage/graphql-soup')>()),
   getGraphqlSoupCacheHost: () =>
     mocks.cacheEnabled
       ? {
@@ -339,6 +360,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
   mocks.history = [];
+  mocks.projectedPermission = undefined;
+  mocks.projectedProperties = undefined;
   mocks.channels.mockReset().mockReturnValue([]);
   mocks.cachedChannels = () => [];
   mocks.projectedChannels = [];
@@ -1225,6 +1248,62 @@ describe('Quick Access source integration', () => {
     expect(snapshots.every((ids) => ids.join() === expected.join())).toBe(true);
   });
 
+  it('matches typed words as unbroken runs only in a list that asks, in the cache and while it answers', async () => {
+    const names = ['Seamus snip', 'Some early afternoon music'];
+    mocks.history = names.map((name, index) => ({
+      id: `mention-${index}`,
+      name,
+      type: 'document',
+      fileType: 'md',
+      ownerId: 'owner',
+    }));
+    const results: SearchCachePage = {
+      documents: names.map((name, index) => ({
+        profile: 'quick-access-v1',
+        recordKey: `GraphqlSoupDocument:mention-${index}`,
+        bucket: 'note',
+        searchText: name.toLowerCase(),
+        timestampMs: 1,
+        sourceHash: 'hash',
+      })),
+      nextCursor: null,
+    };
+    mocks.search.mockResolvedValue(results);
+    const [query, setQuery] = createSignal('seam');
+    const lists = setup((source) => ({
+      runs: source.useList({
+        buckets: ['note'],
+        searchTerm: query,
+        unbrokenTermsOnly: true,
+      }),
+      loose: source.useList({ buckets: ['note'], searchTerm: query }),
+    }));
+    await vi.waitFor(() => {
+      expect(lists.runs.isLoading()).toBe(false);
+      expect(lists.loose.isLoading()).toBe(false);
+    });
+    const tokenMatches = mocks.search.mock.calls.map(
+      ([args]) => args.tokenMatch
+    );
+    expect(tokenMatches).toContain('unbrokenRun');
+    expect(tokenMatches).toContain(undefined);
+    // The mock answers as a native engine older than `tokenMatch` would, with
+    // the looser match's rows: the strict list still lists only its own.
+    const ids = (list: typeof lists.runs) =>
+      list.items().map((item) => item.id);
+    expect(ids(lists.runs)).toEqual(['mention-0']);
+    expect(ids(lists.loose)).toEqual(['mention-0', 'mention-1']);
+
+    const pending = Promise.withResolvers<SearchCachePage>();
+    mocks.search.mockReturnValue(pending.promise);
+    setQuery('seamu');
+    expect(ids(lists.runs)).toEqual(['mention-0']);
+    expect(ids(lists.loose)).toEqual(['mention-0', 'mention-1']);
+    pending.resolve(results);
+    await vi.waitFor(() => expect(lists.runs.isLoading()).toBe(false));
+    expect(ids(lists.runs)).toEqual(['mention-0']);
+  });
+
   it('lets initially empty cached channels populate during hydration and replays the last change', async () => {
     const first = retainedQueryData.channels;
     const latest = [{ ...first[0], name: 'Updated channel' }];
@@ -2060,6 +2139,179 @@ describe('Quick Access source integration', () => {
     expect(list.items()).toBe(listed);
   });
 
+  it('replaces cached task rows when only their grant changes', async () => {
+    mocks.projectedPermission = 'EDIT';
+    mocks.search.mockResolvedValue({
+      documents: [{ ...page(0, 1).documents[0], bucket: 'task' }],
+      nextCursor: null,
+    });
+    const list = setup((source) =>
+      source.useList({ buckets: ['task'], documentPermissions: () => true })
+    );
+    await vi.waitFor(() => expect(list.items()).toHaveLength(1));
+    const before = list.items()[0];
+    expect(
+      before.kind === 'entity' &&
+        before.data.type === 'document' &&
+        before.data.viewerPermission
+    ).toMatchObject({ accessLevel: 'EDIT' });
+    mocks.projectedPermission = 'VIEW';
+    mocks.changed?.();
+    await vi.waitFor(() => expect(list.items()[0]).not.toBe(before));
+    const after = list.items()[0];
+    expect(
+      after.kind === 'entity' &&
+        after.data.type === 'document' &&
+        after.data.viewerPermission
+    ).toMatchObject({ accessLevel: 'VIEW' });
+    expect(mocks.search.mock.calls[0][0].limit).toBe(50);
+  });
+
+  it('refreshes task properties with grants without replacing cached names or timestamps', async () => {
+    mocks.history = [
+      {
+        id: '0',
+        type: 'document',
+        name: 'Historical task',
+        fileType: 'md',
+        ownerId: 'owner',
+        subType: { type: 'task', is_completed: false },
+        updatedAt: '2025-01-01T00:00:00Z',
+      },
+    ];
+    mocks.projectedPermission = 'EDIT';
+    mocks.projectedProperties = [
+      {
+        id: 'status',
+        definition: {
+          id: SYSTEM_PROPERTY_IDS.STATUS,
+          display_name: 'Status',
+          data_type: 'SELECT_STRING',
+          is_multi_select: false,
+          specific_entity_type: null,
+          is_metadata: false,
+          is_system: true,
+          owner: { scope: 'system' },
+          created_at: '',
+          updated_at: '',
+        },
+        value: {
+          type: 'SelectOption',
+          value: [PROPERTY_OPTION_IDS.STATUS.CANCELED],
+        },
+      },
+    ];
+    const unrelated: SoupProperty = {
+      id: 'reference',
+      definition: {
+        id: 'unrelated',
+        display_name: 'Reference',
+        data_type: 'ENTITY',
+        is_multi_select: false,
+        specific_entity_type: null,
+        is_metadata: false,
+        is_system: false,
+        owner: { scope: 'system' },
+        created_at: '',
+        updated_at: '',
+      },
+      value: { type: 'EntityReference', value: [] },
+    };
+    const cachedHistory = mocks.history[0];
+    if (cachedHistory.type === 'document')
+      cachedHistory.properties = [unrelated, ...mocks.projectedProperties];
+    mocks.search.mockResolvedValue({
+      documents: [{ ...page(0, 1).documents[0], bucket: 'task' }],
+      nextCursor: null,
+    });
+    const list = setup((source) =>
+      source.useList({ buckets: ['task'], documentPermissions: () => true })
+    );
+    await vi.waitFor(() =>
+      expect(list.items()[0]).toMatchObject({
+        data: { properties: [unrelated, mocks.projectedProperties?.[0]] },
+      })
+    );
+    const before = list.items()[0];
+
+    mocks.projectedPermission = 'VIEW';
+    mocks.projectedProperties = [];
+    mocks.changed?.();
+    await vi.waitFor(() => expect(list.items()[0]).not.toBe(before));
+    const after = list.items()[0];
+    expect(after.kind === 'entity' && after.data).toMatchObject({
+      name: 'Historical task',
+      properties: [unrelated],
+      viewerPermission: { accessLevel: 'VIEW' },
+    });
+    expect(after.timestamps).toEqual(before.timestamps);
+  });
+
+  it.each([501, 1002])(
+    'keeps the current task grant outside recent history at %i cached rows',
+    async (rowCount) => {
+      mocks.history = [
+        ...Array.from(
+          { length: rowCount - 1 },
+          (_, index): HistoryItem => ({
+            id: String(index),
+            type: 'document',
+            name: `Recent ${index}`,
+            fileType: 'md',
+            ownerId: 'owner',
+          })
+        ),
+        {
+          id: 'outside-window',
+          type: 'document',
+          name: 'Older task',
+          fileType: 'md',
+          subType: { type: 'task', is_completed: false },
+          ownerId: 'owner',
+          viewerPermission: {
+            __typename: 'GraphqlAccessLevelPermission',
+            accessLevel: 'EDIT',
+          },
+        },
+      ];
+      mocks.projectedPermission = 'EDIT';
+      mocks.search.mockResolvedValue({
+        documents: [
+          {
+            ...page(0, 1).documents[0],
+            recordKey: 'GraphqlSoupDocument:outside-window',
+            bucket: 'task',
+          },
+        ],
+        nextCursor: null,
+      });
+      const list = setup((source) =>
+        source.useList({ buckets: ['task'], documentPermissions: () => true })
+      );
+      await vi.waitFor(() =>
+        expect(list.items().map((item) => item.id)).toEqual(['outside-window'])
+      );
+      const before = list.items()[0];
+      expect(
+        before.kind === 'entity' &&
+          before.data.type === 'document' &&
+          before.data.viewerPermission
+      ).toMatchObject({ accessLevel: 'EDIT' });
+
+      mocks.projectedPermission = 'VIEW';
+      mocks.changed?.();
+      await vi.waitFor(() => {
+        const task = list.items().find((item) => item.id === 'outside-window');
+        expect(
+          task?.kind === 'entity' &&
+            task.data.type === 'document' &&
+            task.data.viewerPermission
+        ).toMatchObject({ accessLevel: 'VIEW' });
+      });
+      expect(list.items()[0]).not.toBe(before);
+      expect(mocks.search.mock.calls[0][0].limit).toBe(50);
+    }
+  );
   it('keeps hidden lists stable and refreshes their latest state once on visibility', async () => {
     vi.useFakeTimers();
     const visibility = vi.spyOn(document, 'visibilityState', 'get');
@@ -2312,6 +2564,17 @@ describe('personal people windows', () => {
     expect(command()).toMatchObject({ mode: 'command' });
     expect(command().listPriority).toBeUndefined();
   });
+
+  it('forwards recipient mode to the people window', () => {
+    mocks.personPolicies = [];
+    setup((source) => [
+      source.useList({ buckets: ['person'], peopleMode: 'recipient' }),
+      source.useList({ buckets: ['person'], peopleMode: 'property' }),
+    ]);
+    const [recipient, property] = mocks.personPolicies;
+    expect(recipient()).toMatchObject({ mode: 'recipient' });
+    expect(property()).toMatchObject({ mode: 'property' });
+  });
 });
 
 describe('CRM contacts', () => {
@@ -2550,54 +2813,43 @@ it('conceals CRM rows and excludes CRM search buckets after access is revoked', 
   );
 });
 
-it.each([false, true])(
-  'retires cached CRM lookups until fresh rows arrive (read while denied: %s)',
-  (readWhileDenied) => {
-    const [allowed, setAllowed] = createSignal(true);
-    mocks.crmAllowed = allowed;
-    mocks.cacheEnabled = false;
-    mocks.companies = [restCompany];
-    mocks.crmContacts = [
-      {
-        type: 'crm_contact',
-        id: 'contact-1',
-        name: 'Contact',
-        ownerId: 'owner',
-        companyId: restCompany.id,
-        email: 'contact@example.com',
-        hidden: false,
-      },
-    ];
-    mocks.history = retainedHistory;
-    const { source, list } = setup((source) => {
-      const list = source.useList('crm_company', 'crm_contact', 'note');
-      list.items();
-      return { source, list };
-    });
-    expect(source.getById(restCompany.id)?.bucket).toBe('crm_company');
-    expect(source.getById('contact-1')?.bucket).toBe('crm_contact');
-    expect(source.getById('older-note')?.bucket).toBe('note');
-    setAllowed(false);
-    if (readWhileDenied) {
-      expect(source.getById(restCompany.id)).toBeUndefined();
-      expect(source.getById('contact-1')).toBeUndefined();
-      expect(list.items().some((item) => item.bucket.startsWith('crm_'))).toBe(
-        false
-      );
-    }
-    expect(source.getById('older-note')?.bucket).toBe('note');
-    setAllowed(true);
-    expect(source.getById(restCompany.id)).toBeUndefined();
-    expect(source.getById('contact-1')).toBeUndefined();
-    mocks.companies = [{ ...restCompany, name: 'Fresh company' }];
-    mocks.crmContacts = [{ ...mocks.crmContacts[0], name: 'Fresh contact' }];
+it('hides cached CRM lookups while access is denied, without dropping them', () => {
+  const [allowed, setAllowed] = createSignal(true);
+  mocks.crmAllowed = allowed;
+  mocks.cacheEnabled = false;
+  mocks.companies = [restCompany];
+  mocks.crmContacts = [
+    {
+      type: 'crm_contact',
+      id: 'contact-1',
+      name: 'Contact',
+      ownerId: 'owner',
+      companyId: restCompany.id,
+      email: 'contact@example.com',
+      hidden: false,
+    },
+  ];
+  mocks.history = retainedHistory;
+  const { source, list } = setup((source) => {
+    const list = source.useList('crm_company', 'crm_contact', 'note');
     list.items();
-    expect(source.getById(restCompany.id)?.data).toMatchObject({
-      name: 'Fresh company',
-    });
-    expect(source.getById('contact-1')?.data).toMatchObject({
-      name: 'Fresh contact',
-    });
-    expect(source.getById('older-note')?.bucket).toBe('note');
-  }
-);
+    return { source, list };
+  });
+  expect(source.getById(restCompany.id)?.bucket).toBe('crm_company');
+  expect(source.getById('contact-1')?.bucket).toBe('crm_contact');
+  expect(source.getById('older-note')?.bucket).toBe('note');
+  setAllowed(false);
+  expect(source.getById(restCompany.id)).toBeUndefined();
+  expect(source.getById('contact-1')).toBeUndefined();
+  expect(list.items().some((item) => item.bucket.startsWith('crm_'))).toBe(
+    false
+  );
+  expect(source.getById('older-note')?.bucket).toBe('note');
+  setAllowed(true);
+  list.items();
+  expect(source.getById(restCompany.id)?.data).toMatchObject({
+    name: restCompany.name,
+  });
+  expect(source.getById('contact-1')?.bucket).toBe('crm_contact');
+  expect(source.getById('older-note')?.bucket).toBe('note');
+});

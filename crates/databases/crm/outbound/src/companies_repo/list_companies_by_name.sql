@@ -19,14 +19,20 @@ WITH candidates AS (
             -- The ID alone must choose the index, as in the timestamp
             -- listing: a team predicate inside this fence lets stale
             -- estimates scan the team for a small explicit set.
-            SELECT id, team_id, hidden, custom_name, last_interaction
+            SELECT id, team_id, hidden, visibility, user_id, custom_name, last_interaction
             FROM crm_companies
             WHERE id = ANY($2::uuid[])
             OFFSET 0
         ) c
         WHERE cardinality($2::uuid[]) > 0
           AND c.team_id = $1
-          AND c.hidden = COALESCE($5::bool, FALSE)
+          AND (c.visibility = 'team' OR c.user_id = $11)
+          -- Enforce the `<= 500` SQL bound on `$5::bool IS NULL` (matching
+          -- `list_companies_for_soup.sql`) while keeping all explicit-ID
+          -- lookups inside the `OFFSET 0` PK fence so stale stats cannot fall
+          -- back to a full-team scan with per-row linear `id = ANY($2)` checks.
+          AND ((cardinality($2::uuid[]) <= 500 AND $5::bool IS NULL)
+               OR c.hidden = COALESCE($5::bool, FALSE))
           AND ($10::text IS NULL
                OR STRPOS(LOWER(c.custom_name), LOWER($10::text)) > 0
                OR EXISTS (
@@ -43,6 +49,7 @@ WITH candidates AS (
         FROM crm_companies c
         WHERE cardinality($2::uuid[]) = 0
           AND c.team_id = $1
+          AND (c.visibility = 'team' OR c.user_id = $11)
           AND c.hidden = COALESCE($5::bool, FALSE)
           AND ($10::text IS NULL
                OR STRPOS(LOWER(c.custom_name), LOWER($10::text)) > 0
@@ -120,9 +127,11 @@ viewed AS MATERIALIZED (
 )
 SELECT
     c.id                 AS "company_id!",
+    c.custom_logo_file_id AS "custom_logo_file_id?",
     c.team_id            AS "company_team_id!",
     c.email_sync         AS "company_email_sync!",
     c.hidden             AS "company_hidden!",
+    c.visibility = 'private' AS "company_private!",
     c.first_interaction  AS "company_created_at!",
     c.last_interaction   AS "company_updated_at!",
     d.id                 AS "domain_id?",
@@ -130,6 +139,7 @@ SELECT
     d.created_at         AS "domain_created_at?",
     COALESCE(c.custom_name, dd.name) AS "display_name?",
     dd.description       AS "dir_description?",
+    dd.icon_url          AS "dir_icon_url?",
     uh."updatedAt"::timestamptz AS "viewed_at?"
 FROM page
 JOIN crm_companies c ON c.id = page.id

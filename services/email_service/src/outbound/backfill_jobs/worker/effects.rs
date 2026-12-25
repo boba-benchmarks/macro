@@ -30,7 +30,6 @@ use {
 };
 
 impl BackfillEffects for BackfillWorkerEffects {
-    type Permit = crate::util::redis::backfill_write_slots::BackfillWriteSlot;
     async fn delete_job_progress(&self, job: Uuid) {
         let _ = self.redis_client.delete_backfill_job_progress(job).await;
     }
@@ -83,12 +82,6 @@ impl BackfillEffects for BackfillWorkerEffects {
             .record_inbox_contacts(inbox_source(link), recipients)
             .await
     }
-    async fn acquire_crm(&self, team: Uuid) -> anyhow::Result<Option<Self::Permit>> {
-        self.redis_client
-            .try_acquire_crm_population_slot(team)
-            .await
-            .map_err(anyhow::Error::new)
-    }
     async fn notify_failed(&self, link: &Link) {
         crate::pubsub::util::cg_refresh_email(
             &self.connection_gateway_client,
@@ -134,6 +127,23 @@ fn policy_request(payload: &PopulateCrmPolicyPayload) -> EmailPolicyWorkRequest 
 }
 
 impl BackfillCrm for BackfillWorkerCrm {
+    async fn populate_contact_without_hints(
+        &self,
+        team: &Uuid,
+        link: &Link,
+        contact: &PopulateCrmContactPayload,
+    ) -> Result<(), CrmError> {
+        self.0
+            .populate_contact_without_hints(
+                team,
+                &link.id,
+                link.email_address.0.as_ref(),
+                &contact.contact_email,
+                contact.contact_name.as_deref(),
+            )
+            .await
+    }
+
     async fn policy_history_page(
         &self,
         payload: &PopulateCrmPolicyPayload,
@@ -170,6 +180,40 @@ impl BackfillCrm for BackfillWorkerCrm {
     }
     async fn get_team_id_for_user(&self, user: &str) -> Result<Option<Uuid>, CrmError> {
         self.0.get_team_id_for_user(user).await
+    }
+    async fn get_team_ids_for_link(
+        &self,
+        link: &Uuid,
+        owner: &str,
+        active_only: bool,
+    ) -> Result<Vec<Uuid>, CrmError> {
+        self.0.get_team_ids_for_link(link, owner, active_only).await
+    }
+    async fn revoke_orphaned_shared_inboxes_in_team(
+        &self,
+        team: &Uuid,
+    ) -> Result<Vec<(Uuid, i64)>, CrmError> {
+        self.0.revoke_orphaned_shared_inboxes_in_team(team).await
+    }
+    async fn depopulate_orphaned_link_in_team(
+        &self,
+        team: &Uuid,
+        link: &Uuid,
+        token: i64,
+    ) -> Result<(), CrmError> {
+        self.0
+            .depopulate_orphaned_link_in_team(team, link, token)
+            .await
+    }
+    async fn depopulate_departed_member_link_in_team(
+        &self,
+        team: &Uuid,
+        departed_user_id: &str,
+        link: &Uuid,
+    ) -> Result<(), CrmError> {
+        self.0
+            .depopulate_departed_member_link_in_team(team, departed_user_id, link)
+            .await
     }
     async fn contribution_mailbox(
         &self,
@@ -287,12 +331,6 @@ impl BackfillLifecycleEffects for BackfillWorkerEffects {
             &*self.contacts_ingress,
         ))
         .await
-    }
-    async fn colleague_dms(&self, link: &Link) {
-        crate::util::contact_dms::ensure_colleague_dms(&self.db, link).await;
-    }
-    async fn top_contact_dms(&self, link: &Link) {
-        crate::util::contact_dms::ensure_top_contact_dms(&self.db, link).await;
     }
     async fn init_progress(&self, job: Uuid, total: i32) -> anyhow::Result<()> {
         self.redis_client

@@ -18,6 +18,7 @@ fn user_authentication() -> MacroUserAuthentication {
         agent_id: None,
         agent_via: None,
         routine_id: None,
+        artifact_id: None,
         macro_user_id: MacroUserIdStr::try_from("macro|user@example.com".to_string())
             .expect("valid Macro user id"),
         user_context: UserContext {
@@ -175,4 +176,45 @@ fn authorization_errors_remain_clone_and_copy() {
     let copied_errors = errors;
 
     assert_eq!(errors, copied_errors);
+}
+
+/// A manager's credential authenticates as the person but is held by another
+/// account's agent, so it never counts as the person, and no signed claim
+/// changes that.
+#[test]
+fn an_account_manager_credential_is_never_the_person() {
+    let user = user_authentication();
+    assert_eq!(
+        user.attribution(),
+        crate::models::CredentialAttribution::Person
+    );
+
+    for via in [
+        crate::models::AccountManagerVia::Delegated,
+        crate::models::AccountManagerVia::LegacyKey,
+    ] {
+        let mut user = user_authentication();
+        user.origin = crate::models::CredentialOrigin::AccountManager(
+            crate::models::AccountManagerCredential {
+                grant_id: Uuid::from_u128(9),
+                manager_user_id: MacroUserIdStr::try_from("macro|agent@example.com".to_string())
+                    .expect("valid Macro user id"),
+                via,
+                scopes: crate::models::ScopeSet::ALL,
+            },
+        );
+        assert_eq!(
+            user.attribution(),
+            crate::models::CredentialAttribution::AccountManager,
+            "{via:?}"
+        );
+
+        user.artifact_id = Some(Uuid::from_u128(10));
+        user.routine_id = Some(Uuid::from_u128(11));
+        assert_eq!(
+            user.attribution(),
+            crate::models::CredentialAttribution::AccountManager,
+            "{via:?}"
+        );
+    }
 }

@@ -6,6 +6,8 @@
  * does.
  */
 
+import { PaneShell } from '@core/component/OfficeSidePane/frame';
+import { PaneGroup } from '@core/component/OfficeSidePane/group';
 import type {
   BodyOutline,
   ParagraphFormatOutline,
@@ -24,7 +26,7 @@ import { mergeFill, transparencyOf } from '../core/fill';
 import { boxOf } from '../core/geometry';
 import type { PaneSection } from '../core/panes';
 import { unionBounds } from '../core/selection';
-import { directionChoices } from '../core/text-direction';
+import { directionChoices, knownDirection } from '../core/text-direction';
 import { ApplyBackgroundToAll, BackgroundFields } from './background-dialog';
 import { EffectsPaneSections, PicturePaneSections } from './effects-pane';
 import { FillControls } from './fill-controls';
@@ -39,10 +41,8 @@ import {
   PaneChoice,
   PaneColor,
   type PaneColors,
-  PaneGroup,
   PaneNumber,
   PaneSelect,
-  PaneShell,
 } from './pane-controls';
 import type { RibbonEnv } from './ribbon/ribbon';
 
@@ -439,7 +439,7 @@ export function FormatPane(props: {
           />
           <PaneSelect<TextDirection>
             label="Text direction"
-            value={c.textDirection()}
+            value={knownDirection(c.textDirection())}
             disabled={ro()}
             testId="pptx-pane-text-direction"
             options={directionOptions()}

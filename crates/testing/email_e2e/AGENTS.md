@@ -1,14 +1,15 @@
 # email_e2e
 
-End-to-end suite for Email and Calendar: real `email_service` and
-`pubsub_workers` (plus, on request, calendar, document storage, the search
-indexer and `email_focus_worker`) run as processes against `gmail_emulator`
-and `outlook_emulator`, each scenario with its own Postgres database, Redis
-database and SQS queues. `src/stack_server.rs` serves stacks to the
+`email_service` and `pubsub_workers` (optionally calendar, document storage,
+search indexer and `email_focus_worker`) run against Gmail/Outlook emulators.
+Each scenario owns its Postgres/Redis databases and SQS queues.
+`src/stack_server.rs` serves stacks to the
 [browser suite](../../../apps/web/tests/email-e2e/README.md).
 
 ## Gotchas
 
+- CRM population and legacy forwarding: `tests/crm.rs`, `tests/email_policy.rs`;
+  use handled-message evidence, not an empty queue alone, to prove completion.
 - A new route, resolver, message type or provider method gets, in the same
   change, a scenario that reaches it or a reasoned `coverage/waivers.toml`
   entry; regenerate `coverage/entrypoints.tsv` with
@@ -26,13 +27,13 @@ database and SQS queues. `src/stack_server.rs` serves stacks to the
   short `Retry-After`; other Gmail fault scenarios take about a minute.
 - `stack.provider_labels(&inbox)` and `stack.make_provider_label(&inbox, name)`
   read and make labels through the provider's API (`tests/journey_parity.rs`).
-  Gmail pushes read labels only for one Macro lacks, else once in a
-  five-minute window; `stack.end_label_catalog_window(&inbox)` ends it, so a
-  Gmail rename or deletion lands with the next push and unlisted ids are
-  forgotten. `stack.gmail().unlist_label(email, id)` unlists a label but
-  leaves its id on messages, as Gmail does for some long-deleted labels.
-- Only add to the harness's public surface. Link inboxes through
-  `in_progress_user_link` and `POST /email/init`, not OAuth.
+  Gmail emulator label changes push, as Gmail does, and read labels
+  (`lose_notifications` drops it). Mail pushes and looks read once a window
+  (or for a label Macro lacks); `stack.end_label_catalog_window` ends it.
+  `stack.gmail().unlist_label(email, id)` unlists a label but keeps its id on
+  messages, as Gmail does for some long-deleted labels.
+- Only add to the harness's public surface. Link inboxes with
+  `src/sign_in.rs` and `in_progress_user_link`, not OAuth.
 - Evidence keeps shapes, never content: a `KIND_KEYS` key only if every value
   is a kind name, covered in `src/evidence/test.rs`.
 - Bind with `host::local_listener` and `host::free_port`, releasing a

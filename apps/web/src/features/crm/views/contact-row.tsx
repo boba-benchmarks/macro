@@ -1,3 +1,4 @@
+import { CrmRecordIcon } from '@core/component/CrmRecordIcon';
 import {
   Entity,
   isCrmContactEntity,
@@ -8,14 +9,13 @@ import type {
   BaseListEntityProps,
   LayoutProps,
 } from '@entity/composed/list-entity/shared';
-import BuildingsIcon from '@icon/system/regular/buildings.svg';
 import { cn } from '@ui/utils/classname';
 import { Show } from 'solid-js';
 import { contactGridTemplate } from '../components/contact-grid-template';
 import { ArchivedRecordBadge } from '../components/record-archived-status';
 import { CrmListRow } from './record-row';
 
-/** People row: name and email, company, and last interaction. */
+/** People row: name and email, role, company, and last interaction. */
 function ContactGridLayout(props: LayoutProps) {
   const contact = () =>
     isCrmContactEntity(props.entity) ? props.entity : undefined;
@@ -66,13 +66,27 @@ function ContactGridLayout(props: LayoutProps) {
       </Entity.Slot>
 
       <Entity.Slot
+        placement="role"
+        class="ph-no-capture flex items-center min-w-0 text-xs text-ink-muted"
+      >
+        <Show when={contact()?.role}>
+          {(role) => <span class="truncate">{role()}</span>}
+        </Show>
+      </Entity.Slot>
+
+      <Entity.Slot
         placement="company"
         class="ph-no-capture flex items-center gap-1.5 min-w-0 text-xs text-ink-muted"
       >
         <Show when={contact()?.companyName}>
           {(companyName) => (
             <>
-              <BuildingsIcon class="size-3.5 shrink-0 text-ink-extra-muted" />
+              <CrmRecordIcon
+                targetType="crm_company"
+                recordId={contact()?.companyId}
+                size="fill"
+                class="size-3.5 shrink-0 text-ink-extra-muted"
+              />
               <span class="truncate">{companyName()}</span>
             </>
           )}

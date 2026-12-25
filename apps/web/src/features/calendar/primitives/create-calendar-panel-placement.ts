@@ -2,9 +2,20 @@ import {
   startUiOperation,
   type UiOperation,
 } from '@app/observability/ui-operation';
+import {
+  desktopPromptBottomInset,
+  desktopPromptReach,
+} from '@core/component/Toast/desktop-prompt-reach';
+import { isMobile } from '@core/mobile/isMobile';
 import { createEventListener } from '@solid-primitives/event-listener';
 import { createResizeObserver } from '@solid-primitives/resize-observer';
-import { type Accessor, createSignal, onCleanup } from 'solid-js';
+import {
+  type Accessor,
+  createEffect,
+  createSignal,
+  on,
+  onCleanup,
+} from 'solid-js';
 import type { ComposerDragOutcome } from './create-composer-header-drag';
 import { createComposerHeaderDrag } from './create-composer-header-drag';
 
@@ -15,6 +26,7 @@ export function createCalendarPanelPlacement(options: {
   dock: Accessor<HTMLElement | undefined>;
   surface: Accessor<HTMLElement | undefined>;
   anchor: Accessor<DOMRectReadOnly | undefined>;
+  anchorVersion?: Accessor<unknown>;
   pinned: Accessor<boolean>;
   canPin?: Accessor<boolean>;
   disabled: Accessor<boolean>;
@@ -70,6 +82,26 @@ export function createCalendarPanelPlacement(options: {
       operation = undefined;
     },
   });
+  createEffect(
+    on(
+      () => options.anchorVersion?.(),
+      (next, previous) => {
+        // The composer supplies [previewRange, anchorRevision]; only a changed
+        // preview range moves a settled card back to its preview chip.
+        const range = Array.isArray(next) ? next[0] : undefined;
+        const previousRange = Array.isArray(previous) ? previous[0] : undefined;
+        if (
+          options.kind === 'composer' &&
+          typeof range === 'string' &&
+          typeof previousRange === 'string' &&
+          range !== previousRange &&
+          !drag.state.active
+        )
+          drag.reset();
+        measure();
+      }
+    )
+  );
   createEventListener(() => window, 'scroll', measure, { capture: true });
   createEventListener(() => window, 'resize', measure);
   createResizeObserver(
@@ -94,11 +126,25 @@ export function createCalendarPanelPlacement(options: {
       options.kind === 'composer'
         ? options.boundary()?.getBoundingClientRect()
         : undefined;
+    const left = Math.max(0, pane?.left ?? 0);
+    const top = Math.max(0, pane?.top ?? 0);
+    const right = Math.min(window.innerWidth, pane?.right ?? window.innerWidth);
+    const rawBottom = Math.min(
+      window.innerHeight,
+      pane?.bottom ?? window.innerHeight
+    );
+    const promptInset = isMobile()
+      ? 0
+      : desktopPromptBottomInset({
+          container: { left, right, bottom: rawBottom },
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          prompt: desktopPromptReach(),
+        });
     return {
-      left: Math.max(0, pane?.left ?? 0),
-      top: Math.max(0, pane?.top ?? 0),
-      right: Math.min(window.innerWidth, pane?.right ?? window.innerWidth),
-      bottom: Math.min(window.innerHeight, pane?.bottom ?? window.innerHeight),
+      left,
+      top,
+      right,
+      bottom: Math.max(top, rawBottom - promptInset),
     };
   };
   const maxWidth = () => {

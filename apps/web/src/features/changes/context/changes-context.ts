@@ -10,6 +10,7 @@
 import type { Accessor } from 'solid-js';
 import type { ChangesSummary } from '../core/changeset';
 import type { DiffStyle, PaneLayout } from '../core/layout';
+import type { PullRequestState } from '../core/pull-request';
 
 export type QueryStatus = 'idle' | 'pending' | 'error' | 'success';
 
@@ -64,10 +65,25 @@ export type ChangesHost = {
   pullRequestTitle?: Accessor<string | undefined>;
   /** The pull request represented by the source. */
   pullRequestUrl: Accessor<string | undefined>;
+  /** GitHub's state of that pull request; undefined while unknown. */
+  pullRequestState?: Accessor<PullRequestState | undefined>;
   openExternal: (url: string) => void;
+  /**
+   * Open the source's pull request from "View pull request". Omit to open
+   * it on GitHub; a session host opens it in its PR view once synced.
+   */
+  openPullRequest?: (url: string, event: MouseEvent) => void;
   copyText: (text: string) => Promise<boolean>;
   notify: (message: string, tone: 'success' | 'failure') => void;
 };
+
+/** "View pull request": the host's opener, or GitHub. */
+export function viewPullRequest(host: ChangesHost, event: MouseEvent): void {
+  const url = host.pullRequestUrl();
+  if (!url) return;
+  if (host.openPullRequest) host.openPullRequest(url, event);
+  else host.openExternal(url);
+}
 
 /** Which layout the pane is in, and how its diffs are drawn. */
 export type PaneViewState = {

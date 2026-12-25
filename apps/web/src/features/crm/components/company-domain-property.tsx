@@ -1,7 +1,14 @@
 import { t } from '@app/lib/i18n';
 import { fireAndForget } from '@core/util/fireAndForget';
 import GlobeIcon from '@icon/system/regular/globe.svg';
-import type { CompanyDomainChange } from '../core/company';
+import {
+  type CompanyDomainChange,
+  companyDomainOf,
+  companyDomainProblem,
+  companyDomainTyped,
+  companyWebsiteUrl,
+  MAX_COMPANY_DOMAIN_LENGTH,
+} from '../core/company';
 import { RecordValueList, RecordValuePill } from './contact-email-property';
 import { RecordValueEditor } from './record-value-editor';
 import { RecordValueRow } from './record-value-row';
@@ -11,29 +18,30 @@ type CompanyDomainProps = {
   domains: string[];
   change(domain: string, change: CompanyDomainChange): Promise<void>;
   errorMessage(error: unknown, change: CompanyDomainChange): string;
+  /** Resolves to whether it copied; a failure reports itself. */
+  copyLink(url: string): Promise<boolean>;
 };
 
 /**
  * One domain, the first being the primary. Any domain offers Remove: the
  * server refuses the one the company is named after, and the refusal shows
- * beside the rows.
+ * beside the rows. Every domain opens and copies its website.
  */
 function CompanyDomainRow(props: {
   domain: string;
-  primary: boolean;
   busy: boolean;
   size: 'details' | 'editor';
   onOpen?: (anchor: HTMLButtonElement) => void;
   domainRef?: (element: HTMLButtonElement) => void;
   expanded?: boolean;
   onRemove(): void;
+  copyLink(url: string): Promise<boolean>;
 }) {
+  const url = () => companyWebsiteUrl(props.domain);
   return (
     <RecordValueRow
       value={props.domain}
       icon={GlobeIcon}
-      primary={props.primary}
-      primaryLabel={t('crm.primaryDomain')}
       manageable
       busy={props.busy}
       size={props.size}
@@ -46,6 +54,18 @@ function CompanyDomainRow(props: {
         tooltip: t('crm.companyDomainRemoveHelp'),
         run: () => props.onRemove(),
       }}
+      website={{
+        url: url(),
+        open: {
+          label: t('crm.openCompanyWebsite', { domain: props.domain }),
+          tooltip: t('crm.openWebsite'),
+        },
+        copy: {
+          label: t('crm.copyCompanyWebsiteLink', { domain: props.domain }),
+          tooltip: t('crm.copyLink'),
+          run: () => props.copyLink(url()),
+        },
+      }}
     />
   );
 }
@@ -56,6 +76,7 @@ function CompanyDomainEditor(props: {
   /** Owned by the editor's host, which keeps it open while a change saves. */
   request: ValueChange<CompanyDomainChange>;
   onClose(): void;
+  copyLink(url: string): Promise<boolean>;
 }) {
   const remove = async (domain: string, refocus: () => void) => {
     if (await props.request.run(domain, 'remove')) refocus();
@@ -72,6 +93,18 @@ function CompanyDomainEditor(props: {
         type: 'text',
         inputMode: 'url',
         help: t('crm.companyDomainAddHelp'),
+        maxLength: MAX_COMPANY_DOMAIN_LENGTH,
+        normalize: companyDomainOf,
+        typed: companyDomainTyped,
+        problem: (draft) => {
+          const problem = companyDomainProblem(draft);
+          return problem
+            ? {
+                message: t('crm.companyDomainEnter'),
+                now: problem === 'invalid',
+              }
+            : undefined;
+        },
       }}
       listLabel={t('crm.domains')}
       saving={props.request.saving()}
@@ -83,9 +116,9 @@ function CompanyDomainEditor(props: {
         <CompanyDomainRow
           size="editor"
           domain={domain}
-          primary={domain === props.domains[0]}
           busy={props.request.saving()}
           onRemove={() => fireAndForget(remove(domain, refocus), 'crm')}
+          copyLink={props.copyLink}
         />
       )}
     />
@@ -102,7 +135,6 @@ export function CompanyDomainPill(props: CompanyDomainProps) {
       icon={GlobeIcon}
       emptyLabel={t('crm.domain')}
       listTitle={t('crm.domains')}
-      primaryLabel={t('crm.primaryDomain')}
       label={(primary, others) => {
         if (props.domains.length === 0) return t('crm.addDomain');
         if (others === 0)
@@ -120,6 +152,7 @@ export function CompanyDomainPill(props: CompanyDomainProps) {
           domains={props.domains}
           request={request}
           onClose={close}
+          copyLink={props.copyLink}
         />
       )}
     />
@@ -145,18 +178,19 @@ export function CompanyDomainList(props: CompanyDomainProps) {
           domains={props.domains}
           request={request}
           onClose={close}
+          copyLink={props.copyLink}
         />
       )}
       row={(domain, row) => (
         <CompanyDomainRow
           size="details"
           domain={domain}
-          primary={domain === props.domains[0]}
           busy={row.busy}
           onOpen={row.open}
           domainRef={row.ref}
           expanded={row.expanded}
           onRemove={() => row.run('remove')}
+          copyLink={props.copyLink}
         />
       )}
     />

@@ -82,6 +82,17 @@ impl EmailSearchSource for NoThreads {
         unreachable!()
     }
 
+    async fn set_window(
+        &self,
+        _: &[Uuid],
+        _: crate::set_windows::WindowedSet,
+        _: Option<chrono::DateTime<chrono::Utc>>,
+        _: Option<usize>,
+        _: usize,
+    ) -> Result<crate::email_search::SetWindowRead, Report> {
+        unreachable!("the scope reads no window")
+    }
+
     async fn threads_in_set(
         &self,
         _: &[Uuid],
@@ -114,6 +125,25 @@ impl EmailSearchSource for NoThreads {
 
     async fn inbox_labels(&self, _: &[Uuid]) -> Result<Vec<String>, Report> {
         unreachable!()
+    }
+
+    async fn received_from(
+        &self,
+        _: &crate::sender_narrowing::SenderSearch,
+        _: Option<chrono::DateTime<chrono::Utc>>,
+        _: usize,
+    ) -> Result<crate::email_search::ReceivedMail, Report> {
+        unreachable!("no sender's mail is narrowed")
+    }
+
+    async fn own_mail_threads(
+        &self,
+        _: &crate::sender_narrowing::SenderSearch,
+        _: chrono::DateTime<chrono::Utc>,
+        _: Option<chrono::DateTime<chrono::Utc>>,
+        _: usize,
+    ) -> Result<Option<Vec<Uuid>>, Report> {
+        unreachable!("no sender's mail is narrowed")
     }
 }
 
@@ -162,6 +192,92 @@ async fn only_included_sources_read_their_facts() {
     );
     assert!(args.emails.is_none());
     assert!(args.documents.document_ids.is_empty() && !args.documents.ids_only);
+}
+
+struct OneDocument;
+
+impl AccessFacts for OneDocument {
+    type Error = ();
+
+    async fn documents(&self, _: &str, _: &DocumentFilters) -> Result<ItemAllowlist, ()> {
+        Ok(ItemAllowlist {
+            ids: vec!["d1".to_string()],
+            ids_only: false,
+        })
+    }
+
+    async fn chats(&self, _: &str, _: &ChatFilters) -> Result<ItemAllowlist, ()> {
+        unreachable!("chats are left out")
+    }
+
+    async fn projects(&self, _: &str, _: &ProjectFilters) -> Result<ItemAllowlist, ()> {
+        unreachable!("projects are left out")
+    }
+
+    async fn channels(&self, _: &str, _: Option<i32>, _: &ChannelFilters) -> Result<Vec<Uuid>, ()> {
+        unreachable!("channels are left out")
+    }
+
+    async fn calls(&self, _: &str, _: &CallFilters) -> Result<CallScope, ()> {
+        unreachable!("calls are left out")
+    }
+
+    async fn calendar_events(
+        &self,
+        _: &str,
+        _: &CalendarEventFilters,
+    ) -> Result<CalendarScope, ()> {
+        unreachable!("calendar events are left out")
+    }
+
+    async fn search_inboxes(&self, _: &MacroUserId<Lowercase<'_>>) -> Result<Vec<SearchInbox>, ()> {
+        unreachable!("emails are left out")
+    }
+
+    async fn own_inbox_addresses(&self, _: &MacroUserId<Lowercase<'_>>) -> Result<Vec<String>, ()> {
+        unreachable!("emails are left out")
+    }
+}
+
+#[tokio::test]
+async fn the_email_attachment_filter_reaches_the_document_search() {
+    let viewer = MacroUserId::parse_from_str("macro|user@example.com")
+        .unwrap()
+        .lowercase();
+    for expected in [Some(false), Some(true), None] {
+        let documents = DocumentFilters {
+            is_email_attachment: expected,
+            ..Default::default()
+        };
+        let args = resolve_source_args(
+            &OneDocument,
+            &EmailSearchService(NoThreads),
+            &viewer,
+            None,
+            SourceFilters {
+                documents: &documents,
+                channels: &ChannelFilters::default(),
+                chats: &ChatFilters::default(),
+                emails: &EmailFilters::default(),
+                projects: &ProjectFilters::default(),
+                calls: &CallFilters::default(),
+                calendar_events: &CalendarEventFilters::default(),
+                from_me: None,
+                mail_from: &[],
+                organizer_calendars: &OrganizerCalendars::default(),
+            },
+            SourceInclusion {
+                documents: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(args.documents.document_ids, vec!["d1".to_string()]);
+        assert!(!args.documents.ids_only);
+        assert_eq!(args.documents.is_email_attachment, expected);
+    }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::{
+    markdown_body::MarkdownBodyRenderer,
     models::{
         CreateDraftInput, CreatedDraft, DeletedUserDraft, EmailErr, Link, ParsedAddresses,
         ResolvedDraftInput, SavedUserDraft, SimpleMessageInfo, ThreadRow,
@@ -512,6 +513,10 @@ where
             }
             result => result?,
         };
+        // A save that switches inboxes deletes the stored draft below, so a
+        // body that cannot be rendered or decoded is refused before that.
+        render_markdown_body(self.markdown_renderer.as_ref(), &mut input).await?;
+        decode_and_sanitize_html_body(&mut input)?;
         let source_inbox = self
             .validate_existing_message(link_id, accessible_inboxes, &mut input, defer_inbox_move)
             .await?;
@@ -527,13 +532,12 @@ where
 
         self.validate_thread_hint(link_id, &mut input).await?;
 
-        decode_and_sanitize_html_body(&mut input)?;
-
-        // On send (not drafts), inject the inbox's signature into the body per
+        // On send (not drafts), inject the sender's signature into the body per
         // the user's settings + per-message override. Best-effort: never blocks
         // the send.
         if !is_draft {
-            self.maybe_inject_signature(link, &mut input).await;
+            self.maybe_inject_signature(link, &sender.email, &mut input)
+                .await;
         }
 
         // Build parsed addresses
@@ -592,16 +596,23 @@ where
         Ok((resolved, contacts, new_thread, source_inbox))
     }
 
-    /// Appends the inbox's signature to the outgoing body (send path only).
-    /// Gated by the per-message override and the inbox's settings; replies and
-    /// forwards (a `replying_to_id` is present) require
+    /// Appends the sender's signature to the outgoing body (send path only):
+    /// the alias's own when `sender` is an alias that has one, else the
+    /// inbox's. Gated by the per-message override and the inbox's settings;
+    /// replies and forwards (a `replying_to_id` is present) require
     /// `signature_on_replies_forwards`. Best-effort — any failure just skips.
-    async fn maybe_inject_signature(&self, link: &Link, input: &mut CreateDraftInput) {
+    async fn maybe_inject_signature(
+        &self,
+        link: &Link,
+        sender: &str,
+        input: &mut CreateDraftInput,
+    ) {
         if let Some(signature) = &input.frozen_signature_html {
             super::signature::SignaturePreparation {
                 settings: Some(crate::ports::LinkEmailSettings {
                     signature: Some(email_utils::sanitize_authored_html(signature)),
                     signature_on_replies_forwards: true,
+                    sender_signature: None,
                 }),
                 include_signature: Some(!signature.trim().is_empty()),
             }
@@ -620,7 +631,7 @@ where
         {
             None
         } else {
-            self.email_repo.fetch_email_settings(link.id).await
+            self.email_repo.fetch_email_settings(link.id, sender).await
                 .inspect_err(|error| tracing::warn!(error=?error, "failed to fetch settings for signature; skipping"))
                 .ok()
         };
@@ -1005,6 +1016,30 @@ pub(super) fn resolve_target_link<'a>(
             .find(|link| link.is_primary && &link.macro_id == caller),
     }
     .ok_or(EmailErr::InboxNotFound)
+}
+
+/// Replaces a Markdown body with its HTML and plain-text parts, rendered the
+/// way a confirmed send renders its body, so both send the same email.
+async fn render_markdown_body(
+    renderer: &dyn MarkdownBodyRenderer,
+    input: &mut CreateDraftInput,
+) -> Result<(), EmailErr> {
+    let Some(markdown) = input.body_markdown.take() else {
+        return Ok(());
+    };
+
+    let has_other_body =
+        input.body_text.is_some() || input.body_html.is_some() || input.body_macro.is_some();
+    if has_other_body {
+        return Err(EmailErr::InvalidDraft(
+            "A Markdown body cannot be combined with a text, HTML or Macro body".into(),
+        ));
+    }
+
+    let rendered = renderer.render(&markdown).await?;
+    input.body_html = Some(URL_SAFE_NO_PAD.encode(rendered.html));
+    input.body_text = Some(rendered.text);
+    Ok(())
 }
 
 /// Decodes the base64 `body_html` and sanitizes it against the shared email

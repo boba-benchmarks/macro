@@ -12,6 +12,8 @@ ai_tools = ["crm_inbound/ai_tools"]
 workspace-hack = { version = "0.1", path = "../../workspace_hack" }
 
 [dev-dependencies]
+activity_core = { workspace = true, features = ["reads"] }
+activity_outbound = { workspace = true }
 agent-client-protocol = { workspace = true }
 cursor_api_key = { workspace = true }
 cursor_cloud_agents_core = { workspace = true, features = ["postgres"], default-features = true }
@@ -22,6 +24,7 @@ access_requests_core = { workspace = true }
 access_requests_outbound = { workspace = true }
 agent_attribution = { workspace = true }
 agent_code_mode_core = { workspace = true }
+agent_code_mode_inbound = { workspace = true }
 calendar_events_inbound = { workspace = true, features = ["ai_tools"] }
 email_inbound = { workspace = true, features = ["ai_tools"] }
 schemars = { workspace = true }
@@ -44,7 +47,7 @@ channels_core = { workspace = true }
 channels_outbound = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 code_execution_core = { workspace = true }
-code_execution_outbound = { workspace = true }
+code_execution_outbound = { workspace = true, features = ["test-support"] }
 cognition_core = { workspace = true }
 crm_core = { workspace = true }
 crm_inbound = { workspace = true, features = ["call_link"] }
@@ -103,6 +106,10 @@ whatsapp_linked_outbound = { workspace = true }
 [[test]]
 name = "documented_examples"
 path = "tests/agent_code_mode/documented_examples.rs"
+
+[[test]]
+name = "language_examples"
+path = "tests/agent_code_mode/language_examples.rs"
 
 [[test]]
 name = "review_draft_schemas"

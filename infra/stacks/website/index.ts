@@ -207,7 +207,7 @@ const securityHeadersPolicy = new aws.cloudfront.ResponseHeadersPolicy(
   }
 );
 
-// Booking links open in a dialog on the website, so macro.com may frame them.
+// The demo form and booking links open in a dialog on the website.
 // Otherwise the same headers as the shared app policy, which denies framing.
 const bookingPageHeadersPolicy = new aws.cloudfront.ResponseHeadersPolicy(
   `booking-page-headers-${stack}`,
@@ -391,7 +391,11 @@ const cdn = new aws.cloudfront.Distribution(`cdn-${stack}`, {
       cachePolicyId: appAssetCachePolicy.id,
       compress: true,
     },
-    ...['/app/book/*', '/app/booking/*'].map((pathPattern) => ({
+    ...[
+      '/app/book/*',
+      '/app/booking/*',
+      '/app/form/01a25258-3fe6-7267-8c8a-8eb015c51852/respond',
+    ].map((pathPattern) => ({
       pathPattern,
       targetOriginId: macroWebAppRouteLambdaId,
       cachePolicyId: CACHING_DISABLED,
@@ -509,6 +513,10 @@ if (stack === 'prod') {
         'MS=ms97745247',
         // Macro Connect's Google OAuth app.
         'google-site-verification=v0VjgBSJnZ-Xl6zjn4QFZibcfAsjWJejEOrmuM93a1Y',
+        // Macro Connect's Zoom Marketplace apps (Macro Connect, Macro Connect Admin).
+        'zoom-domain-verification=ZOOM_verify_9287f6dd3e984304ac9eefb95d52bec2',
+        // Macro Connect's HubSpot developer account: verified domain for its apps.
+        'hubspot-developer-verification=NTQwYmU1NDAtZTdmZC00OWJiLTgxNDAtMDk3OTMxNWNlOTll',
       ],
     },
     { retainOnDelete: true }

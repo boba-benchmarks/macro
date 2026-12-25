@@ -46,6 +46,7 @@ fn test_team_receipt<T: RequiredPermission>(
 }
 
 use super::*;
+use crate::join_notification::TeamMemberJoinMethod;
 use crate::sdk_domain::{
     customer_repo::CustomerRepository,
     model::{
@@ -57,7 +58,7 @@ use crate::sdk_domain::{
         ToggleAutoJoinDomainError,
     },
     owned_entity_cleanup::ClearedTeam,
-    subscription_terms::{TeamSubscriptionError, TeamSubscriptionTerms},
+    subscription_terms::{TeamBilling, TeamBillingStatus, TeamSubscriptionError},
     team_repo::TeamRepository,
 };
 use crate::sdk_service::TeamServiceImpl;
@@ -94,6 +95,10 @@ type TeamFixture<Service> = (
 
 #[derive(Clone)]
 struct MockTeamRepository {
+    join_notifications: CallLog<crate::join_notification::TeamJoinNotification>,
+    fail_join_notification_record: bool,
+    fail_join_notification_confirmation: bool,
+    lose_join_notification_confirmation_reply: bool,
     invites_to_return: Vec<TeamInvite<'static>>,
     team_name: String,
     mark_sent_calls: Arc<Mutex<Vec<Vec<uuid::Uuid>>>>,
@@ -143,6 +148,7 @@ struct MockTeamRepository {
     fail_delete_invite: bool,
     get_team_by_id_calls: Arc<Mutex<usize>>,
     team_id_for_domain: Option<uuid::Uuid>,
+    get_team_id_by_domain_calls: Arc<Mutex<usize>>,
     team_plan: Option<TeamPlan>,
     seat_count: i32,
     add_user_to_team_result: Option<TeamMember<'static>>,
@@ -192,6 +198,10 @@ impl MockTeamRepository {
         mark_sent_calls: Arc<Mutex<Vec<Vec<uuid::Uuid>>>>,
     ) -> Self {
         Self {
+            join_notifications: Arc::default(),
+            fail_join_notification_record: false,
+            fail_join_notification_confirmation: false,
+            lose_join_notification_confirmation_reply: false,
             invites_to_return: invites,
             team_name: team_name.to_string(),
             mark_sent_calls,
@@ -249,6 +259,7 @@ impl MockTeamRepository {
             fail_delete_invite: false,
             get_team_by_id_calls: Arc::new(Mutex::new(0)),
             team_id_for_domain: None,
+            get_team_id_by_domain_calls: Arc::new(Mutex::new(0)),
             team_plan: None,
             seat_count: 0,
             add_user_to_team_result: None,
@@ -309,6 +320,58 @@ impl MockTeamRepository {
     }
 }
 
+impl crate::join_notification::TeamJoinOutbox for MockTeamRepository {
+    async fn claim(
+        &self,
+    ) -> Result<Vec<crate::join_notification::LeasedTeamJoinNotification>, TeamError> {
+        panic!("the test drives the delivery of a claimed notification directly");
+    }
+
+    async fn park_unconfirmed(
+        &self,
+        _: &crate::join_notification::LeasedTeamJoinNotification,
+    ) -> Result<(), TeamError> {
+        panic!("the test does not advance the recovery window");
+    }
+
+    async fn audience(
+        &self,
+        join: &crate::join_notification::TeamJoinNotification,
+    ) -> Result<Option<crate::join_notification::TeamJoinAudience>, TeamError> {
+        Ok(Some(crate::join_notification::TeamJoinAudience {
+            team_name: self.team_name.clone(),
+            recipient_ids: self
+                .team_members
+                .iter()
+                .filter(|member| {
+                    member.user_id != join.member_id
+                        && matches!(member.role, TeamRole::Owner | TeamRole::Admin)
+                })
+                .map(|member| member.user_id.clone())
+                .collect(),
+        }))
+    }
+
+    async fn can_dispatch(
+        &self,
+        claimed: &crate::join_notification::LeasedTeamJoinNotification,
+    ) -> Result<bool, TeamError> {
+        Ok(self
+            .join_notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| row.id == claimed.join.id && row.confirmed))
+    }
+
+    async fn acknowledge(
+        &self,
+        claimed: &crate::join_notification::LeasedTeamJoinNotification,
+    ) -> Result<(), TeamError> {
+        self.abandon_member_join(claimed.join.id).await
+    }
+}
+
 impl TeamRepository<stripe_sdk_types::StripeSdk> for MockTeamRepository {
     async fn set_member_crm_access(
         &self,
@@ -323,6 +386,46 @@ impl TeamRepository<stripe_sdk_types::StripeSdk> for MockTeamRepository {
             target.to_string(),
             enabled,
         ));
+        Ok(())
+    }
+
+    async fn record_member_join(
+        &self,
+        join: &crate::join_notification::TeamJoinNotification,
+    ) -> Result<(), TeamError> {
+        if self.fail_join_notification_record {
+            return Err(TeamError::StorageLayerError(anyhow::anyhow!(
+                "outbox failed"
+            )));
+        }
+        self.join_notifications.lock().unwrap().push(join.clone());
+        Ok(())
+    }
+
+    async fn confirm_member_join(&self, id: uuid::Uuid) -> Result<(), TeamError> {
+        if self.fail_join_notification_confirmation {
+            return Err(TeamError::StorageLayerError(anyhow::anyhow!(
+                "confirmation failed"
+            )));
+        }
+        for join in self.join_notifications.lock().unwrap().iter_mut() {
+            if join.id == id {
+                join.confirmed = true;
+            }
+        }
+        if self.lose_join_notification_confirmation_reply {
+            return Err(TeamError::StorageLayerError(anyhow::anyhow!(
+                "confirmation reply lost"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn abandon_member_join(&self, id: uuid::Uuid) -> Result<(), TeamError> {
+        self.join_notifications
+            .lock()
+            .unwrap()
+            .retain(|join| join.id != id);
         Ok(())
     }
 
@@ -1022,6 +1125,7 @@ impl TeamRepository<stripe_sdk_types::StripeSdk> for MockTeamRepository {
         &self,
         _: &MacroUserIdStr<'_>,
     ) -> impl Future<Output = Result<Option<uuid::Uuid>, TeamError>> + Send {
+        *self.get_team_id_by_domain_calls.lock().unwrap() += 1;
         let team_id = self.team_id_for_domain;
         async move { Ok(team_id) }
     }
@@ -1439,6 +1543,13 @@ impl CustomerRepository<stripe_sdk_types::StripeSdk> for MockCustomerRepository 
                 Ok(())
             }
         }
+    }
+
+    async fn subscription_status(
+        &self,
+        _: &stripe::SubscriptionId,
+    ) -> Result<crate::model::SubscriptionStatus, CustomerError> {
+        Ok(crate::model::SubscriptionStatus::Active)
     }
 
     async fn subscription_terms(
@@ -4899,6 +5010,7 @@ async fn test_patch_team_rejects_owner_role_assignment() {
         }]),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     let receipt = test_team_receipt::<AdminTeamRole>(
@@ -4939,6 +5051,7 @@ async fn test_patch_team_rejects_owner_downgrade() {
         }]),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     let receipt = test_team_receipt::<AdminTeamRole>(team_id, &owner_id);
@@ -4988,6 +5101,7 @@ async fn test_patch_team_applies_role_updates_and_name() {
         ]),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     let receipt = test_team_receipt::<AdminTeamRole>(team_id, &owner_id);
@@ -5041,6 +5155,7 @@ async fn test_patch_team_empty_role_updates() {
         user_role_updates: Some(Vec::new()),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     let receipt = test_team_receipt::<AdminTeamRole>(team_id, &owner_id);
@@ -5068,6 +5183,7 @@ async fn test_patch_team_metadata_publishes_updated_with_omitted_fields() {
         user_role_updates: None,
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     service
@@ -5114,6 +5230,7 @@ async fn test_patch_team_role_only_publishes_previous_role_without_updated_event
         }]),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     service
@@ -5171,6 +5288,7 @@ async fn test_patch_team_partial_role_failure_keeps_ordered_success_events() {
         ]),
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     assert!(
@@ -5203,6 +5321,7 @@ async fn test_patch_team_repository_failure_does_not_publish_updated() {
         user_role_updates: None,
         default_link_share: None,
         language: None,
+        prevent_completing_blocked_tasks: None,
     };
 
     assert!(
@@ -7320,6 +7439,53 @@ async fn test_try_join_team_by_domain_no_matching_team_returns_none() {
 
     assert!(member.is_none());
     assert!(increment_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn try_join_team_by_domain_never_joins_a_generic_email_domain() {
+    // A team stored a generic provider as its domain, e.g. one claimed
+    // before the provider was listed. Nobody at that provider joins it.
+    let team_id = uuid::Uuid::from_u128(76);
+    for domain in ["gmail.com", "Outlook.DE", "yahoo.co.jp"] {
+        let email = format!("joiner@{domain}");
+        let user_id = MacroUserIdStr::try_from_email(&email).unwrap();
+        let mut team_repo =
+            MockTeamRepository::new(Vec::new(), "Test Team", Arc::new(Mutex::new(Vec::new())));
+        team_repo.team_id_for_domain = Some(team_id);
+        team_repo.add_user_to_team_result = Some(make_team_member(
+            team_id,
+            user_id.as_ref(),
+            TeamRole::Member,
+        ));
+        let add_user_calls = team_repo.add_user_to_team_calls.clone();
+        let lookup_calls = team_repo.get_team_id_by_domain_calls.clone();
+
+        let customer_repo = MockCustomerRepository::default();
+        let increment_calls = customer_repo.increment_calls.clone();
+        let channels_repo = RecordingChannelService::default();
+        let add_channel_calls = channels_repo.auto_join_calls.clone();
+        let roles_service = MockUserRolesAndPermissionsService::default();
+        let upsert_role_calls = roles_service.upsert_calls.clone();
+
+        let service = TeamServiceImpl::new(
+            team_repo,
+            customer_repo,
+            channels_repo,
+            roles_service,
+            Arc::new(MockNotificationIngress::new(HashSet::new())),
+            NoOpCrmEnqueuer,
+            NoOpTeamCrmSettingsRepository,
+        );
+
+        let member = service.try_join_team_by_domain(&user_id).await.unwrap();
+
+        assert!(member.is_none(), "{domain}");
+        assert_eq!(*lookup_calls.lock().unwrap(), 0, "{domain}");
+        assert_eq!(*add_user_calls.lock().unwrap(), 0, "{domain}");
+        assert!(increment_calls.lock().unwrap().is_empty(), "{domain}");
+        assert!(add_channel_calls.lock().unwrap().is_empty(), "{domain}");
+        assert!(upsert_role_calls.lock().unwrap().is_empty(), "{domain}");
+    }
 }
 
 #[tokio::test]
@@ -9743,7 +9909,7 @@ async fn invite_reminders_promise_what_joining_grants() {
 }
 
 #[tokio::test]
-async fn subscription_terms_are_read_from_the_team_subscription() {
+async fn billing_status_is_read_from_the_team_subscription() {
     let mut team_repo = MockTeamRepository::new(vec![], "Team", Arc::new(Mutex::new(Vec::new())));
     team_repo.team_subscription_id = Some("sub_team".parse().unwrap());
     let service = TeamServiceImpl::new(
@@ -9756,28 +9922,38 @@ async fn subscription_terms_are_read_from_the_team_subscription() {
         NoOpTeamCrmSettingsRepository,
     );
 
-    let terms = service
-        .team_subscription_terms(&uuid::Uuid::nil())
+    let status = service
+        .team_billing_status(&uuid::Uuid::nil())
         .await
         .unwrap();
 
-    assert!(!terms.trialing);
+    assert!(matches!(
+        status,
+        TeamBillingStatus::Subscription(crate::model::SubscriptionStatus::Active)
+    ));
 }
 
 #[tokio::test]
-async fn subscription_terms_need_a_team_subscription() {
-    let team_repo = MockTeamRepository::new(vec![], "Team", Arc::new(Mutex::new(Vec::new())));
-    let service = TeamServiceImpl::new(
-        team_repo,
-        MockCustomerRepository::default(),
-        RecordingChannelService::default(),
-        MockUserRolesAndPermissionsService::default(),
-        Arc::new(MockNotificationIngress::new(HashSet::new())),
-        NoOpCrmEnqueuer,
-        NoOpTeamCrmSettingsRepository,
-    );
+async fn only_enterprise_billing_status_can_be_read_without_a_subscription() {
+    for enterprise in [true, false] {
+        let team_repo = MockTeamRepository::new(vec![], "Team", Arc::new(Mutex::new(Vec::new())))
+            .with_enterprise(enterprise);
+        let service = TeamServiceImpl::new(
+            team_repo,
+            MockCustomerRepository::default(),
+            RecordingChannelService::default(),
+            MockUserRolesAndPermissionsService::default(),
+            Arc::new(MockNotificationIngress::new(HashSet::new())),
+            NoOpCrmEnqueuer,
+            NoOpTeamCrmSettingsRepository,
+        );
 
-    let result = service.team_subscription_terms(&uuid::Uuid::nil()).await;
+        let result = service.team_billing_status(&uuid::Uuid::nil()).await;
 
-    assert!(matches!(result, Err(TeamSubscriptionError::NoSubscription)));
+        if enterprise {
+            assert!(matches!(result, Ok(TeamBillingStatus::Enterprise)));
+        } else {
+            assert!(matches!(result, Err(TeamSubscriptionError::NoSubscription)));
+        }
+    }
 }

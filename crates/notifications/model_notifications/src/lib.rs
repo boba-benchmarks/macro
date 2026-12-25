@@ -9,26 +9,27 @@ mod metadata;
 mod unsubscribe;
 pub use device::DeviceType;
 pub use metadata::{
-    AgentProvider, AgentSessionMentionedMetadata, AgentSessionNotificationRef,
-    AgentSessionOriginParent, AgentSessionSettledMetadata, AgentSessionWaitingForInputMetadata,
-    AgentSignInExpiryMetadata, AgentSignInExpiryStage, AiResponseMetadata,
-    CalendarEventJoinRequestMetadata, CalendarEventReminderMetadata, CallStartedMetadata,
-    ChannelAccessRequestedMetadata, ChannelInviteMetadata, ChannelMentionMetadata,
-    ChannelMessageReactionMetadata, ChannelMessageSendMetadata, ChannelReplyMetadata, ChannelType,
-    ColleagueJoinedMacro, CommentedOnDocumentMetadata, CommonChannelMetadata, ComputerSetupAgent,
-    ComputerSetupMetadata, ComputerSetupOutcome, CrmDiscussionMetadata, CrmDiscussionReason,
-    CrmEmailSharingChangeReason, CrmEmailSharingChangedMetadata, DocumentMentionMetadata,
-    EntityAccessGrantedMetadata, EntityAccessRequestedMetadata, ExternalChatMessageMetadata,
-    GithubPrCheckRun, GithubPrCheckRunState, GithubPrComment, GithubPrCommentKind,
-    GithubPrEventAction, GithubPrEventStatus, GithubPrMention, GithubPrMentionLocation,
-    GithubPrNotificationCommon, GithubPrReview, GithubPrReviewState, GithubPrStatusChanged,
-    GithubReviewRequested, InboxReauthRequiredMetadata, InitiativeDiscussionMetadata,
-    InitiativeDiscussionReason, InviteToTeamMetadata, InviteePlan, ItemSharedMetadata,
-    MentionedInDocumentCommentMetadata, NewEmailMetadata, NotificationDocumentSubType,
-    NotificationTitle, PasswordAccessRequestedMetadata, PingAgent, PingMessage, PingMetadata,
-    ReminderMetadata, RepliedToDocumentCommentThreadMetadata, RequestedAccessLevel,
-    RoutineRunFinishedMetadata, RoutineRunOutcome, RuntimeAccessRemovedMetadata, StoppedAgent,
-    TaskAssignedMetadata, channel_message_without_reply_quotes,
+    AccountManagerNoticeMetadata, AccountManagerNoticeStage, AgentProvider,
+    AgentSessionMentionedMetadata, AgentSessionNotificationRef, AgentSessionOriginParent,
+    AgentSessionSettledMetadata, AgentSessionWaitingForInputMetadata, AgentSignInExpiryMetadata,
+    AgentSignInExpiryStage, AiResponseMetadata, CalendarEventJoinRequestMetadata,
+    CalendarEventReminderMetadata, CallStartedMetadata, ChannelAccessRequestedMetadata,
+    ChannelInviteMetadata, ChannelMentionMetadata, ChannelMessageReactionMetadata,
+    ChannelMessageSendMetadata, ChannelReplyMetadata, ChannelType, ColleagueJoinedMacro,
+    CommentedOnDocumentMetadata, CommonChannelMetadata, ComputerSetupAgent, ComputerSetupMetadata,
+    ComputerSetupOutcome, CrmDiscussionMetadata, CrmDiscussionReason, CrmEmailSharingChangeReason,
+    CrmEmailSharingChangedMetadata, DocumentMentionMetadata, EntityAccessGrantedMetadata,
+    EntityAccessRequestedMetadata, ExternalChatMessageMetadata, GithubPrCheckRun,
+    GithubPrCheckRunState, GithubPrComment, GithubPrCommentKind, GithubPrEventAction,
+    GithubPrEventStatus, GithubPrMention, GithubPrMentionLocation, GithubPrNotificationCommon,
+    GithubPrReview, GithubPrReviewState, GithubPrStatusChanged, GithubReviewRequested,
+    InboxReauthRequiredMetadata, InitiativeDiscussionMetadata, InitiativeDiscussionReason,
+    InviteToTeamMetadata, InviteePlan, ItemSharedMetadata, MentionedInDocumentCommentMetadata,
+    NewEmailMetadata, NotificationDocumentSubType, NotificationTitle,
+    PasswordAccessRequestedMetadata, PingAgent, PingMessage, PingMetadata, ReminderMetadata,
+    RepliedToDocumentCommentThreadMetadata, RequestedAccessLevel, RoutineRunFinishedMetadata,
+    RoutineRunOutcome, RuntimeAccessRemovedMetadata, StoppedAgent, TaskAssignedMetadata,
+    TeamMemberJoinMethod, TeamMemberJoinedMetadata, channel_message_without_reply_quotes,
 };
 pub use unsubscribe::UserUnsubscribe;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -272,6 +273,11 @@ define_notif_event!(
         /// A runtime's owner removed the user's access to it, and agents of
         /// theirs living there stopped.
         RuntimeAccessRemoved(RuntimeAccessRemovedMetadata),
+        /// A new member joined a team the recipient administers.
+        TeamMemberJoined(TeamMemberJoinedMetadata),
+        /// An agent was approved to manage the user's account, claimed that
+        /// access, or used it for the first time.
+        AccountManagerNotice(AccountManagerNoticeMetadata),
     }
 );
 
@@ -313,6 +319,8 @@ impl NotificationTitle for NotifEvent {
             NotifEvent::NewEmail(new_email_metadata) => new_email_metadata.format_title(sender_id),
             NotifEvent::InboxReauthRequired(m) => m.format_title(sender_id),
             NotifEvent::CrmEmailSharingChanged(m) => m.format_title(sender_id),
+            NotifEvent::TeamMemberJoined(m) => m.format_title(sender_id),
+            NotifEvent::AccountManagerNotice(m) => m.format_title(sender_id),
             NotifEvent::InviteToTeam(_) => Err(report!("not implemented")),
             NotifEvent::TaskAssigned(task_assigned_metadata) => {
                 task_assigned_metadata.format_title(sender_id)
@@ -391,6 +399,8 @@ impl NotificationTitle for NotifEvent {
             NotifEvent::NewEmail(new_email_metadata) => new_email_metadata.format_body(sender_id),
             NotifEvent::InboxReauthRequired(m) => m.format_body(sender_id),
             NotifEvent::CrmEmailSharingChanged(m) => m.format_body(sender_id),
+            NotifEvent::TeamMemberJoined(m) => m.format_body(sender_id),
+            NotifEvent::AccountManagerNotice(m) => m.format_body(sender_id),
             NotifEvent::InviteToTeam(_) => Err(report!("not implemented")),
             NotifEvent::TaskAssigned(task_assigned_metadata) => {
                 task_assigned_metadata.format_body(sender_id)

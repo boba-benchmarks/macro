@@ -212,7 +212,7 @@ fn validate() -> Job {
                     RESOLVE.outputs.image_version.read(),
                 ))
                 .add_env(Env::new("SOURCE_SHA", RESOLVE.outputs.source_sha.read()))
-                // To read the dispatcher's role for a prod rollout.
+                // To fetch main's history, and to read the dispatcher's role for a prod rollout.
                 .add_env(Env::new("GH_TOKEN", github().token())),
         )
 }
@@ -289,8 +289,10 @@ fn build() -> Job {
                 .id(BUILD_CLI.id())
                 .add_env(("CLI_PACKAGE", "teammates_admin"))
                 .add_env(("CLI_BIN", "teammates_admin"))
-                // Without `mail`, which links Kafka's C library.
+                // Without `mail`, which links Kafka's C library; `operator`
+                // is what gives it `--env` and `images`.
                 .add_env(("CLI_DEFAULT_FEATURES", "false"))
+                .add_env(("CLI_FEATURE", "operator"))
                 .shell("bash"),
         )
         .add_step(steps::upload_artifact(CLI_ARTIFACT, CLI_PATH))

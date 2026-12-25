@@ -48,7 +48,10 @@ those in place, but new routers live in the crate.
   (`UserOnly`, `UserOrInternal`, `InternalOnly`, `UserOrBot`, ...).
   Use `AccountHolderOrInternal` for a route that mints a credential outliving its
   request, changes who can sign in, or deletes the account: it refuses an account
-  manager's credential and a scoped code-mode run's.
+  manager's credential and a scoped code-mode run's. Wrap the policy in
+  `NotAccountManager<_>` (or call `refuse_account_manager` behind an entity
+  extractor) for a route whose effect outlasts a manager's revocation, moves
+  money, or can't be undone: every other route serves a manager as the person.
 - **Authorization: every route keyed by an entity id needs that entity's access
   extractor** from `crates/entities/access/entity_access/inbound/src/axum_extractors/`
   (`DocumentAccessExtractor`, `ForeignEntityAccessLevelExtractor`,
@@ -187,7 +190,7 @@ uncovered endpoint.
 ## 9. Other callers (optional)
 
 - **Other Rust services:** extend the hand-written client crate
-  (`crates/clients/services/document_storage_service_client`, `crates/clients/services/email_service_client`, ...)
+  (`crates/clients/services/document_storage_service_client`, `crates/clients/services/sync_service_client`, ...)
   and gate the route with `InternalOnly`/`UserOrInternal`.
 - **New top-level path on a gateway service:** a path outside the service's
   existing prefix isn't routed until its gateway path patterns cover it (see

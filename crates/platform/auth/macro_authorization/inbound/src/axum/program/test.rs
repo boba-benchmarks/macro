@@ -36,6 +36,16 @@ fn every_program_counts_as_a_program_run() {
     assert!(!is_program_run(CredentialAttribution::Person, &browser));
 }
 
+/// An artifact's page runs code its editor wrote as the person viewing it, so
+/// every refusal for programs applies to it, the ones that only ask a program
+/// to confirm included.
+#[test]
+fn an_artifact_page_is_a_program_and_an_agent_run() {
+    let browser = HeaderMap::new();
+    assert!(is_program_run(CredentialAttribution::Artifact, &browser));
+    assert!(is_agent_run(CredentialAttribution::Artifact, &browser));
+}
+
 /// The bootstrap marks every request a code step makes, owner routines' too,
 /// so the header alone must not turn a signed owner step into an agent run.
 /// Only a signed agent, or a header without any signed program attribution,
@@ -58,4 +68,22 @@ fn a_signed_owner_routine_step_is_not_an_agent_run_even_with_the_header() {
     }
     // Still a program run: only a person may decide reviews and approvals.
     assert!(is_program_run(CredentialAttribution::Routine, &program));
+}
+
+/// An account manager's credential is another account's agent acting as the
+/// person: it may not decide what only the person decides, and it confirms
+/// sends and creates the way an agent does. The program header changes
+/// neither.
+#[test]
+fn an_account_manager_is_a_program_and_an_agent_run() {
+    let mut program = HeaderMap::new();
+    program.insert(CODE_EXECUTION_HEADER, "1".parse().unwrap());
+    let browser = HeaderMap::new();
+    for headers in [&browser, &program] {
+        assert!(is_program_run(
+            CredentialAttribution::AccountManager,
+            headers
+        ));
+        assert!(is_agent_run(CredentialAttribution::AccountManager, headers));
+    }
 }

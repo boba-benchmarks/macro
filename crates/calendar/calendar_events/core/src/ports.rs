@@ -326,11 +326,21 @@ pub trait CalendarMutationProvider: Send + Sync + 'static {
     /// `scope` selects what the response covers: the master for
     /// [`CalendarRsvpScope::All`], one exception instance for
     /// [`CalendarRsvpScope::ThisEvent`].
+    ///
+    /// `stand_in_provider_event_id` is the addressed copy's own event when one
+    /// occurrence stands in for the series, as on a calendar invited to only
+    /// some occurrences: such a calendar may hold no master, and the answer
+    /// then lands on the occurrences it holds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct part of one provider request"
+    )]
     fn rsvp_event(
         &self,
         access_token: &str,
         target: &ProviderCalendarTarget,
         master_provider_event_id: &str,
+        stand_in_provider_event_id: Option<&str>,
         actor: &ActorInboxes,
         response: AttendeeResponseStatus,
         scope: &CalendarRsvpScope,
@@ -616,8 +626,8 @@ pub trait CalendarOccurrenceService: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<ResolvedTimeZone>, Report>> + Send;
 
     /// Every copy of `event_id`'s meeting the requester holds through one of
-    /// their own inboxes, so a caller can tell when one meeting sits on
-    /// several of them.
+    /// their own or linked inboxes, so a caller can tell when one meeting sits
+    /// on several of them.
     fn meeting_copies(
         &self,
         requester_id: &str,
@@ -785,9 +795,9 @@ pub trait CalendarRepository: Send + Sync + 'static {
         event_id: Uuid,
     ) -> impl Future<Output = Result<Option<CalendarEventExport>, Report>> + Send;
 
-    /// What the requester's own `event_id` copy shows about where its
-    /// invitation came from, and its conference link, for forwarding it.
-    /// `None` when the requester owns no live copy by that id.
+    /// What the requester's own or linked `event_id` copy shows about where
+    /// its invitation came from, and its conference link, for forwarding it.
+    /// `None` when the requester holds no live copy by that id.
     fn forwarded_copy(
         &self,
         requester_id: &str,
@@ -1039,8 +1049,10 @@ pub trait CalendarRepository: Send + Sync + 'static {
         event_ids: &[Uuid],
     ) -> impl Future<Output = Result<Vec<EventCopy>, Report>> + Send;
 
-    /// Every connected inbox the requester owns
-    /// (`email_links.macro_id = requester`). Raw and unnormalized;
+    /// Every connected inbox the requester owns directly
+    /// (`email_links.macro_id = requester`) or has linked under their main
+    /// account (`macro_user_links.primary_macro_id = requester`), tagged with
+    /// [`super::models::InboxOwnership`]. Raw and unnormalized;
     /// [`ActorInboxes::from_owned`] is the single normalization point.
     fn owned_inboxes(
         &self,
@@ -1286,11 +1298,11 @@ pub trait CalendarSnapshotImporter: Send + Sync + 'static {
 /// Inbound service port reading what forwarding one of the requester's
 /// events by email sends, for the host that sends the email.
 pub trait CalendarEventForwardSource: Send + Sync + 'static {
-    /// The requester's own copy of `event_id` as an iCalendar document for
-    /// a forward to `invitees`, with the inbox holding that copy, which
-    /// sends it, and whether the document is an invitation naming them or
-    /// the shared-event file. `None` when the event is cancelled, unknown,
-    /// or not held through one of their own inboxes.
+    /// The requester's copy of `event_id` as an iCalendar document for a
+    /// forward to `invitees`, with the inbox holding that copy, which sends
+    /// it, and whether the document is an invitation naming them or the
+    /// shared-event file. `None` when the event is cancelled, unknown, or not
+    /// held through one of their own or linked inboxes.
     fn event_forward(
         &self,
         requester_id: &str,
@@ -1492,10 +1504,10 @@ pub trait GoogleCalendarSyncRepository: Send + Sync + 'static {
     /// Turn calendar off for Google accounts whose current grant lacks
     /// Macro's calendar capability, as a grant that loses it does: the
     /// account is disabled and its local copy removed, and a new grant
-    /// re-imports it. Returns how many accounts were turned off.
+    /// re-imports it. Returns the inbox link ids of the accounts turned off.
     fn disable_google_accounts_without_calendar_capability(
         &self,
-    ) -> impl Future<Output = Result<usize, Report>> + Send;
+    ) -> impl Future<Output = Result<Vec<Uuid>, Report>> + Send;
 }
 
 /// Durable lifecycle and lease operations for calendar backfill jobs.

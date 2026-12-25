@@ -6,6 +6,7 @@ The domain: models, ports and services. No I/O. Family guide: [`entity_access`](
 
 - `models`: Domain models for entity access.
 - `ports`: Port definitions for entity access.
+- `preview`: Which found items a batch preview may describe (read policy, owner first).
 - `service`: Entity access service implementation.
 - `telemetry`: Trace facts about access checks, for callers to record on their own spans without threading them through every…
 - `explain`: Explain how a user can reach an entity.
@@ -20,3 +21,5 @@ The domain: models, ports and services. No I/O. Family guide: [`entity_access`](
   bypass only for these paths; ordinary resolved permissions use `try_new`.
 - Use checked construction as the sole requirement evaluation for each resolved
   grant; keep the public-form View precheck before its lookup.
+- Keep feed history resolution and panel history expansion distinct: panels
+  authorize the requested current id before expanding `MergedCrmIds` sources.

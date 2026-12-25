@@ -2,6 +2,9 @@ import type { Accessor } from 'solid-js';
 import type { CrmCompany } from '../core/company';
 import type { CrmContact } from '../core/contact';
 import type {
+  DeletedRecords,
+  DeletionDone,
+  DeletionPreview,
   RemovalDone,
   RemovalPreview,
   RemovalResult,
@@ -12,6 +15,12 @@ import type {
   TrashRemovalDetail,
 } from '../core/mailbox-removal';
 import type { CrmListConfig } from '../core/navigation';
+import type {
+  PrivacyChangeFailure,
+  RecordPrivacy,
+  RecordPrivacyAnswer,
+  RecordPrivacyKind,
+} from '../core/record-privacy';
 import type { CrmViewConfig } from '../core/saved-view';
 import type {
   CrmPermissions,
@@ -30,6 +39,25 @@ export type CrmQuery<T> = {
   readonly isError: boolean;
   refetch(): Promise<unknown>;
 };
+/** Who sees a record, read only while its control is open. */
+export type RecordPrivacySource = {
+  failed(): boolean;
+  answer(): RecordPrivacyAnswer | undefined;
+  retry(): void;
+};
+
+/** Changes who sees a record and says why it didn't, when it didn't. */
+export type RecordPrivacyCommands = {
+  pending(): boolean;
+  change(
+    record: { kind: RecordPrivacyKind; id: string },
+    visibility: RecordPrivacy
+  ): Promise<
+    | { ok: true; answer: RecordPrivacyAnswer }
+    | { ok: false; failure: PrivacyChangeFailure }
+  >;
+};
+
 /** Creates many companies, refreshing CRM listings once at the end. */
 export type CompanyImporter = {
   /** `exists` when the team already tracks the domain. */
@@ -72,11 +100,17 @@ export type CompanyContactsSource = {
    * earlier one. `undefined` while nothing is loaded.
    */
   readonly loadedSearch: string | undefined;
-  /** True until the first page of the filter is readable. */
+  /**
+   * True until the first page of the filter is readable, and again while a
+   * failed list is read again.
+   */
   readonly isPending: boolean;
   /** Rows of the previous search stay on screen while this one loads. */
   readonly isSearching: boolean;
-  /** The first page or a refetch failed; a failed continuation is not one. */
+  /**
+   * The first page or a refetch failed, and is not being read again; a failed
+   * continuation is not one.
+   */
   readonly isError: boolean;
   readonly hasNextPage: boolean;
   readonly isFetchingNextPage: boolean;
@@ -96,16 +130,9 @@ export type TeamConfigSource = {
   isError: Accessor<boolean>;
   update: CrmMutation<TeamCrmConfigPatch>;
 };
-/** The domains a team keeps out of email sync. */
-export type BlockedDomainsSource = {
-  domains: Accessor<string[]>;
-  isPending: Accessor<boolean>;
-  isError: Accessor<boolean>;
-  setBlocked: CrmMutation<{ domain: string; blocked: boolean }>;
-};
 /**
- * Removing what only one mailbox added, and the Trash it goes to. Each
- * `create*` read runs only while its `enabled` is true.
+ * Removing what only one mailbox added, deleting records, and the Trash they
+ * go to. Each `create*` read runs only while its `enabled` is true.
  */
 export type MailboxRemovalSource = {
   /** Every mailbox that shares or has shared with the team; admins only. */
@@ -122,6 +149,20 @@ export type MailboxRemovalSource = {
     preview: RemovalPreview;
     requestKey: string;
   }): Promise<RemovalResult<RemovalDone>>;
+  previewDeletion(
+    records: TrashRecord[]
+  ): Promise<RemovalResult<DeletionPreview>>;
+  /** Deletes what `previewDeletion` counted; `requestKey` stays the same for retries. */
+  deleteRecords(input: {
+    preview: DeletionPreview;
+    blockDomains: boolean;
+    requestKey: string;
+  }): Promise<RemovalResult<DeletionDone>>;
+  /**
+   * Reads again what a deletion made elsewhere changed, as `deleteRecords`
+   * does after its own: an agent's deletion the user approved in its card.
+   */
+  refreshAfterDeletion(deleted: DeletedRecords): void;
   /** Restores the records named, or every record of the removal. */
   restore(input: {
     removalId: string;
@@ -223,4 +264,9 @@ export type ExportDefinitionsSource = {
   readonly isSuccess: boolean;
   readonly isError: boolean;
   readonly data: ExportDefinition[];
+};
+
+/** Refreshes canonical company projections without exposing the transport. */
+export type CompanyProjectionHydration = {
+  hydrateCompanies(ids: readonly string[], signal?: AbortSignal): Promise<void>;
 };

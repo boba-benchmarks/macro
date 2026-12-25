@@ -1,4 +1,5 @@
 import { registerHotkey, useHotkeyDOMScope } from '@core/hotkey/hotkeys';
+import { isTouchDevice } from '@core/mobile/isTouchDevice';
 import { fireAndForget } from '@core/util/fireAndForget';
 import EnvelopeIcon from '@icon/system/regular/envelope.svg';
 import GlobeIcon from '@icon/system/regular/globe.svg';
@@ -32,13 +33,29 @@ import type {
   DatabaseCellValue,
   DatabaseViewColumn,
 } from '../../database/core/database-view';
+import type { GridCellControl } from '../../database/core/grid-cell-editor';
 import { canEditCell, titleColumn } from '../../database/core/table';
 import type { RecordCreation } from '../../database/primitives/record-actions';
-import { CompanySelect } from '../components/company-select';
+import {
+  type CompanyOption,
+  CompanySelect,
+} from '../components/company-select';
 import { RecordSearch } from '../components/record-search';
+import {
+  fieldFiltered,
+  inputFiltered,
+  pasteNormalized,
+} from '../components/record-value-editor';
 import { startingValues } from '../core/add-to-pipeline';
+import {
+  companyDomainOf,
+  companyDomainProblem,
+  companyDomainTyped,
+  MAX_COMPANY_DOMAIN_LENGTH,
+} from '../core/company';
 import type { PipelineRecordType, TrackedPipeline } from '../core/pipeline';
 import {
+  COMPANY_DOMAIN_HINT,
   contactCompany,
   type DomainCompany,
   newRecordChoice,
@@ -52,11 +69,13 @@ import {
   requiredStageFields,
   type StageRequirement,
 } from '../core/stage-requirements';
+import { useCompanySelectSearch } from './company-select-search';
+import { contactCreationError } from './contact-creation-error';
 import { companyCreationError } from './create-company';
-import { contactCreationError } from './create-contact';
 import {
   useCreateCompanyMutation,
   useCreateContactMutation,
+  useIsTeamAdmin,
   useQuickAccessCrmCompaniesQuery,
   useQuickAccessCrmContactsQuery,
 } from './use-crm';
@@ -89,6 +108,7 @@ export function AddPipelineRecordDialog(
   const company = props.pipeline.recordType === 'company';
   const createCompany = useCreateCompanyMutation(false);
   const createContact = useCreateContactMutation(false);
+  const isTeamAdmin = useIsTeamAdmin();
   // A row added from the record's own page has no record to pick or create,
   // so it reads neither list.
   const companies = props.record
@@ -96,6 +116,19 @@ export function AddPipelineRecordDialog(
     : useQuickAccessCrmCompaniesQuery();
   const contacts =
     company || props.record ? undefined : useQuickAccessCrmContactsQuery();
+  // Only a new contact chooses a company.
+  const companySearch =
+    company || props.record ? undefined : useCompanySelectSearch();
+  // A company the server search found lies beyond Quick Access: keep the one
+  // picked, so the draft can show it and the contact can join it.
+  const [pickedCompany, setPickedCompany] = createSignal<CompanyOption>();
+  const pickedBeyondList = () => {
+    const picked = pickedCompany();
+    return picked &&
+      !companies?.companies().some((entry) => entry.id === picked.id)
+      ? picked
+      : undefined;
+  };
   const companyList = () => companies?.companies() ?? [];
   const options = (): RecordOption[] =>
     contacts
@@ -109,8 +142,8 @@ export function AddPipelineRecordDialog(
           name: entry.name,
           detail: entry.domains[0]?.domain ?? '',
         }));
-  const domainCompanies = () =>
-    companyList().flatMap<DomainCompany>((entry) =>
+  const domainCompanies = () => {
+    const listed = companyList().flatMap<DomainCompany>((entry) =>
       entry.domains.length
         ? entry.domains.map((domain) => ({
             id: entry.id,
@@ -118,13 +151,20 @@ export function AddPipelineRecordDialog(
           }))
         : [{ id: entry.id, domain: undefined }]
     );
-  const companyOptions = createMemo(() =>
-    companyList().map((company) => ({
+    const picked = pickedBeyondList();
+    return picked
+      ? [...listed, { id: picked.id, domain: picked.domain }]
+      : listed;
+  };
+  const companyOptions = createMemo(() => {
+    const listed = companyList().map((company) => ({
       id: company.id,
       name: company.name,
       domain: company.domains[0]?.domain,
-    }))
-  );
+    }));
+    const picked = pickedBeyondList();
+    return picked ? [...listed, picked] : listed;
+  });
   // One intent per dialog, so submitting again never adds a second row.
   const intentId = `pipeline-record:${createUniqueId()}`;
   const [choice, setChoice] = createSignal<RecordChoice | undefined>(
@@ -164,6 +204,8 @@ export function AddPipelineRecordDialog(
   const [newOption, setNewOption] = createSignal<string>();
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal<string>();
+  const [domainTried, setDomainTried] = createSignal(false);
+  const messageId = createUniqueId();
   const [dialog, setDialog] = createSignal<HTMLElement>();
   let fieldList: HTMLDivElement | undefined;
   const title = () => titleColumn(props.columns);
@@ -188,14 +230,57 @@ export function AddPipelineRecordDialog(
     const current = choice();
     return current?.kind === 'new-contact' ? current : undefined;
   };
+  /** What the new company's domain needs, once it is worth saying. */
+  const domainHint = () => {
+    const problem = companyDomainProblem(newCompany()?.domain ?? '');
+    return problem === 'invalid' || (problem && domainTried())
+      ? COMPANY_DOMAIN_HINT
+      : undefined;
+  };
   const suggestedCompany = () => {
     const match = contactCompany(newContact()?.email ?? '', domainCompanies());
     return companyOptions().find((company) => company.id === match?.id);
   };
   const changeChoice = (next: RecordChoice | undefined) => {
+    if (next?.kind !== 'new-company') setDomainTried(false);
     setChoice(next);
     setError(undefined);
   };
+  // Choosing a record, going back to the search, or a submit that creates the
+  // record replaces the control that had focus, which would leave it on the
+  // page behind the dialog. A choice moves focus on to the next field (not to
+  // Change, which a second Enter would press), going back focuses the search,
+  // and a failed submit focuses the submit button for another try. Phones
+  // leave focus alone, as the other CRM pickers do.
+  const focusLost = () => {
+    const active = document.activeElement;
+    return !active || active === document.body || active === dialog();
+  };
+  /** Tries each target in turn while focus is still lost. */
+  const focusReplacement = (...targets: (() => void)[]) => {
+    if (isTouchDevice()) return;
+    queueMicrotask(() => {
+      for (const focus of targets) {
+        if (!focusLost()) return;
+        focus();
+      }
+    });
+  };
+  const cellControls = new Map<string, GridCellControl>();
+  const focusFirstField = () => {
+    const first = fields()[0];
+    if (first) cellControls.get(first.id)?.focus();
+  };
+  const focusPicker = () =>
+    dialog()
+      ?.querySelector<HTMLElement>('[data-picker-focus]:not(:disabled)')
+      ?.focus();
+  const choose = (next: RecordChoice | undefined) => {
+    changeChoice(next);
+    if (next) focusReplacement(focusFirstField, focusPicker);
+    else focusReplacement(focusPicker);
+  };
+  const companySelectId = createUniqueId();
   const write = (columnId: string, value: DatabaseCellValue) => {
     setDraftValues((current) => ({ ...current, [columnId]: value }));
     setSelectedOptions((current) => {
@@ -217,7 +302,7 @@ export function AddPipelineRecordDialog(
   async function savedRecordId(current: RecordChoice): Promise<string> {
     if (current.kind === 'existing') return current.record.id;
     if (current.kind === 'new-company') {
-      const domain = current.domain.trim().toLowerCase();
+      const domain = companyDomainOf(current.domain) ?? '';
       const { id } = await createCompany.mutateAsync({
         name: current.name.trim(),
         domain: domain || undefined,
@@ -231,7 +316,7 @@ export function AddPipelineRecordDialog(
     }
     const email = current.email.trim().toLowerCase();
     const joins = current.companyId
-      ? companyList().find((company) => company.id === current.companyId)
+      ? companyOptions().find((company) => company.id === current.companyId)
       : undefined;
     if (!joins) throw new Error('A new contact needs a company.');
     const { id } = await createContact.mutateAsync({
@@ -302,6 +387,13 @@ export function AddPipelineRecordDialog(
       );
       return;
     }
+    if (
+      current.kind === 'new-company' &&
+      companyDomainProblem(current.domain)
+    ) {
+      setDomainTried(true);
+      return;
+    }
     const problem = recordChoiceProblem(current, domainCompanies());
     if (problem) {
       setError(problem);
@@ -309,6 +401,7 @@ export function AddPipelineRecordDialog(
     }
     setError(undefined);
     setPending(true);
+    let failed = false;
     try {
       const recordId = await savedRecordId(current);
       const saved = await props.onCreate({
@@ -318,15 +411,27 @@ export function AddPipelineRecordDialog(
         option: newOption(),
       });
       if (saved) props.onClose();
-      else setError(`Could not add this ${noun}. Try again.`);
+      else {
+        failed = true;
+        setError(`Could not add this ${noun}. Try again.`);
+      }
     } catch (cause) {
+      failed = true;
       console.error(`Failed to add a pipeline ${noun}`, cause);
       setError(
-        company ? companyCreationError(cause) : contactCreationError(cause)
+        company
+          ? companyCreationError(cause)
+          : contactCreationError(cause, isTeamAdmin())
       );
     } finally {
       setPending(false);
     }
+    if (failed)
+      focusReplacement(() =>
+        dialog()
+          ?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)')
+          ?.focus()
+      );
   }
 
   function close() {
@@ -341,7 +446,7 @@ export function AddPipelineRecordDialog(
           options={options()}
           loading={(contacts ?? companies)?.query.isLoading ?? false}
           mount={dialog()}
-          onPick={(record) => changeChoice({ kind: 'existing', record })}
+          onPick={(record) => choose({ kind: 'existing', record })}
           onCreate={(search) =>
             changeChoice(newRecordChoice(props.pipeline.recordType, search))
           }
@@ -354,7 +459,7 @@ export function AddPipelineRecordDialog(
             recordType={props.pipeline.recordType}
             record={record()}
             disabled={pending()}
-            onChange={props.record ? undefined : () => changeChoice(undefined)}
+            onChange={props.record ? undefined : () => choose(undefined)}
           />
         )}
       </Match>
@@ -365,7 +470,7 @@ export function AddPipelineRecordDialog(
             namePlaceholder="Company name"
             disabled={pending()}
             onName={(name) => changeChoice({ ...draft(), name })}
-            onCancel={() => changeChoice(undefined)}
+            onCancel={() => choose(undefined)}
             cancelLabel="Choose an existing company"
           >
             <GlobeIcon
@@ -379,14 +484,42 @@ export function AddPipelineRecordDialog(
               spellcheck={false}
               data-1p-ignore
               class="ph-no-capture w-full min-w-0 bg-transparent text-ink outline-none placeholder:text-ink-placeholder"
+              inputMode="url"
+              autocapitalize="off"
+              maxLength={MAX_COMPANY_DOMAIN_LENGTH}
+              aria-invalid={domainHint() ? true : undefined}
+              aria-describedby={domainHint() ? messageId : undefined}
               value={draft().domain}
               disabled={pending()}
               onInput={(event) =>
                 changeChoice({
                   ...draft(),
-                  domain: event.currentTarget.value,
+                  domain: inputFiltered(event, companyDomainTyped),
                 })
               }
+              onCompositionEnd={(event) =>
+                changeChoice({
+                  ...draft(),
+                  domain: fieldFiltered(
+                    event.currentTarget,
+                    companyDomainTyped
+                  ),
+                })
+              }
+              onPaste={(event) =>
+                pasteNormalized(event, companyDomainOf, (domain) =>
+                  changeChoice({ ...draft(), domain })
+                )
+              }
+              onBlur={() => {
+                // Switching windows is not leaving the field.
+                if (!document.hasFocus()) return;
+                const domain = companyDomainOf(draft().domain);
+                if (domain && domain !== draft().domain)
+                  changeChoice({ ...draft(), domain });
+                else if (companyDomainProblem(draft().domain))
+                  setDomainTried(true);
+              }}
             />
           </NewRecordFields>
         )}
@@ -399,7 +532,7 @@ export function AddPipelineRecordDialog(
               namePlaceholder="Contact name"
               disabled={pending()}
               onName={(name) => changeChoice({ ...draft(), name })}
-              onCancel={() => changeChoice(undefined)}
+              onCancel={() => choose(undefined)}
               cancelLabel="Choose an existing contact"
             >
               <EnvelopeIcon
@@ -425,35 +558,47 @@ export function AddPipelineRecordDialog(
               />
             </NewRecordFields>
             <CompanySelect
+              id={companySelectId}
               companies={companyOptions()}
+              search={companySearch}
               value={companyOptions().find(
                 (company) => company.id === draft().companyId
               )}
-              onChange={(company) =>
-                changeChoice({ ...draft(), companyId: company.id })
-              }
+              onChange={(company) => {
+                setPickedCompany(company);
+                changeChoice({ ...draft(), companyId: company.id });
+              }}
               loading={companies?.query.isLoading ?? false}
               disabled={pending()}
               mount={dialog()}
             />
             <Show when={!draft().companyId && suggestedCompany()} keyed>
-              {(suggestion) => (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  class="max-w-full self-start"
-                  tooltip={suggestion.name}
-                  disabled={pending()}
-                  onClick={() =>
-                    changeChoice({ ...draft(), companyId: suggestion.id })
-                  }
-                >
-                  <span class="truncate">
-                    Use suggested company: {suggestion.name}
-                  </span>
-                </Button>
-              )}
+              {(suggestion) => {
+                let suggestionText: HTMLSpanElement | undefined;
+                return (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    class="max-w-full self-start"
+                    tooltip={{
+                      content: `Use suggested company: ${suggestion.name}`,
+                      measureTarget: () => suggestionText,
+                    }}
+                    disabled={pending()}
+                    onClick={() => {
+                      changeChoice({ ...draft(), companyId: suggestion.id });
+                      focusReplacement(focusFirstField, () =>
+                        document.getElementById(companySelectId)?.focus()
+                      );
+                    }}
+                  >
+                    <span ref={suggestionText} class="truncate">
+                      Use suggested company: {suggestion.name}
+                    </span>
+                  </Button>
+                );
+              }}
             </Show>
           </>
         )}
@@ -474,6 +619,10 @@ export function AddPipelineRecordDialog(
       renderMentionPicker={props.renderMentionPicker}
       renderMentionValue={props.renderMentionValue}
       popupMount={dialog()}
+      onReady={(control) => {
+        if (control) cellControls.set(column().id, control);
+        else cellControls.delete(column().id);
+      }}
       onMention={(mention) => write(column().id, mention.id)}
       onWrite={(value) => write(column().id, value)}
       onAddOption={(label, value) => {
@@ -512,7 +661,8 @@ export function AddPipelineRecordDialog(
               fireAndForget(submit(), 'crm');
             }}
           >
-            <EntityComposer.Root class="gap-0 p-0">
+            {/* In the dialog's depth-0 Panel: nested layers measure from a split's depth. */}
+            <EntityComposer.Root depth={1} class="gap-0 p-0">
               <EntityComposer.Header class="border-b border-edge-muted/60 px-5 py-3">
                 <Dialog.Title class="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold">
                   {submitLabel}
@@ -569,9 +719,9 @@ export function AddPipelineRecordDialog(
                     retry.
                   </p>
                 </Show>
-                <Show when={error()}>
+                <Show when={error() ?? domainHint()}>
                   {(message) => (
-                    <p role="alert" class="text-sm text-failure">
+                    <p id={messageId} role="alert" class="text-sm text-failure">
                       {message()}
                     </p>
                   )}
@@ -593,6 +743,7 @@ export function AddPipelineRecordDialog(
                   disabled={
                     !choice() ||
                     pending() ||
+                    !!domainHint() ||
                     props.requirementsLoading ||
                     props.requirementsError
                   }
@@ -664,6 +815,7 @@ function PickedRecord(props: {
             variant="ghost"
             size="xs"
             class="ml-auto shrink-0"
+            data-picker-focus
             disabled={props.disabled}
             onClick={change()}
           >

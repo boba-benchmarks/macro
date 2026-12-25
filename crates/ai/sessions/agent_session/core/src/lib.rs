@@ -6,6 +6,8 @@ pub mod activity;
 #[cfg(feature = "admission")]
 pub mod activity_summary;
 pub mod agent_conversation;
+/// The agent and model a user's new conversations start on.
+pub mod agent_defaults;
 /// Current authorization for agent session streams.
 pub mod audience;
 pub mod auto_archive;
@@ -40,6 +42,8 @@ pub mod session;
 pub mod session_task;
 /// Session link, channel, and team sharing.
 pub mod sharing;
+/// Work a session's agent delegates to hidden child sessions.
+pub mod subagent_runs;
 pub mod updates;
 
 pub mod credentials;
@@ -72,6 +76,9 @@ pub mod notifications;
 
 /// Carries session list-field changes to viewers.
 pub mod session_list_realtime;
+
+/// Non-blocking per-session ordered delivery for [`ports::AgentSessionRealtime`].
+pub mod async_realtime;
 
 /// In-memory port implementations for tests.
 #[cfg(any(test, feature = "test-utils"))]

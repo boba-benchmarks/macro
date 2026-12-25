@@ -58,6 +58,7 @@ vi.mock('@queries/auth/account-scope', () => ({
 }));
 vi.mock('@queries/auth/outlook-link', () => ({
   useInitOutlookLink: () => ({ mutateAsync: mocks.startOutlook }),
+  prefetchEmailConnectionProviders: vi.fn(),
 }));
 vi.mock('@queries/auth/user-info', () => ({ invalidateUserInfo: vi.fn() }));
 vi.mock('@queries/email/link', () => ({
@@ -81,6 +82,7 @@ vi.mock('./share-conflict', () => ({ requestShareInboxConfirmation: vi.fn() }));
 
 vi.mock('./ProviderDialog', () => ({ selectEmailProvider: mocks.choose }));
 vi.mock('./ImapConnectDialog', () => ({ openImapConnection: mocks.openImap }));
+vi.mock('./sender-name', () => ({ profileSenderName: () => 'Test Person' }));
 
 import { useAddInboxFlow } from './index';
 import { consumeInboxLinkReturn } from './return-layout';
@@ -169,6 +171,24 @@ describe('IMAP setup that suggests OAuth', () => {
     });
     expect(mocks.openDesktop).toHaveBeenCalledExactlyOnceWith(
       'https://accounts.google.com/authorize?login_hint=entered%40example.com'
+    );
+  });
+
+  it('forwards prefilled address and autoDiscover to the IMAP connect dialog', async () => {
+    mocks.openImap.mockResolvedValueOnce(undefined);
+
+    await useAddInboxFlow()({
+      provider: 'IMAP',
+      emailAddress: 'verified@example.org',
+      autoDiscover: true,
+    });
+
+    expect(mocks.openImap).toHaveBeenCalledExactlyOnceWith(
+      null,
+      'verified@example.org',
+      undefined,
+      'Test Person',
+      true
     );
   });
 });

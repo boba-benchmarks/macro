@@ -3,11 +3,16 @@ import { useMacroMentionLinkResolver } from '@components/app/split-layout/split-
 import { useHotkeyDOMScope } from '@core/hotkey/hotkeys';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
 import { Spinner } from '@ui';
+import type { Accessor } from 'solid-js';
 import { type JSX, Show } from 'solid-js';
 import type { EventEditorInitialValues } from './components/composer/event-form-model';
 import { ComposerRoot } from './components/composer/parts/ComposerRoot';
 import type { CreatedCalendarEvent } from './core/composer';
+import type { ComposerInitialMetadata } from './core/composer-metadata';
+import type { CalendarComposerPreview } from './core/composer-preview';
+import type { ComposerRecovery } from './core/composer-session';
 import type { CalendarEvent } from './types';
+import { focusEventAfterEditorCloses } from './utils/composer-focus';
 import { CalendarDesktopPlacement } from './views/composer/CalendarDesktopPlacement';
 import type { PlanTaskSlot } from './views/composer/ComposerTaskTab';
 import { createStandaloneComposerSetup } from './views/composer/create-standalone-composer-setup';
@@ -19,7 +24,13 @@ import {
 
 export interface StandaloneComposerProps {
   event?: CalendarEvent;
+  /** The calendar the editor was opened from. */
+  calendarBoundary?: Accessor<HTMLElement | undefined>;
   initialValues?: EventEditorInitialValues;
+  initialMetadata?: ComposerInitialMetadata;
+  initialError?: string;
+  onCreateFailed?: (recovery: ComposerRecovery) => void;
+  useConferencePreference?: boolean;
   suggestedValues?: Promise<Partial<EventEditorInitialValues>>;
   initialDrawerHeight?: number;
   pinned?: boolean;
@@ -27,6 +38,9 @@ export interface StandaloneComposerProps {
   onHeaderPointerDown?: JSX.EventHandler<HTMLDivElement, PointerEvent>;
   onCalendarChange?: (calendarId: string, color: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onPreviewReady?: (
+    preview: Accessor<CalendarComposerPreview | undefined> | undefined
+  ) => void;
   onCreated?: (created: CreatedCalendarEvent) => void;
   onSaved?: () => void;
   onClose: () => void;
@@ -39,6 +53,20 @@ export function CalendarComposerEditor(props: StandaloneComposerProps) {
   const resolveAppLink = useMacroMentionLinkResolver();
   const [attachHotkeys] = useHotkeyDOMScope('event-composer');
   const setup = createStandaloneComposerSetup(props);
+  let root: HTMLDivElement | undefined;
+  // The replaced event is gone, so the focus it would get back goes to its
+  // replacement once the calendar draws it.
+  const replaced = (replacementEventId?: string) => {
+    const calendar = props.calendarBoundary?.();
+    if (replacementEventId && root && calendar)
+      focusEventAfterEditorCloses(root, {
+        calendar,
+        eventId: replacementEventId,
+        occurrenceKey: props.event?.occurrenceKey,
+        openedFromId: props.event?.id,
+      });
+    setup.saved();
+  };
   const footerLeading = () => (
     <Show when={props.event}>
       {(event) => (
@@ -67,14 +95,20 @@ export function CalendarComposerEditor(props: StandaloneComposerProps) {
             disabled={!setup.model.canSave() || setup.model.options.pending}
             recurring={setup.model.options.showRecurringEditNotice}
             replacementRequest={setup.replacementRequest}
-            onDone={setup.saved}
+            onDone={replaced}
           />
         )}
       </Show>
     </>
   );
   return (
-    <div ref={attachHotkeys} class="flex h-full min-h-0 flex-col text-ink">
+    <div
+      ref={(element) => {
+        root = element;
+        attachHotkeys(element);
+      }}
+      class="flex h-full min-h-0 flex-col text-ink"
+    >
       <ComposerRoot model={setup.model} class="min-h-0 flex-1">
         <Show
           when={isTouchDevice()}

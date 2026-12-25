@@ -484,6 +484,7 @@ CwIDAQAB
 
         let claims = MacroApiToken {
             agent_correlation_id: None,
+            permission_gated: None,
             agent_session_id: None,
             agent_id: None,
             agent_via: None,
@@ -492,6 +493,7 @@ CwIDAQAB
             routine_root_id: None,
             routine_step: None,
             agent_scope: None,
+            artifact_id: None,
             exp: now + 3600, // Token expires in 1 hour
             iss: issuer.to_string(),
             fusion_user_id: fusionauth_id.to_string(),

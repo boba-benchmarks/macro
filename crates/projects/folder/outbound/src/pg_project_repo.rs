@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use self::sql_types::LinkShare;
 use entity_registry_core::BotFacts;
 use entity_registry_db_utils::{NewEntityRecord, OwnedEntityRegistrar, RegisteredEntityType};
+use macro_user_id::user_id::MacroUserIdStr;
 use model_owner::Owner;
 use permissions_types::share_permission::TeamLinkShareDefault;
 use shared_types::project::{
@@ -28,8 +29,8 @@ use shared_types::project::{
 use sqlx::{PgPool, Postgres, Transaction};
 
 use folder_core::models::{
-    CreateProjectArgs, EditProjectArgs, MarkedUploadedTree, ProjectError, ProjectTree,
-    PurgedProjectTree, RevertDeleteResult, SoftDeleteResult, UploadFolderRepoArgs,
+    CreateProjectArgs, EditProjectArgs, MAX_FOLDER_DEPTH, MarkedUploadedTree, ProjectError,
+    ProjectTree, PurgedProjectTree, RevertDeleteResult, SoftDeleteResult, UploadFolderRepoArgs,
 };
 use folder_core::ports::ProjectRepo;
 
@@ -45,6 +46,25 @@ impl<B: BotFacts> PgProjectRepo<B> {
     /// created projects and uploaded folder trees through `registrar`.
     pub fn new(pool: PgPool, registrar: OwnedEntityRegistrar<B>) -> Self {
         Self { pool, registrar }
+    }
+}
+
+/// The constraint `project_check_nesting` names when a write would put a
+/// folder deeper than [`MAX_FOLDER_DEPTH`].
+const NESTING_DEPTH_CONSTRAINT: &str = "project_nesting_depth";
+/// The constraint `project_check_nesting` names when a move would put a
+/// folder inside its own subtree.
+const PARENT_CYCLE_CONSTRAINT: &str = "project_parent_cycle";
+
+/// Map an error from a transaction writing `"parentId"`, telling the nesting
+/// refusals apart from failures.
+fn map_tree_write_error(error: sqlx::Error) -> ProjectError {
+    match error.as_database_error().and_then(|db| db.constraint()) {
+        Some(NESTING_DEPTH_CONSTRAINT) => ProjectError::NestingTooDeep {
+            max: MAX_FOLDER_DEPTH,
+        },
+        Some(PARENT_CYCLE_CONSTRAINT) => ProjectError::RecursiveNesting,
+        _ => ProjectError::Internal(error.into()),
     }
 }
 
@@ -69,6 +89,10 @@ async fn register_owned<B: BotFacts>(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps all columns of a Project row"
+)]
 fn map_project(
     id: String,
     name: String,
@@ -77,6 +101,7 @@ fn map_project(
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
     deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+    initiative_id: Option<uuid::Uuid>,
 ) -> Result<Project, sqlx::Error> {
     Ok(Project {
         id,
@@ -86,6 +111,7 @@ fn map_project(
         created_at,
         updated_at,
         deleted_at,
+        initiative_id,
     })
 }
 
@@ -121,7 +147,8 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 p."userId" AS "user_id",
                 p.name,
                 p."parentId" AS "parent_id",
-                p."deletedAt"::timestamptz AS "deleted_at"
+                p."deletedAt"::timestamptz AS "deleted_at",
+                p.initiative_id
             FROM "Project" p
             WHERE p.id = $1
             "#,
@@ -134,6 +161,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 parent_id: row.parent_id,
                 name: row.name,
                 deleted_at: row.deleted_at,
+                initiative_id: row.initiative_id,
             })
         })
         .fetch_optional(&self.pool)
@@ -151,7 +179,8 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 p."parentId" AS "parent_id",
                 p."createdAt"::timestamptz AS "created_at",
                 p."updatedAt"::timestamptz AS "updated_at",
-                p."deletedAt"::timestamptz AS "deleted_at"
+                p."deletedAt"::timestamptz AS "deleted_at",
+                p.initiative_id
             FROM "Project" p
             WHERE p.id = $1 AND p."deletedAt" IS NULL
             "#,
@@ -166,6 +195,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 row.created_at,
                 row.updated_at,
                 row.deleted_at,
+                row.initiative_id,
             )
         })
         .fetch_optional(&self.pool)
@@ -183,7 +213,8 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 p."parentId" AS "parent_id",
                 p."createdAt"::timestamptz AS "created_at",
                 p."updatedAt"::timestamptz AS "updated_at",
-                p."deletedAt"::timestamptz AS "deleted_at"
+                p."deletedAt"::timestamptz AS "deleted_at",
+                p.initiative_id
             FROM "UserHistory" history
             INNER JOIN "Project" p
                 ON history."itemId" = p.id AND history."itemType" = 'project'
@@ -203,6 +234,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 row.created_at,
                 row.updated_at,
                 row.deleted_at,
+                row.initiative_id,
             )
         })
         .fetch_all(&self.pool)
@@ -234,7 +266,8 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 p."parentId" AS "parent_id",
                 p."createdAt"::timestamptz AS "created_at",
                 p."updatedAt"::timestamptz AS "updated_at",
-                p."deletedAt"::timestamptz AS "deleted_at"
+                p."deletedAt"::timestamptz AS "deleted_at",
+                p.initiative_id
             FROM "Project" p
             WHERE p."deletedAt" IS NULL
                 AND p.id IN (
@@ -256,6 +289,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 row.created_at,
                 row.updated_at,
                 row.deleted_at,
+                row.initiative_id,
             )
         })
         .fetch_all(&self.pool)
@@ -276,7 +310,8 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                 p."parentId" AS "parent_id",
                 p."createdAt"::timestamptz AS "created_at",
                 p."updatedAt"::timestamptz AS "updated_at",
-                p."uploadRequestId" AS "upload_request_id"
+                p."uploadRequestId" AS "upload_request_id",
+                p.initiative_id
             FROM "Project" p
             WHERE p."userId" = $1
                 AND p."deletedAt" IS NULL
@@ -296,6 +331,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                     row.created_at,
                     row.updated_at,
                     None,
+                    row.initiative_id,
                 )?,
                 upload_request_id: row.upload_request_id,
             })
@@ -386,10 +422,11 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
         team_share::get_team_share_facts(&self.pool, project_id).await
     }
 
-    #[tracing::instrument(err, skip(self, project_ids))]
+    #[tracing::instrument(err, skip(self, project_ids, viewer_id), fields(project_count = project_ids.len()))]
     async fn batch_get_project_preview(
         &self,
         project_ids: &[String],
+        viewer_id: Option<MacroUserIdStr<'static>>,
     ) -> Result<Vec<ProjectPreviewV2>, Self::Err> {
         let found = sqlx::query!(
             r#"
@@ -403,6 +440,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
                     ARRAY[p.name] AS path
                 FROM "Project" p
                 WHERE p.id = ANY($1)
+                    AND (p."deletedAt" IS NULL OR p."userId" = $2)
 
                 UNION ALL
 
@@ -427,6 +465,7 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
             ORDER BY id
             "#,
             project_ids,
+            viewer_id.as_ref().map(|viewer| viewer.as_ref()),
         )
         .try_map(|row| {
             Ok(ProjectPreviewData {
@@ -454,10 +493,12 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
     }
 
     #[tracing::instrument(err, skip(self, args))]
-    async fn create_project(&self, args: CreateProjectArgs) -> Result<Project, Self::Err> {
-        let mut transaction = self.pool.begin().await?;
-        let project = create::create_project(&mut transaction, &self.registrar, &args).await?;
-        transaction.commit().await?;
+    async fn create_project(&self, args: CreateProjectArgs) -> Result<Project, ProjectError> {
+        let mut transaction = self.pool.begin().await.map_err(map_tree_write_error)?;
+        let project = create::create_project(&mut transaction, &self.registrar, &args)
+            .await
+            .map_err(map_tree_write_error)?;
+        transaction.commit().await.map_err(map_tree_write_error)?;
         Ok(project)
     }
 
@@ -468,6 +509,17 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
             .begin()
             .await
             .map_err(team_share::map_sqlx_error)?;
+        if args.update_parent {
+            // A move changes the tree: hold the guard before the write, so
+            // concurrent moves (folder or project) run one at a time and
+            // `project_check_nesting` sees each earlier move committed. The
+            // trigger refuses a cycle or a too-deep tree with walks capped at
+            // the depth limit, so a cycle stored before it can't hang the move
+            // while the guard is held.
+            share_permission_db_utils::team_share::acquire_guard(&mut transaction)
+                .await
+                .map_err(team_share::map_sqlx_error)?;
+        }
         // Canonical team sharing first: it takes the shared guard before any
         // `SharePermission` row lock and refuses an unauthorized team level.
         team_share::apply_team_share(
@@ -479,22 +531,12 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
         .await?;
         let project = edit::edit_project(&mut transaction, &args)
             .await
-            .map_err(team_share::map_sqlx_error)?;
+            .map_err(map_tree_write_error)?;
         transaction
             .commit()
             .await
             .map_err(team_share::map_sqlx_error)?;
         Ok(project)
-    }
-
-    #[tracing::instrument(err, skip(self))]
-    async fn is_project_recursively_nested(
-        &self,
-        project_id: &str,
-        parent_id: &str,
-    ) -> Result<bool, Self::Err> {
-        let mut transaction = self.pool.begin().await?;
-        edit::is_project_recursively_nested(&mut transaction, project_id, parent_id).await
     }
 
     #[tracing::instrument(err, skip(self))]
@@ -537,10 +579,12 @@ impl<B: BotFacts + 'static> ProjectRepo for PgProjectRepo<B> {
     async fn upload_folder(
         &self,
         args: UploadFolderRepoArgs,
-    ) -> Result<shared_types::folder::UploadFolderWithIdsResponse, Self::Err> {
-        let mut transaction = self.pool.begin().await?;
-        let result = upload_folder::upload_folder(&mut transaction, &self.registrar, args).await?;
-        transaction.commit().await?;
+    ) -> Result<shared_types::folder::UploadFolderWithIdsResponse, ProjectError> {
+        let mut transaction = self.pool.begin().await.map_err(map_tree_write_error)?;
+        let result = upload_folder::upload_folder(&mut transaction, &self.registrar, args)
+            .await
+            .map_err(map_tree_write_error)?;
+        transaction.commit().await.map_err(map_tree_write_error)?;
         Ok(result)
     }
 

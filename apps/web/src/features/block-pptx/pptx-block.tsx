@@ -4,10 +4,18 @@
  */
 
 import { useBlockEntityCommands } from '@app/features/next-soup/actions';
-import type { PersistenceStorage } from '@app/lib/persistence';
 import { useFlow, usePending } from '@app/observability/flow';
 import { useBlockId } from '@core/block';
 import { DocumentBlockContainer } from '@core/component/DocumentBlockContainer';
+import {
+  createRibbonTabsOnlyStorage,
+  createRibbonTabsOnlyStore,
+} from '@core/component/OfficeRibbon/tabs-only';
+import {
+  PaneFrameContext,
+  SidePaneFrame,
+} from '@core/component/OfficeSidePane/frame';
+import { SheetPaneFrame } from '@core/component/OfficeSidePane/sheet';
 import { toast } from '@core/component/Toast/Toast';
 import { useShareModal } from '@core/component/TopBar/shareModal';
 import {
@@ -28,7 +36,6 @@ import {
   useBlockDocumentName,
 } from '@core/util/currentBlockDocumentName';
 import { fireAndForget } from '@core/util/fireAndForget';
-import { createUserScopedStorage } from '@core/util/userScopedStorage';
 import { downloadFile } from '@filesystem/download';
 import DownloadSimple from '@icon/system/regular/download-simple.svg';
 import type { Span } from '@macro-inc/observability';
@@ -47,7 +54,6 @@ import {
   DesktopEditorLayout,
   EditorLayoutContext,
 } from './components/editor-layout';
-import { PaneFrameContext, SidePaneFrame } from './components/pane-controls';
 import { PptxSkeleton } from './components/pptx-skeleton';
 import {
   type PptxEditorContext,
@@ -76,7 +82,6 @@ import {
   presentationSyncExists,
 } from './queries/presentation-sync';
 import { PhoneEditorLayout } from './views/mobile/editor-layout';
-import { SheetPaneFrame } from './views/mobile/pane-sheet';
 import { MobilePptxHeader } from './views/mobile/pptx-header';
 import { PptxEditor } from './views/pptx-editor';
 import { PptxHeader } from './views/pptx-header';
@@ -84,6 +89,9 @@ import { PptxHeader } from './views/pptx-header';
 /** Every save stores the whole file as a new version, so big decks save less often. */
 const LARGE_DECK_BYTES = 5 * 1024 * 1024;
 const LARGE_DECK_AUTOSAVE_MS = 5000;
+const PPTX_TABS_ONLY_STORE = createRibbonTabsOnlyStore(
+  'pptx-ribbon-tabs-only-v1'
+);
 
 function download(bytes: Uint8Array | Blob, name: string, mimeType?: string) {
   const blob =
@@ -91,22 +99,6 @@ function download(bytes: Uint8Array | Blob, name: string, mimeType?: string) {
       ? bytes
       : new Blob([bytes as BlobPart], { type: mimeType ?? PPTX_MIME });
   fireAndForget(downloadFile(blob, name), 'pptx-download');
-}
-
-const RIBBON_TABS_ONLY = createUserScopedStorage('pptx-ribbon-tabs-only-v1');
-
-/** Remembers, per person on this device, whether the ribbon shows tabs only. */
-function ribbonTabsOnlyStorage(
-  userId: string | undefined
-): PersistenceStorage<boolean> | undefined {
-  if (!userId) return undefined;
-  return {
-    restore: () => {
-      const stored = RIBBON_TABS_ONLY.read(userId);
-      return stored === null ? undefined : stored === 'true';
-    },
-    write: (on) => RIBBON_TABS_ONLY.write(userId, String(on)),
-  };
 }
 
 /** Opens a presentation engine and mounts the editor once ready. */
@@ -181,7 +173,7 @@ function PresentationHost(props: {
     collaboration: props.collaboration,
     currentUser: () => ({ name: author() }),
     googleFonts: createGoogleFontSource(),
-    ribbonTabsOnly: ribbonTabsOnlyStorage(userId()),
+    ribbonTabsOnly: createRibbonTabsOnlyStorage(PPTX_TABS_ONLY_STORE, userId()),
   });
 
   return (

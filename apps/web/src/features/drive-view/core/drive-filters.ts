@@ -1,6 +1,22 @@
 import type { DateRangeFilter } from '@app/features/soup/filters';
 import { startOfDay, startOfYear, subDays, subYears } from 'date-fns';
 import { DRIVE_SHARE_SOURCE_FACET_ID } from './drive-share-provenance';
+import type { DriveState } from './types';
+
+/**
+ * Which documents a Drive list keeps by email origin: `false` leaves out
+ * files that came from email, `true` keeps only them, and undefined keeps
+ * both. The default scope keeps auto-saved attachments out of the tabs and
+ * their search, but a folder lists every file someone filed in it.
+ */
+export function driveEmailAttachmentFilter(
+  selection: Pick<DriveState, 'location' | 'scope'>
+): boolean | undefined {
+  if (selection.scope === 'attachments') return true;
+  if (selection.scope === 'all' || selection.location.kind === 'folder')
+    return undefined;
+  return false;
+}
 
 export const DRIVE_CREATOR_PRESET_ME = '__me__';
 export const DRIVE_CREATOR_PRESET_MY_AGENTS = '__my_agents__';
@@ -142,6 +158,7 @@ export type DriveFolderFilter = {
   matches: (folder: {
     name: string;
     userId: string;
+    initiativeId?: string | null;
     createdAt?: string;
     updatedAt?: string;
   }) => boolean;
@@ -170,9 +187,12 @@ export function driveFolderFilter(
     .filter(isDriveModifiedPreset)
     .map((preset) => modifiedPresetRange(preset, today));
 
+  const typeFilters = facets.type ?? [];
+  const filtersProjects = typeFilters.includes('project');
+
   return {
     excludesFolders:
-      (facets.type?.length ?? 0) > 0 ||
+      (typeFilters.length > 0 && !filtersProjects) ||
       (facets.tags?.length ?? 0) > 0 ||
       selection.scope === 'attachments',
     flattens:
@@ -183,6 +203,7 @@ export function driveFolderFilter(
           facetId !== DRIVE_SHARE_SOURCE_FACET_ID && (ids?.length ?? 0) > 0
       ),
     matches: (folder) => {
+      if (filtersProjects && !folder.initiativeId) return false;
       if (searchTerm && !folder.name.toLocaleLowerCase().includes(searchTerm))
         return false;
       if (allowedCreatorIds && !allowedCreatorIds.has(folder.userId))

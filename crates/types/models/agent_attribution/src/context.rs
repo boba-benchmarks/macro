@@ -33,8 +33,9 @@ pub struct Attribution {
     /// The run of `routine_id` the work acts for, from signed token claims,
     /// so the AI it spends is attributed to the run.
     pub routine_run: Option<RoutineRun>,
-    /// Whether a program acts with a person's access: an agent, or a routine's
-    /// run. From the credential's signed claims, or [`as_program`].
+    /// Whether a program acts with a person's access: an agent, a routine's
+    /// run, or an artifact's page. From the credential's signed claims, or
+    /// [`as_program`].
     pub program: bool,
     /// The validated invocation's agent session.
     pub session_id: Option<Uuid>,
@@ -95,6 +96,12 @@ pub fn may_share() -> bool {
     current_scope().is_none_or(SessionScope::allows_sharing)
 }
 
+/// Whether the current request may have a server fetch a URL it names:
+/// false under any scope (see [`SessionScope::allows_url_fetches`]).
+pub fn may_fetch_urls() -> bool {
+    current_scope().is_none_or(SessionScope::allows_url_fetches)
+}
+
 /// Refuses a change to who can see an item (`changes_sharing`) when the
 /// current request's scope may not share, and records the refusal for the
 /// request's boundary (see [`recording_sharing_refusals`]). The writes that
@@ -151,7 +158,8 @@ pub fn current_routine_run() -> Option<RoutineRun> {
 }
 
 /// Whether the current request was made by a program running with a person's
-/// access, an agent or a routine, rather than by the person.
+/// access, an agent, a routine or an artifact's page, rather than by the
+/// person.
 pub fn by_program() -> bool {
     let attribution = attribution();
     attribution.program || attribution.correlation_id.is_some()

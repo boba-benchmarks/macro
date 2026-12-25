@@ -39,30 +39,36 @@ pub struct PrepareRoutineSession {
     /// Caller-generated UUIDv7, allocated before awaiting preparation.
     pub session_id: AgentSessionId,
     /// Who is starting the session: a routine for the scheduler, the user
-    /// for a coding agent dispatched on their behalf. Older schedulers omit it.
+    /// for a coding agent dispatched on their behalf.
     #[serde(default)]
     pub source: SessionSource,
-    /// Whether a routine's run is listed, from the routine's setting. Older
-    /// schedulers omit it along with `source`.
+    /// Whether a routine's run is listed, from the routine's setting.
     #[serde(default)]
     pub visibility: SessionVisibility,
-    /// What opened the session. Older schedulers omit it.
+    /// What opened the session.
     #[serde(
         default,
         skip_serializing_if = "trigger_context::TriggerOrigin::is_unknown"
     )]
     pub origin: trigger_context::TriggerOrigin,
-    /// Whether the session's in-process turns are billed to its owner. Older
-    /// schedulers omit it and get `Billable`, as every session was.
+    /// Whether the session's in-process turns are billed to its owner.
     #[serde(default, skip_serializing_if = "SessionBilling::is_billable")]
     pub billing: SessionBilling,
     /// Instructions the session keeps for every turn, snapshotted when it
     /// opens. A background session puts them in its cached prompt prefix
     /// (see `agent_inmem`), so text every opener of its kind sends belongs
-    /// here and what is particular to one request in the prompt. Older
-    /// schedulers omit it.
+    /// here and what is particular to one request in the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The delegating session, when this one is a subagent run. Only the
+    /// in-process subagent runner sets it; other callers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<AgentSessionId>,
+    /// Initial `reasoning_effort` (`"low"`, `"medium"`, `"high"`) to start the
+    /// session on when its runtime supports configuring effort on creation,
+    /// avoiding a separate `session/set_config_option` round-trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// A verified, persisted session ready for its first prompt.
@@ -70,6 +76,10 @@ pub struct PrepareRoutineSession {
 pub struct PreparedRoutineSession {
     /// The caller's requested session id.
     pub session_id: AgentSessionId,
+    /// Whether the prepared runtime already applied [`PrepareRoutineSession::reasoning_effort`]
+    /// on session creation so the caller can skip a separate `session/set_config_option`.
+    #[serde(default)]
+    pub reasoning_effort_applied: bool,
 }
 
 /// Identity checked on every subsequent operation; an id alone is not authority.

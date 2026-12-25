@@ -16,6 +16,7 @@ import { fieldsSchema, type Submission } from './core/input';
 
 const mocks = vi.hoisted(() => ({
   attachments: [] as object[],
+  catalog: [] as { id: string; name: string }[],
   replace: vi.fn(),
   session: vi.fn(),
   history: vi.fn(),
@@ -27,6 +28,9 @@ const mocks = vi.hoisted(() => ({
   definitionsWait: vi.fn<() => Promise<void>>(),
   accountCurrent: true,
   referencesUnavailable: false,
+  chatDefault: undefined as { agentId: string; model?: string } | undefined,
+  defaultsSettled: true,
+  rosterLoading: false,
   saveEmail: vi.fn(),
   deleteEmail: vi.fn(),
   sendEmail: vi.fn(),
@@ -91,13 +95,27 @@ vi.mock('@app/features/block-agent/context/pending-session', () => ({
 }));
 vi.mock('@app/features/agents-view/queries/agent-roster-source', () => ({
   createAgentRosterSource: () => ({
-    roster: () => [{ id: 'macro', kind: 'agent', name: 'Macro' }],
+    roster: () => [
+      { id: 'macro', kind: 'agent', name: 'Macro' },
+      { id: 'writer', botId: 'writer', kind: 'agent', name: 'Writer' },
+    ],
+    loading: () => mocks.rosterLoading,
+  }),
+}));
+vi.mock('@app/features/agents-view/queries/conversation-defaults', () => ({
+  createConversationDefaults: () => ({
+    enabled: () => true,
+    loaded: () => mocks.defaultsSettled,
+    settled: () => mocks.defaultsSettled,
+    defaults: () => ({ chat: mocks.chatDefault }),
+    save: async () => true,
   }),
 }));
 vi.mock('@app/features/agents-view/queries/composer-models', () => ({
   createComposerModels: () => ({
-    models: () => [],
+    models: () => mocks.catalog,
     currentModel: () => undefined,
+    available: () => false,
     pending: () => false,
   }),
 }));
@@ -143,24 +161,34 @@ vi.mock('@core/context/channels', async () => {
   return { useChannelDirectory: () => ({ channels: () => [channel] }) };
 });
 vi.mock('@queries/contacts/use-references', () => ({
-  useContactReferences: () => ({
-    lookup: (label: string) =>
-      mocks.referencesUnavailable
-        ? undefined
-        : [
-              'john',
-              'john adams',
-              'john@example.com',
-              'macro|john@example.com',
-            ].includes(label)
-          ? [
-              {
-                userId: 'macro|john@example.com',
-                name: 'John Adams',
-                email: 'john@example.com',
-              },
-            ]
-          : [],
+  useContactReferences: (request: () => { matchLocalPart?: boolean }) => ({
+    lookup: (label: string) => {
+      if (mocks.referencesUnavailable) return undefined;
+      if (
+        [
+          'john',
+          'john adams',
+          'john@example.com',
+          'macro|john@example.com',
+        ].includes(label)
+      )
+        return [
+          {
+            userId: 'macro|john@example.com',
+            name: 'John Adams',
+            email: 'john@example.com',
+          },
+        ];
+      if (label === 'handle' && request().matchLocalPart)
+        return [
+          {
+            userId: 'macro|handle@example.com',
+            name: 'Display Name',
+            email: 'handle@example.com',
+          },
+        ];
+      return [];
+    },
     loading: () => mocks.referencesUnavailable,
     error: () => null,
     retry: async () => {},
@@ -288,6 +316,7 @@ async function execute(snapshot: Submission) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.attachments = [];
+  mocks.catalog = [];
   mocks.note.mockResolvedValue({ documentId: 'note' });
   mocks.task.mockResolvedValue({ documentId: 'task' });
   mocks.taskSnapshot.mockResolvedValue({ documentId: 'task' });
@@ -296,6 +325,9 @@ beforeEach(() => {
   mocks.definitionsWait.mockResolvedValue(undefined);
   mocks.accountCurrent = true;
   mocks.referencesUnavailable = false;
+  mocks.chatDefault = undefined;
+  mocks.defaultsSettled = true;
+  mocks.rosterLoading = false;
   mocks.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   mocks.session.mockReturnValue('session');
   mocks.saveEmail.mockResolvedValue({
@@ -330,6 +362,72 @@ describe('destination adapters', () => {
         dispose();
       }
     });
+  });
+  it('starts an AI draft with no agent picked on the saved chat default', async () => {
+    mocks.chatDefault = { agentId: 'writer', model: 'writer-model' };
+    await execute(input('ai'));
+    expect(mocks.session).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'writer',
+        modelOverride: 'writer-model',
+      })
+    );
+  });
+  it('starts a saved chat default channel on its newest model', async () => {
+    mocks.chatDefault = { agentId: 'writer', model: 'channel:opus' };
+    mocks.catalog = [
+      { id: 'claude-opus-4-8', name: 'Claude Opus 4.8' },
+      { id: 'claude-opus-5', name: 'Claude Opus 5' },
+    ];
+    await execute(input('ai'));
+    expect(mocks.session).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'writer',
+        modelOverride: 'claude-opus-5',
+        modelChannel: 'opus',
+      })
+    );
+  });
+  it('waits for the saved chat default before starting a draft with no agent', async () => {
+    mocks.defaultsSettled = false;
+    const snapshot = input('ai');
+    await withActions(snapshot, async (actions) => {
+      expect(actions.validate(snapshot)).toBe('Loading models');
+    });
+    mocks.defaultsSettled = true;
+    mocks.chatDefault = { agentId: 'writer' };
+    mocks.rosterLoading = true;
+    await withActions(snapshot, async (actions) => {
+      expect(actions.validate(snapshot)).toBe('Loading models');
+    });
+    expect(mocks.session).not.toHaveBeenCalled();
+  });
+  it('starts the agent an AI draft picked over the saved chat default', async () => {
+    mocks.chatDefault = { agentId: 'writer', model: 'writer-model' };
+    await execute(input('ai', { botId: 'macro' }));
+    expect(mocks.session).toHaveBeenCalledWith(
+      expect.objectContaining({ botId: undefined, modelOverride: undefined })
+    );
+  });
+  it('starts a channel on the newest model in the agent list', async () => {
+    mocks.catalog = [
+      { id: 'claude-opus-4-8', name: 'Claude Opus 4.8' },
+      { id: 'claude-opus-5', name: 'Claude Opus 5' },
+    ];
+    await execute(input('ai', { model: 'channel:opus' }));
+    expect(mocks.session).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelOverride: 'claude-opus-5',
+        modelChannel: 'opus',
+      })
+    );
+  });
+  it('refuses a channel the agent list cannot resolve', async () => {
+    const snapshot = input('ai', { model: 'channel:opus' });
+    await withActions(snapshot, async (actions) => {
+      expect(actions.validate(snapshot)).toBe('Could not load models');
+    });
+    expect(mocks.session).not.toHaveBeenCalled();
   });
   it('starts an agent session for AI', async () => {
     const result = await execute(input('ai'));
@@ -1031,4 +1129,18 @@ describe('destination adapters', () => {
       expect(mocks.message).not.toHaveBeenCalled();
     }
   );
+  it('resolves an address local part for email recipients without changing message addressing', async () => {
+    await execute(input('email', { recipients: 'handle', cc: 'handle' }));
+    expect(mocks.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.objectContaining({
+          to: [{ email: 'handle@example.com', name: 'Display Name' }],
+          cc: [{ email: 'handle@example.com', name: 'Display Name' }],
+        }),
+      })
+    );
+    await expect(
+      execute(input('message', { recipients: 'handle' }))
+    ).rejects.toThrow('specific recipient');
+  });
 });

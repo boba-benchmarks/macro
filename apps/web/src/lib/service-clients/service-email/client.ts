@@ -41,7 +41,10 @@ import type {
   ApiPaginatedThreadCursor,
   CreateDraftRequest,
   CreateDraftResponse,
+  CreateLabelRequest,
+  CreateLabelResponse,
   Discovery,
+  DraftReplyInput,
   DraftReplyOrigins,
   DraftReplyResponse,
   DraftReplySettings,
@@ -60,12 +63,13 @@ import type {
   ListBackfillJobsResponse,
   ListContactsResponse,
   ListEmailFiltersResponse,
-  ListLabelsResponse,
   ListLinksResponse,
   MailboxSettingsOperation,
   ParsedMessage,
   PatchSettingsRequest,
   PatchSettingsResponse,
+  RenameLabelRequest,
+  RenameLabelResponse,
   ResolveMessageOperationRequest,
   ResyncResponse,
   SendMessageRequest,
@@ -356,6 +360,28 @@ export const SIGNATURE_IMAGES_UNRESOLVED_CODE =
   'SIGNATURE_IMAGES_UNRESOLVED' as const;
 
 export const emailClient = {
+  renameLabel: (linkId: string, labelId: string, request: RenameLabelRequest) =>
+    emailFetch<RenameLabelResponse>(
+      `/email/labels/${encodeURIComponent(labelId)}`,
+      {
+        method: 'PATCH',
+        headers: emailLinkHeaders(linkId),
+        body: JSON.stringify(request),
+      }
+    ),
+  createLabel: (linkId: string, request: CreateLabelRequest) =>
+    emailFetch<CreateLabelResponse>('/email/labels', {
+      method: 'POST',
+      headers: emailLinkHeaders(linkId),
+      body: JSON.stringify(request),
+    }),
+  deleteLabel: (linkId: string, labelId: string) =>
+    emailFetch(`/email/labels/${encodeURIComponent(labelId)}`, {
+      method: 'DELETE',
+      headers: emailLinkHeaders(linkId),
+    }),
+  refreshLabels: () =>
+    emailFetch<EmptyResponse>('/email/labels/refresh', { method: 'POST' }),
   settingsOperations: (linkId: string) =>
     emailFetch<MailboxSettingsOperation[]>('/email/settings/operations', {
       headers: emailLinkHeaders(linkId),
@@ -403,9 +429,15 @@ export const emailClient = {
       `/email/threads/${threadId}/read-receipts`
     );
   },
-  async init(args?: { linkId?: string; forceShare?: boolean }) {
+  async init(args?: {
+    linkId?: string;
+    completionToken?: string;
+    forceShare?: boolean;
+  }) {
     const params = new URLSearchParams();
     if (args?.linkId) params.set('link_id', args.linkId);
+    if (args?.completionToken)
+      params.set('completion_token', args.completionToken);
     if (args?.forceShare) params.set('force_share', 'true');
     const query = params.toString();
     const path = query ? `/email/init?${query}` : '/email/init';
@@ -477,13 +509,6 @@ export const emailClient = {
       `/email/messages/${args.message_id}/eml`,
       { method: 'GET', errorResponseFilter: messageDownloadError }
     );
-  },
-  async getUserLabels() {
-    return (
-      await emailFetch<ListLabelsResponse>(`/email/labels`, {
-        method: 'GET',
-      })
-    ).map((result) => result);
   },
   async getPreviews(
     args: {
@@ -756,7 +781,11 @@ export const emailClient = {
   },
 
   /** Write a reply draft to the thread's latest message, unless it has one. */
-  async draftReply(threadId: string, parentSpan?: Span) {
+  async draftReply(
+    threadId: string,
+    input: DraftReplyInput = {},
+    parentSpan?: Span
+  ) {
     return fetchWithToken<
       DraftReplyResponse,
       typeof AI_USAGE_LIMIT_ERROR | DraftReplyErrorCode
@@ -764,6 +793,8 @@ export const emailClient = {
       `${emailHost}/email/threads/${encodeURIComponent(threadId)}/draft-reply`,
       {
         method: 'POST',
+        body: JSON.stringify(input),
+        headers: { 'Content-Type': 'application/json' },
         trace: { parentSpan },
         errorResponseHandler: draftReplyErrorResponseHandler,
       }

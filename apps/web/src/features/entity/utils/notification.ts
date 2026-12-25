@@ -2,6 +2,7 @@ import { providerIdentity } from '@app/features/external-chat/providers/identity
 import { ENABLE_DOCUMENT_MENTION_NOTIFICATIONS } from '@core/constant/featureFlags';
 import type { Entity, NotificationType } from '@core/types';
 import {
+  accountManagerNoticeAction,
   channelMessagePreview,
   stoppedAgentsText,
 } from '@notifications/notification-metadata';
@@ -308,6 +309,7 @@ export function getNotificationActionText(n: Notification): string {
     .with('password_access_requested', () => 'requested access to')
     .with('inbox_reauth_required', () => 'needs reconnection')
     .with('crm_email_sharing_changed', () => 'changed')
+    .with('team_member_joined', () => 'joined')
     .with('agent_session_settled', () => 'finished')
     .with('agent_session_waiting_for_input', () => 'asked')
     .with('agent_session_mentioned', () => 'mentioned')
@@ -333,6 +335,15 @@ export function getNotificationActionText(n: Notification): string {
         : 'ready';
     })
     .with('ping', () => 'pinged')
+    .with('account_manager_notice', () => {
+      const meta = n.notification_metadata;
+      if (meta.tag !== 'account_manager_notice') return 'has access';
+      return match(meta.content.stage)
+        .with('approved', () => 'approved')
+        .with('claimed', () => 'has access')
+        .with('first_used', () => 'started acting')
+        .exhaustive(() => 'has access');
+    })
     .exhaustive(() => 'notified');
 }
 
@@ -415,6 +426,7 @@ export function extractMessageContent(notification: Notification): string {
     .with({ tag: 'password_access_requested' }, (m) => m.content.itemName)
     .with({ tag: 'inbox_reauth_required' }, (m) => m.content.emailAddress || '')
     .with({ tag: 'crm_email_sharing_changed' }, () => 'Your CRM email sharing')
+    .with({ tag: 'team_member_joined' }, (m) => m.content.teamName)
     .with(
       { tag: 'agent_session_settled' },
       (m) => m.content.excerpt || m.content.sessionName
@@ -428,6 +440,9 @@ export function extractMessageContent(notification: Notification): string {
       (m) => m.content.agent?.name ?? m.content.computerName
     )
     .with({ tag: 'ping' }, (m) => m.content.body)
+    .with({ tag: 'account_manager_notice' }, (m) =>
+      accountManagerNoticeAction(m.content.stage)
+    )
     .exhaustive(() => '');
 }
 

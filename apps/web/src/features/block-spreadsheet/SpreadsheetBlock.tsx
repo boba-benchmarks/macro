@@ -10,12 +10,18 @@ import { useNavigatedFromJK } from '@components/app/useNavigatedFromJK';
 import { useBlockId } from '@core/block';
 import { DocumentBlockContainer } from '@core/component/DocumentBlockContainer';
 import {
+  PaneFrameContext,
+  SidePaneFrame,
+} from '@core/component/OfficeSidePane/frame';
+import { SheetPaneFrame } from '@core/component/OfficeSidePane/sheet';
+import {
   createParamsState,
   ParamsProvider,
 } from '@core/component/ParamsProvider';
 import { useShareModal } from '@core/component/TopBar/shareModal';
 import { useUserId } from '@core/context/user';
 import { blockDataSignal } from '@core/internal/BlockLoader';
+import { isMobile } from '@core/mobile/isMobile';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
 import { createMethodRegistration } from '@core/orchestrator';
 import { blockElementSignal } from '@core/signal/blockElement';
@@ -24,6 +30,7 @@ import { useCanEdit, useGetPermissions } from '@core/signal/permissions';
 import { getDisplayName, tryMacroId } from '@core/user';
 import { useBlockDocumentName } from '@core/util/currentBlockDocumentName';
 import { downloadFile } from '@filesystem/download';
+import { createMediaQuery } from '@solid-primitives/media';
 import { createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { SpreadsheetSkeleton } from './components/SpreadsheetSkeleton';
 import { SpreadsheetBlockSkeleton } from './components/spreadsheet-block-skeleton';
@@ -55,6 +62,8 @@ export default function SpreadsheetBlock(props: { share?: string }) {
 function SpreadsheetBlockContent(props: { share?: string }) {
   useBlockEntityCommands();
   const documentId = useBlockId();
+  const narrow = createMediaQuery('(max-width: 899px)');
+  const panesAsSheets = () => isMobile() || (isTouchDevice() && narrow());
   const name = useBlockDocumentName('New Spreadsheet');
   const canEdit = useCanEdit();
   const userId = useUserId();
@@ -126,7 +135,7 @@ function SpreadsheetBlockContent(props: { share?: string }) {
         <Show
           when={data()?.syncSource}
           keyed
-          fallback={<SpreadsheetSkeleton frame="editor" />}
+          fallback={<SpreadsheetSkeleton frame="editor" ribbon={!isMobile()} />}
         >
           {(syncSource) => {
             onCleanup(sheetDownload.clear);
@@ -179,37 +188,44 @@ function SpreadsheetBlockContent(props: { share?: string }) {
                     </HeaderActionGroup>
                   </div>
                 </SplitHeaderRight>
-                <SpreadsheetComments documentId={documentId} store={store}>
-                  {(commentLocation, comments) => (
-                    <SpreadsheetEditor
-                      documentId={documentId}
-                      autoFocus={canAutofocus && !navigatedFromJK()}
-                      commentLocation={commentLocation()}
-                      comments={comments}
-                      ownsClipboard={ownsClipboard}
-                      mentions={spreadsheetMentions}
-                      store={store}
-                      name={name()}
-                      onDownloadReady={sheetDownload.register}
-                      onExportXlsx={(bytes) =>
-                        downloadFile(
-                          new Blob([bytes.slice().buffer], {
-                            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                          }),
-                          `${name()}.xlsx`
-                        )
-                      }
-                      onExport={(content) =>
-                        downloadFile(
-                          new Blob([content], {
-                            type: 'text/csv;charset=utf-8',
-                          }),
-                          `${name()}.csv`
-                        )
-                      }
-                    />
-                  )}
-                </SpreadsheetComments>
+                <PaneFrameContext.Provider
+                  value={() =>
+                    panesAsSheets() ? SheetPaneFrame : SidePaneFrame
+                  }
+                >
+                  <SpreadsheetComments documentId={documentId} store={store}>
+                    {(commentLocation, comments) => (
+                      <SpreadsheetEditor
+                        documentId={documentId}
+                        phone={isMobile()}
+                        autoFocus={canAutofocus && !navigatedFromJK()}
+                        commentLocation={commentLocation()}
+                        comments={comments}
+                        ownsClipboard={ownsClipboard}
+                        mentions={spreadsheetMentions}
+                        store={store}
+                        name={name()}
+                        onDownloadReady={sheetDownload.register}
+                        onExportXlsx={(bytes) =>
+                          downloadFile(
+                            new Blob([bytes.slice().buffer], {
+                              type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            }),
+                            `${name()}.xlsx`
+                          )
+                        }
+                        onExport={(content) =>
+                          downloadFile(
+                            new Blob([content], {
+                              type: 'text/csv;charset=utf-8',
+                            }),
+                            `${name()}.csv`
+                          )
+                        }
+                      />
+                    )}
+                  </SpreadsheetComments>
+                </PaneFrameContext.Provider>
               </>
             );
           }}

@@ -15,6 +15,7 @@ the conventions below are what schema review must check. Walkthrough:
 
 ## Gotchas
 
+- Keep `addIds`/`removeIds` alongside legacy `value`; compose non-recursive `GraphqlTaskDependencyState` with canonical task IDs through the properties helper.
 - Clients key records by `__typename:id`, so `id: ID!` is global identity: two
   responses with the same pair merge. Name references to other things' ids
   descriptively (`propertyDefinitionId`).
@@ -29,9 +30,9 @@ the conventions below are what schema review must check. Walkthrough:
   its SDL test; `content` stays on concrete types.
 - `SoupUpdated.item` is non-null: build patches with
   `SoupPatch::hydrate_updated` or `SoupPatch::deleted`, poll hydrations
-  concurrently for DataLoader batching, never infer deletion from a missing
-  item. A mutation keeps its committed outcome when effects fail and reports
-  the error at the `effects` path.
+  concurrently for DataLoader batching; only `soupUpdates` retires a missing
+  item (`graphql_soup`). A mutation keeps its committed outcome when effects
+  fail and reports the error at the `effects` path.
 - Never remove or narrow what deployed clients send without a dated
   deprecation (`Remove after YYYY-MM-DD`, at least 30 days out).
 - A change that makes stored records unsafe bumps

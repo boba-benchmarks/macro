@@ -22,6 +22,7 @@ export type NotificationEventGroupId =
   | 'projects'
   | 'documents'
   | 'sharing'
+  | 'team'
   | 'crm'
   | 'tasks'
   | 'calendar'
@@ -44,7 +45,12 @@ export type NotificationEventGroup = {
   events: readonly NotificationEventDefinition[];
 };
 
-/** Agent pings: notifications written with `macro.notifications.send`. */
+/**
+ * Agent pings: notifications written with `macro.notifications.send`.
+ * `account_manager_notice` is left out of these groups on purpose: telling a
+ * person an agent got access to their account is a security notice, which
+ * can't be turned off.
+ */
 export const AGENT_PINGS_EVENT_TYPE = 'ping';
 
 export const NOTIFICATION_EVENT_GROUPS: readonly NotificationEventGroup[] = [
@@ -61,6 +67,17 @@ export const NOTIFICATION_EVENT_GROUPS: readonly NotificationEventGroup[] = [
         type: 'entity_access_granted',
         label: 'Access granted',
         description: 'When a permission request is approved',
+      },
+    ],
+  },
+  {
+    id: 'team',
+    label: 'Team',
+    events: [
+      {
+        type: 'team_member_joined',
+        label: 'Member joins',
+        description: 'When a new member joins a team you own or administer',
       },
     ],
   },

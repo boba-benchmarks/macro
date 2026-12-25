@@ -99,7 +99,7 @@ it.each([
       )
     );
     expect(capture.mock.calls[0][0].initialSavedDraftId).toBe(
-      committed ? 'draft' : undefined
+      committed || missing ? 'draft' : undefined
     );
     // A saved reply that loads with its thread leaves the keyboard alone.
     expect(capture.mock.calls[0][0].retriedLoad).toBe(false);
@@ -143,7 +143,6 @@ vi.mock('@core/mobile/useTouchOutsideToDismissKeyboard', () => ({}));
 vi.mock('../components/draft-sync-status', () => ({}));
 vi.mock('../components/email-date-selector', () => ({}));
 vi.mock('../components/email-schedule-summary', () => ({}));
-vi.mock('../components/macro-signature-button', () => ({}));
 vi.mock('../components/mobile-reply-toolbar', () => ({}));
 vi.mock('../components/signature-preview', () => ({}));
 vi.mock('../primitives/prepare-email-body', () => ({}));

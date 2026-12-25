@@ -18,10 +18,12 @@
 //! instantiating a `run` body) shows up in that deploy.
 
 use gh_workflow::expr::typed::{
-    Bool, Expr, Flag, JobHandle, JobOutput, StepHandle, StepOutput, Str, always, env, github,
-    steps as steps_context,
+    Bool, Expr, Flag, JobHandle, JobOutput, StepHandle, StepOutput, Str, always, cancelled, env,
+    github, steps as steps_context,
 };
-use gh_workflow::{Container, Env, Event, Job, Port, Run, Step, Workflow, WorkflowCall};
+use gh_workflow::{
+    Container, Env, Event, Job, Port, Run, Step, Workflow, WorkflowCall, WorkflowCallSecret,
+};
 use xtask_paths::RuntimePath;
 
 use crate::workflows::actions::{DenolandSetupDeno, DornyPathsFilter};
@@ -39,6 +41,8 @@ pub(crate) struct PathCheckOutputs {
     should_run: JobOutput<Flag>,
     /// Whether a change could affect a service's Doppler config contract.
     doppler_candidates: JobOutput<Flag>,
+    /// Whether RPC TLS or KMS certificate issuance changed.
+    rpc_kms_interop: JobOutput<Flag>,
     /// Whether the GraphQL schema or its compat check changed.
     graphql_schema: JobOutput<Flag>,
     /// The nextest package set: `all`, `none`, or package names.
@@ -54,6 +58,7 @@ pub(crate) const PATH_CHECK: JobHandle<PathCheckOutputs> = JobHandle::new(
     PathCheckOutputs {
         should_run: JobOutput::new("path-check", "should_run"),
         doppler_candidates: JobOutput::new("path-check", "doppler_candidates"),
+        rpc_kms_interop: JobOutput::new("path-check", "rpc_kms_interop"),
         graphql_schema: JobOutput::new("path-check", "graphql_schema"),
         rust_packages: JobOutput::new("path-check", "rust_packages"),
         skip_tests: JobOutput::new("path-check", "skip_tests"),
@@ -71,6 +76,8 @@ struct FilterOutputs {
     should_run: StepOutput<Flag>,
     /// The `doppler_candidates` filter's match.
     doppler_candidates: StepOutput<Flag>,
+    /// The `rpc_kms_interop` filter's match.
+    rpc_kms_interop: StepOutput<Flag>,
     /// The `graphql_schema` filter's match.
     graphql_schema: StepOutput<Flag>,
     /// The `query_data` filter's match.
@@ -85,6 +92,7 @@ const FILTER: StepHandle<FilterOutputs> = StepHandle::new(
     FilterOutputs {
         should_run: StepOutput::new("filter", "should_run"),
         doppler_candidates: StepOutput::new("filter", "doppler_candidates"),
+        rpc_kms_interop: StepOutput::new("filter", "rpc_kms_interop"),
         graphql_schema: StepOutput::new("filter", "graphql_schema"),
         query_data: StepOutput::new("filter", "query_data"),
         suite_changed: StepOutput::new("filter", "suite_changed"),
@@ -121,7 +129,12 @@ const DOPPLER_BINS: StepHandle<DopplerBinsOutputs> = StepHandle::new(
 /// Build the workflow.
 pub fn code_check_cloud_storage() -> Workflow {
     Workflow::new("cloud storage code check")
-        .on(Event::default().workflow_call(WorkflowCall::default()))
+        .on(
+            Event::default().workflow_call(WorkflowCall::default().add_secret(
+                vars::DOPPLER_TOKEN.0,
+                WorkflowCallSecret::default().description("Token for Doppler config validation."),
+            )),
+        )
         .map(vars::with_global_env)
         .add_job(PATH_CHECK, path_check())
         .add_job(CHECK, check())
@@ -185,7 +198,7 @@ pub(crate) fn path_check_against(base: Option<Expr<Str>>) -> Job {
     };
     let changed_files = match &base {
         Some(base) => compute_changed_files().add_env(("MAIN_TESTS_BASE", base.clone())),
-        None => compute_changed_files(),
+        None => compute_changed_files().add_env(("GH_TOKEN", github().token())),
     };
     // `Main Tests` builds the selector from the tested tree rather than take a
     // build or cargo metadata from the remote cache pull requests write.
@@ -209,6 +222,10 @@ pub(crate) fn path_check_against(base: Option<Expr<Str>>) -> Job {
         .add_output(
             PATH_CHECK.outputs.doppler_candidates.name(),
             FILTER.outputs.doppler_candidates.read(),
+        )
+        .add_output(
+            PATH_CHECK.outputs.rpc_kms_interop.name(),
+            FILTER.outputs.rpc_kms_interop.read(),
         )
         .add_output(
             PATH_CHECK.outputs.query_data.name(),
@@ -273,6 +290,12 @@ fn check() -> Job {
         .add_step(steps::code_mode_assets())
         .add_step(cargo_fmt())
         .add_step(cargo_shear())
+        .add_step(check_rpc_ownership())
+        .add_step(
+            Step::new("verify KMS certificates with Rust mTLS")
+                .run(include_str!("scripts/check_rpc_kms_interop.sh"))
+                .if_condition(PATH_CHECK.outputs.rpc_kms_interop.read().is_set()),
+        )
         .add_step(cargo_clippy())
         .add_step(steps::show_sccache_stats())
         .add_step(steps::teardown_nix())
@@ -292,7 +315,9 @@ fn with_check_env(job: Job) -> Job {
 /// Live Doppler config-contract check for services whose config may have
 /// changed. Runs beside `check`/`test` instead of inside `path-check`, where
 /// computing the bin list compiled an xtask from scratch on every PR. A cheap
-/// path filter gates it; the xtask then picks the exact binaries.
+/// path filter gates it; the xtask then picks the exact binaries. Skipped on
+/// fork pull requests and Dependabot pull requests, which get no
+/// `DOPPLER_TOKEN`.
 fn doppler_config() -> Job {
     steps::gated_job(&PATH_CHECK.outputs.should_run)
         .timeout_minutes(20u32)
@@ -302,7 +327,13 @@ fn doppler_config() -> Job {
                 .should_run
                 .read()
                 .is_set()
-                .and(PATH_CHECK.outputs.doppler_candidates.read().is_set()),
+                .and(PATH_CHECK.outputs.doppler_candidates.read().is_set())
+                .and(steps::same_repository_context())
+                .and(
+                    github()
+                        .event::<Str>("pull_request.user.login")
+                        .ne("dependabot[bot]"),
+                ),
         )
         .runs_on(runners::Runner::RustCi.with_cache_tag(vars::CI_CACHE_TAG))
         .add_env(("CARGO_TARGET_REBUILD_ALL", rebuild_all_reason()))
@@ -310,7 +341,7 @@ fn doppler_config() -> Job {
         .add_step(steps::checkout_action(false, false).fetch_depth(2))
         // Before the dev shell: its LD_LIBRARY_PATH points the runner's
         // git-remote-https at Nix's glibc, which aborts `git fetch`.
-        .add_step(compute_changed_files())
+        .add_step(compute_changed_files().add_env(("GH_TOKEN", github().token())))
         .add_step(steps::mount_cache_volume())
         .add_step(steps::reuse_cargo_target())
         .add_step(steps::setup_nix_with_seed())
@@ -354,7 +385,7 @@ fn graphql_schema_compat() -> Job {
 /// cache.
 pub(crate) fn test() -> Job {
     steps::gated_job(&PATH_CHECK.outputs.should_run)
-        .timeout_minutes(20u32)
+        .timeout_minutes(45u32)
         .cond(
             PATH_CHECK
                 .outputs
@@ -398,12 +429,16 @@ pub(crate) fn test() -> Job {
         )
         .add_step(configure_postgres())
         .add_step(prepare_tests())
-        .add_step(run_tests().id("nextest"))
+        .add_step(run_tests().id(NEXTEST.id()))
         .add_step(keep_junit_report("nextest"))
-        .add_step(setup_execution_runtime())
+        .add_step(setup_execution_runtime().id(DENO_SETUP.id()))
         .add_step(test_execution_runtime().id("deno"))
         .add_step(keep_junit_report("deno"))
-        .add_step(steps::create_search_indices().if_condition(runs_opensearch_tests()))
+        .add_step(
+            steps::create_search_indices()
+                .id(OPENSEARCH_SETUP.id())
+                .if_condition(after_the_workspace_run(runs_opensearch_tests())),
+        )
         .add_step(test_content_search().id("opensearch"))
         .add_step(keep_junit_report("opensearch"))
         .add_step(
@@ -415,6 +450,30 @@ pub(crate) fn test() -> Job {
         .add_step(steps::show_sccache_stats())
         .add_step(steps::teardown_nix())
         .add_step(steps::seal_cargo_target())
+}
+
+/// The workspace nextest run.
+const NEXTEST: StepHandle<()> = StepHandle::new("nextest", ());
+
+/// The Deno runtime's install, before the Deno run.
+const DENO_SETUP: StepHandle<()> = StepHandle::new("deno_setup", ());
+
+/// The search indices' creation, before the content search run.
+const OPENSEARCH_SETUP: StepHandle<()> = StepHandle::new("opensearch_setup", ());
+
+/// The Deno and content search runs start with their own setup step, which
+/// goes on when the workspace run fails, so its failures don't hide theirs;
+/// not when it never started, since the setup they share failed.
+fn after_the_workspace_run(selected: Expr<Bool>) -> Expr<Bool> {
+    (!cancelled())
+        .and(NEXTEST.outcome().ne("skipped"))
+        .and(selected)
+}
+
+/// A run whose setup step (`setup`) succeeded; one that failed or was skipped
+/// leaves nothing to test.
+fn after_its_setup(setup: StepHandle<()>) -> Expr<Bool> {
+    (!cancelled()).and(setup.outcome().eq("success"))
 }
 
 /// Where nextest writes the `ci` profile's JUnit report, on the persistent
@@ -464,7 +523,7 @@ fn test_content_search() -> Step<Run> {
         .run(include_str!("scripts/run_tests.sh"))
         .add_env(("NEXTEST_RUN_OPENSEARCH_TESTS", "true"))
         .add_env(("SEARCH_TEST_OPENSEARCH_URL", steps::SEARCH_OPENSEARCH_URL))
-        .if_condition(runs_opensearch_tests())
+        .if_condition(after_its_setup(OPENSEARCH_SETUP))
 }
 
 /// The env the jobs that compile for `test` share, so their sccache keys stay
@@ -495,7 +554,7 @@ fn setup_execution_runtime() -> Step<gh_workflow::Use> {
     DenolandSetupDeno::new("Set up code execution runtime")
         .deno_version("2.9.6")
         .step()
-        .if_condition(tests_execution_runtime())
+        .if_condition(after_the_workspace_run(tests_execution_runtime()))
 }
 
 /// Exercise the real permission boundary, authenticated SDK execution, and
@@ -505,7 +564,7 @@ fn test_execution_runtime() -> Step<Run> {
     Step::new("Test Deno sandbox and authenticated SDK execution")
         .run(include_str!("scripts/run_tests.sh"))
         .add_env(("NEXTEST_RUN_DENO_TESTS", "true"))
-        .if_condition(tests_execution_runtime())
+        .if_condition(after_its_setup(DENO_SETUP))
 }
 
 // --- workflow-specific steps -------------------------------------------------
@@ -550,15 +609,23 @@ const FILTERS: &str = indoc::indoc! {r#"
                   - '.github/actions/setup-nix-dev-shell/**'
                   - '.github/actions/teardown-nix/**'
                   - '.github/actions/setup-sccache/**'
+                  - 'infra/stacks/internal-pki/**'
                   - '.github/services-config.json'
                   - .github/workflows/code_check_cloud_storage.yml
                 doppler_candidates:
+                  - 'infra/stacks/internal-pki/**'
                   - '.github/services-config.json'
+                  - '**/src/**/config.rs'
+                  - 'Cargo.lock'
                   - '**/src/config.rs'
                   - '**/src/doppler_config.rs'
                   - '**/Cargo.toml'
                   - 'tooling/xtask/crates/xtask_doppler_bins/**'
                   - .github/workflows/code_check_cloud_storage.yml
+                rpc_kms_interop:
+                  - 'crates/platform/http/macro_rpc/**'
+                  - 'infra/stacks/internal-pki/**'
+                  - 'tooling/xtask/crates/xtask_workflows/src/workflows/scripts/check_rpc_kms_interop.sh'
                 graphql_schema:
                   - 'static_assets/schema.graphql'
                   - 'tooling/xtask/crates/xtask_graphql_schema_compat/**'
@@ -571,7 +638,8 @@ const FILTERS: &str = indoc::indoc! {r#"
 /// PRs whose merge commit sits on another branch get their history deepened
 /// until it reaches the base branch. If no merge-base turns up, we leave the
 /// list empty, which makes downstream steps fall back to "everything": run all
-/// tests, validate no Doppler bins.
+/// tests, validate no Doppler bins. A pull request's run fetches the base
+/// branch, which needs `GH_TOKEN`.
 fn compute_changed_files() -> Step<Run> {
     Step::new("compute changed files")
         .run(include_str!("scripts/compute_changed_files.sh"))
@@ -601,13 +669,11 @@ fn compute_nextest_filter() -> Step<Run> {
         .shell("bash")
 }
 
-/// Build and run the Doppler config binaries affected by this PR. Namespace's
-/// remote sccache needs no AWS credentials; only the assertion that
-/// `RUSTC_WRAPPER` is wired stays.
+/// Validate internal RPC credentials and then run the affected service config
+/// binaries. Namespace's remote sccache needs no AWS credentials.
 fn validate_doppler_configs() -> Step<Run> {
     Step::new("validate Doppler configs")
         .run(include_str!("scripts/validate_doppler_configs.sh"))
-        .if_condition(DOPPLER_BINS.outputs.doppler_config_bins.read().ne(""))
         .add_env((
             "DOPPLER_CONFIG_BINS",
             DOPPLER_BINS.outputs.doppler_config_bins.read(),
@@ -625,6 +691,17 @@ fn cargo_fmt() -> Step<Run> {
 /// manifest's `[package.metadata.cargo-shear] ignored`.
 fn cargo_shear() -> Step<Run> {
     Step::new("unused dependencies").run("cargo shear --format github")
+}
+
+/// Offline internal RPC certificate ownership check: verifies that every active
+/// deployed binary referencing `InternalRpcCredentials` or transitively
+/// depending on an internal `*_rpc` crate is declared under `internal_rpc` in
+/// `.github/services-config.json`. Runs without `DOPPLER_TOKEN`, including on
+/// fork pull requests.
+fn check_rpc_ownership() -> Step<Run> {
+    Step::new("check internal RPC certificate ownership").run(
+        "cargo run --locked --manifest-path tooling/xtask/Cargo.toml -- doppler-bins --check-rpc-ownership",
+    )
 }
 
 /// `cargo clippy`, scoped to the same package set as nextest.

@@ -1,4 +1,6 @@
+import { connectFailureMessage } from '@core/connectors/connect-failure';
 import type { ConnectOutcome } from '@queries/connectors';
+import { appConnectorKey } from '@queries/connectors';
 import { createSignal, onCleanup } from 'solid-js';
 
 /**
@@ -41,10 +43,13 @@ export function createConnectorContinuation(deps: {
         return;
       }
       await deps.resume(app);
-    } catch {
+    } catch (error) {
       if (!disposed)
         deps.notify(
-          `Could not connect ${app.name} and continue. Please try again.`
+          connectFailureMessage(
+            { error, key: appConnectorKey(app.appSlug), name: app.name },
+            `Could not connect ${app.name} and continue. Please try again.`
+          )
         );
     } finally {
       setPending(false);

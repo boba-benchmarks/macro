@@ -35,6 +35,9 @@ impl InboxCatalogRepository for PgInboxCatalog {
                     calendar_disabled: inbox.calendar_disabled,
                     has_calendar_data: inbox.has_calendar_data,
                     mailbox_unavailable: inbox.mailbox_unavailable,
+                    removing: inbox.removing,
+                    promoted_shared: inbox.promoted_shared,
+                    delegated_to_others: inbox.delegated_to_others,
                 })
                 .collect(),
         )

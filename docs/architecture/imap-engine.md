@@ -322,9 +322,13 @@ before publishing that queue value. The existing contacts
 list-publication flag remains independent of IMAP enrollment and mailbox work.
 
 Passive enrollment suggestions recognize hosted custom domains through bounded,
-domain-only MX queries. This adapter has no HTTP/autoconfig client. Unknown,
-failed, over-limit or ambiguous primary MX answers retain the generic chooser;
-full address-bearing discovery remains an explicit setup action.
+domain-only MX queries. This adapter has no HTTP/autoconfig client. Known Gmail
+and Outlook domains steer to OAuth, known non-mailbox domains (Apple Private
+Relay, Proton Mail) return `none`, and any other enabled verified domain with a
+clean non-OAuth primary MX (or reserved test domain) offers `imap` so explicit
+setup can run full discovery without leaking the address passively. DNS errors,
+timeouts, busy slots, empty/Null MX, and ambiguous primary MX records fail
+closed to `none`.
 
 Admission reserves independent FIFO pools for user operations (16), live ingestion
 (4), older-mail import (2) and synchronization (default 2). Worker composition
@@ -628,7 +632,7 @@ that cannot be parsed remain transient. This includes key/alias configuration
 mistakes and rollback to a binary that does not understand a newer document.
 InvalidCiphertext qualifies as `credentials_unreadable` only if this process has
 recently decrypted this binding with the identical context and a known-good
-ciphertext still decrypts through the current alias to the same returned key ARN.
+ciphertext still decrypts through the current configured key.
 The cached proof contains ciphertext only, never plaintext, and is bounded to
 2048 accounts with a ten-minute lifetime.
 

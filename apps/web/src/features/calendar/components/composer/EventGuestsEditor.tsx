@@ -5,9 +5,11 @@ import XIcon from '@icon/system/regular/x.svg';
 import { PropertyEntitySelector } from '@property/editors/selectors/PropertyEntitySelector';
 import { Button } from '@ui';
 import { type Accessor, createMemo, For, type JSX, Show } from 'solid-js';
+import { BusyIndicator } from '../BusyIndicator';
 import {
   type EventEditorGuestOption,
   guestEmail,
+  initialGuestOptions,
   type SelectedEventEditorGuest,
 } from './event-form-model';
 
@@ -87,6 +89,14 @@ export function EventGuestPicker(props: {
   onClose: () => void;
   /** Fill a sized container, such as a sheet, rather than a popover's height. */
   fillHeight?: boolean;
+  /** The people pickers' phone sheet layout: a filled search over the list. */
+  sheet?: boolean;
+  /** Marks a listed person busy during the event. */
+  busy?: (id: string) => boolean;
+  /** Called for each listed person while their row is on screen. */
+  onRowShown?: (id: string) => void;
+  /** Override the search field placeholder (defaults to "Add guests..."). */
+  placeholder?: string;
 }) {
   const known = () => [...(props.excluded ?? []), ...props.selected];
   const users = createMemo((): IUser[] => {
@@ -99,21 +109,26 @@ export function EventGuestPicker(props: {
   const excludedIds = createMemo(
     (): ReadonlySet<string> => new Set((props.excluded ?? []).map(guestKey))
   );
+  const selectedIds = createMemo(() => new Set(props.selected.map(guestKey)));
   let picked: SelectedEventEditorGuest | undefined;
 
   return (
     <PropertyEntitySelector
+      presentation={props.sheet ? 'sheet' : undefined}
       config={{
         isMultiSelect: true,
-        placeholder: t('calendar.guestSearchPlaceholder'),
+        placeholder: props.placeholder ?? t('calendar.guestSearchPlaceholder'),
         emptyMessage: t('calendar.noGuestMatches'),
         specificEntityType: 'USER',
         additionalUsers: users,
         excludedIds,
         allowCustomEmail: true,
+        hideAutomatedAddresses: true,
+        // Every row shows the app's menu checkbox, as the filter menus do.
+        visibleCheckboxes: true,
         fillHeight: props.fillHeight,
       }}
-      selectedOptions={() => new Set(props.selected.map(guestKey))}
+      selectedOptions={selectedIds}
       onUserSelected={(user, custom) => {
         picked = custom
           ? recipientEntityMapper('custom')({
@@ -133,6 +148,29 @@ export function EventGuestPicker(props: {
         );
       }}
       onClose={props.onClose}
+      onPasteText={(text) => {
+        // A pasted list adds every address in it; a single one is a search.
+        if (!/[,;\s]/.test(text.trim())) return false;
+        const listed = new Set(known().map(guestKey));
+        const added = initialGuestOptions(text, props.options()).filter(
+          (guest) => !listed.has(guestKey(guest))
+        );
+        if (added.length === 0) return false;
+        props.onChange([...props.selected, ...added]);
+        return true;
+      }}
+      rowAccessory={
+        props.busy &&
+        ((entity) => {
+          props.onRowShown?.(entity.id);
+          return (
+            <BusyIndicator
+              busy={props.busy?.(entity.id) === true}
+              reserveSpace
+            />
+          );
+        })
+      }
     />
   );
 }
@@ -152,6 +190,8 @@ export function AddOnlyGuestsEditor(props: {
   addedControls?: (guest: SelectedEventEditorGuest) => JSX.Element;
   /** What the added people are, for assistive technology. */
   addedLabel?: string;
+  /** Override the search field placeholder. */
+  placeholder?: string;
 }) {
   return (
     <div class="flex min-h-0 flex-col">
@@ -161,6 +201,7 @@ export function AddOnlyGuestsEditor(props: {
         excluded={[...props.current, ...props.added]}
         onChange={(picked) => props.onAddedChange([...props.added, ...picked])}
         onClose={props.onClose}
+        placeholder={props.placeholder}
       />
       <div class="flex min-h-0 flex-col overflow-y-auto p-1.5">
         <Show when={props.added.length > 0}>

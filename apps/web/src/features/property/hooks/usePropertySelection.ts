@@ -1,12 +1,15 @@
+import type { EntityType } from '@service-properties/generated/schemas/entityType';
 import { type Accessor, createMemo, createSignal } from 'solid-js';
-import { SYSTEM_PROPERTY_IDS } from '../identifiers';
 import type { PropertyDefinitionDomain } from '../types';
+import { isPickableProperty } from '../utils/pickable-property';
+import { propertyDisplayName } from '../utils/system-labels';
 
 export function usePropertySelection(
   existingPropertyIds: () => string[],
   availableProperties: Accessor<PropertyDefinitionDomain[]>,
   searchQuery?: () => string,
-  includeProject: Accessor<boolean> = () => false
+  includeProject: Accessor<boolean> = () => false,
+  forEntityType?: Accessor<EntityType | undefined>
 ) {
   const [selectedPropertyIds, setSelectedPropertyIds] = createSignal<
     Set<string>
@@ -19,21 +22,17 @@ export function usePropertySelection(
   const filteredProperties = createMemo(() => {
     const query = searchQuery ? searchQuery().toLowerCase().trim() : '';
     const existingIds = existingPropertyIdsSet();
+    const targetEntityType = forEntityType?.();
 
     const filtered = availableProperties().filter(
       (property) =>
         property &&
         property.id &&
         !existingIds.has(property.id) &&
-        // Tag definitions are managed through the dedicated Tags UI, never the
-        // generic property pickers.
-        property.valueType !== 'TAG' &&
-        // Entity panels show Project separately; explicit draft catalogs can include it.
-        (property.id !== SYSTEM_PROPERTY_IDS.PROJECT || includeProject()) &&
-        // Start Date has its own pill beside Due Date and its own row.
-        property.id !== SYSTEM_PROPERTY_IDS.START_DATE &&
-        // Time logged is the sum of a task's time entries, never set by hand.
-        property.id !== SYSTEM_PROPERTY_IDS.TIME_LOGGED
+        isPickableProperty(property, {
+          includeProject: includeProject(),
+          forEntityType: targetEntityType,
+        })
     );
 
     // Then apply search filter
@@ -41,7 +40,10 @@ export function usePropertySelection(
 
     return filtered.filter((property) => {
       const name = property.displayName.toLowerCase();
-      if (name.includes(query)) {
+      if (
+        name.includes(query) ||
+        propertyDisplayName(property).toLowerCase().includes(query)
+      ) {
         return true;
       }
 

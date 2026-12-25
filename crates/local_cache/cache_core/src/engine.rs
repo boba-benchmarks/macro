@@ -4,14 +4,17 @@
 
 pub mod authority;
 mod calendar;
+mod hot_tier;
 mod hydration;
+mod optimistic_replay;
 mod pass_reads;
 mod people;
-mod retirement;
 mod staged_hydrate;
+mod staged_write;
 pub use hydration::HydrationScope;
 pub use pass_reads::{PassReadSet, PassReads};
 pub use staged_hydrate::StagedHydrate;
+pub use staged_write::StagedWrite;
 #[cfg(test)]
 mod test;
 
@@ -381,6 +384,8 @@ pub enum RollbackOptimisticWriteResult {
 
 /// Borrowed inputs for atomically beginning one optimistic mutation.
 pub struct BeginOptimisticWrite<'a> {
+    /// Authored task relationship assignment, without copied neighborhood state.
+    pub task_dependency_recipe: Option<&'a crate::task_dependency::TaskDependencyRecipe>,
     /// Opaque durable client correlation, never sent to the server.
     pub client_metadata: Option<&'a Json>,
     /// Local entities whose IDs must be resolved from the committed response.
@@ -478,9 +483,21 @@ enum IdentityState {
     Bound(String),
 }
 
-/// Default hot-tier capacity (records, not bytes — byte budgets are a
-/// hardening-phase refinement).
+/// Default hot-tier record count. The byte budget,
+/// [`DEFAULT_HOT_BYTES`], is what bounds it on accounts with large records.
 pub const DEFAULT_HOT_CAPACITY: usize = 10_000;
+
+use hot_tier::HotTier;
+pub use hot_tier::{DEFAULT_HOT_BYTES, record_weight};
+
+/// How much the hot tier holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotTierUsage {
+    /// Decoded records.
+    pub records: usize,
+    /// The heap bytes the tier estimates those records hold.
+    pub bytes: usize,
+}
 
 /// Bound on the uncertain calendar events one optimistic layer may declare.
 const MAX_UNCERTAIN_CALENDAR_EVENTS: usize = 256;
@@ -488,16 +505,6 @@ const MAX_UNCERTAIN_CALENDAR_EVENTS: usize = 256;
 // Parsed plans contain no cached user data. Bound dynamic document churn while
 // leaving room for the production operation catalog and fragment variants.
 const DOCUMENT_CACHE_CAPACITY: usize = 128;
-
-/// Application metadata derived from an authoritative normalized response.
-/// Returned records commit in the response's existing storage transaction.
-pub type ResponseRecords = fn(
-    &crate::meta::Schema,
-    &crate::document::Operation,
-    &serde_json::Map<String, Json>,
-    &Json,
-    &RecordUpdates,
-) -> Result<RecordUpdates, NormalizeError>;
 
 pub struct Engine<S: Storage> {
     schema: std::sync::Arc<crate::meta::Schema>,
@@ -508,13 +515,13 @@ pub struct Engine<S: Storage> {
     revision: CacheRevision,
     contact_fence: Uuid,
     people_context_fence: Uuid,
-    hot: LruCache<EntityKey<'static>, Record>,
+    hot: HotTier,
     docs: LruCache<String, Document>,
     deps: DepIndex,
     identity: IdentityState,
     /// Single-owner authority cache, invalidated alongside the identity witness.
     authority: std::sync::OnceLock<Option<authority::CacheAuthority>>,
-    response_records: Option<ResponseRecords>,
+    optimistic_replay: Option<crate::replay::OptimisticReplay>,
     /// Ordered optimistic mutation layers hydrated from durable storage.
     optimistic: Vec<OptimisticLayer>,
     optimistic_hydrated: bool,
@@ -539,6 +546,14 @@ impl<S: Storage> Engine<S> {
         Self::with_schema(storage, hot_capacity, crate::meta::bundled_schema())
     }
 
+    /// Seeds a replacement engine's initial revision strictly ahead of a
+    /// retired engine so monotonic revision observers never see revisions move
+    /// backward across a physical reset.
+    pub fn with_initial_revision(mut self, revision: CacheRevision) -> Self {
+        self.revision = revision;
+        self
+    }
+
     /// Creates an engine with immutable metadata supplied by its host.
     pub fn with_schema(
         storage: S,
@@ -554,12 +569,15 @@ impl<S: Storage> Engine<S> {
             revision: CacheRevision::ZERO,
             contact_fence: Uuid::now_v7(),
             people_context_fence: Uuid::now_v7(),
-            hot: LruCache::new(NonZeroUsize::new(hot_capacity).expect("capacity > 0")),
+            hot: HotTier::new(
+                NonZeroUsize::new(hot_capacity).expect("capacity > 0"),
+                DEFAULT_HOT_BYTES,
+            ),
             docs: LruCache::new(NonZeroUsize::new(DOCUMENT_CACHE_CAPACITY).unwrap()),
             deps: DepIndex::new(),
             identity: IdentityState::NotHydrated,
             authority: std::sync::OnceLock::new(),
-            response_records: None,
+            optimistic_replay: None,
             optimistic: Vec::new(),
             optimistic_hydrated: false,
             kept_reads: None,
@@ -568,10 +586,36 @@ impl<S: Storage> Engine<S> {
         }
     }
 
-    /// Compose host-owned metadata with each admitted response, without another write.
-    pub fn with_response_records(mut self, records: ResponseRecords) -> Self {
-        self.response_records = Some(records);
+    /// Register application-owned replay policy without coupling the engine to its schema.
+    pub fn with_optimistic_replay(mut self, replay: crate::replay::OptimisticReplay) -> Self {
+        self.optimistic_replay = Some(replay);
         self
+    }
+
+    /// Bounds the hot tier to about `bytes` of decoded records, in place of
+    /// [`DEFAULT_HOT_BYTES`].
+    pub fn with_hot_byte_budget(mut self, bytes: usize) -> Self {
+        self.hot.set_budget(bytes);
+        self
+    }
+
+    /// The records the hot tier holds, and the heap bytes it estimates they
+    /// hold.
+    pub fn hot_tier_usage(&self) -> HotTierUsage {
+        HotTierUsage {
+            records: self.hot.len(),
+            bytes: self.hot.bytes(),
+        }
+    }
+
+    /// Drops the decoded records the engine keeps in memory, for a host
+    /// under memory pressure or about to be suspended. Storage holds them
+    /// all; the next reads decode them again.
+    pub fn release_memory(&mut self) -> HotTierUsage {
+        let released = self.hot_tier_usage();
+        self.hot.clear();
+        self.kept_reads = None;
+        released
     }
 
     /// Returns the current effective-view revision of this engine generation.
@@ -797,11 +841,35 @@ impl<S: Storage> Engine<S> {
             for projection in &mut source.projection_mutations {
                 identity::remap_projection(projection, &identities);
             }
-            // A retired overlay adds no records. Its document is not
-            // normalized: it may select a field a later schema removed.
+            // Retired overlays contribute no copied records or task replay, and
+            // their documents can name fields the incoming schema removed.
+            let mut allow_missing_parents = false;
             let normalized = if crate::schema_change::is_retired(&source) {
                 RecordUpdates::new()
             } else {
+                if let (Some(hook), Some(recipe)) =
+                    (self.optimistic_replay, &source.task_dependency_recipe)
+                {
+                    // Keep the legacy optional envelope field while application policy
+                    // interprets its opaque serialized intent outside the engine.
+                    let recipe = serde_json::to_value(recipe).map_err(|error| {
+                        EngineError::InvalidOptimisticProjection(error.to_string())
+                    })?;
+                    let (data, missing_parents) = self
+                        .replay_optimistic(
+                            hook,
+                            &recipe,
+                            &source.mutation_data,
+                            &queued.mutation.request.query,
+                            queued.mutation.request.operation_name.as_deref(),
+                            &variables,
+                            &layers,
+                            staged,
+                        )
+                        .await?;
+                    source.mutation_data = data;
+                    allow_missing_parents = missing_parents;
+                }
                 let document = Self::document(&mut self.docs, &queued.mutation.request.query)?;
                 let operation =
                     document.operation(queued.mutation.request.operation_name.as_deref())?;
@@ -833,12 +901,13 @@ impl<S: Storage> Engine<S> {
             // Missing query fields after a format wipe are intentionally not
             // recreated from stale recipes during hydration. A newly submitted
             // tail remains strict so invalid caller patches cannot be persisted.
-            apply_link_patches(
+            optimistic_replay::apply_replayed_links(
                 &self.schema,
                 &mut effective,
                 &mut updates,
                 &patches,
                 strict_tail != Some(queued.id),
+                allow_missing_parents,
             )?;
             if updates
                 .keys()
@@ -1413,8 +1482,9 @@ impl<S: Storage> Engine<S> {
         };
         let bucket_set: BTreeSet<_> = buckets.iter().map(String::as_str).collect();
         let overlay = self.optimistic_search_overlay(request.profile).await?;
-        let query = SearchQuery::new(&request.query);
+        let query = SearchQuery::with_match(&request.query, request.token_match);
         let mut ranker = SearchRanker::new(request, &query);
+        let mut scanned_rows = 0;
         for bucket in &buckets {
             if !request.profile.buckets().contains(&bucket.as_str()) {
                 continue;
@@ -1443,11 +1513,13 @@ impl<S: Storage> Engine<S> {
                     )
                     .await
                     .map_err(EngineError::Storage)?;
+                scanned_rows += rows.len();
                 for document in rows {
                     visit(document.as_borrowed());
                 }
             } else {
-                self.storage
+                scanned_rows += self
+                    .storage
                     .visit_search_documents(request.profile, bucket, &query, visit)
                     .await
                     .map_err(EngineError::Storage)?;
@@ -1460,7 +1532,7 @@ impl<S: Storage> Engine<S> {
                 ranker.push(document.as_borrowed());
             }
         }
-        Ok(ranker.finish())
+        Ok(ranker.finish(scanned_rows))
     }
 
     async fn optimistic_search_overlay(
@@ -1615,7 +1687,6 @@ impl<S: Storage> Engine<S> {
     /// Normalizes a network response into the records it writes.
     fn network_records(
         schema: &crate::meta::Schema,
-        response_records: Option<ResponseRecords>,
         op: &crate::document::Operation,
         input: NetworkData<'_>,
         retain_pages: bool,
@@ -1628,34 +1699,17 @@ impl<S: Storage> Engine<S> {
         } = input;
         let mut normalized =
             normalize_with_dependencies(schema, op, variables, data, entity_resolvers)?;
-        Self::complete_network_records(
-            schema,
-            response_records,
-            op,
-            (variables, data),
-            &mut normalized.updates,
-            retain_pages,
-            allow_contacts,
-        )?;
+        Self::complete_network_records(&mut normalized.updates, retain_pages, allow_contacts)?;
         Ok(normalized)
     }
 
-    /// Turns a response's normalized records into those it writes: adds the
-    /// records the host derives from it, refuses an unfenced contact, and
-    /// drops hydration pages unless they are kept.
+    /// Turns a response's normalized records into those it writes: refuses an
+    /// unfenced contact, and drops hydration pages unless they are kept.
     fn complete_network_records(
-        schema: &crate::meta::Schema,
-        response_records: Option<ResponseRecords>,
-        op: &crate::document::Operation,
-        (variables, data): (&serde_json::Map<String, Json>, &Json),
         updates: &mut RecordUpdates,
         retain_pages: bool,
         allow_contacts: bool,
     ) -> Result<(), EngineError<S::Error>> {
-        if let Some(records) = response_records {
-            let extra = records(schema, op, variables, data, updates)?;
-            updates.extend(extra);
-        }
         if !allow_contacts
             && updates
                 .keys()
@@ -1682,9 +1736,8 @@ impl<S: Storage> Engine<S> {
         let NetworkWrite {
             query,
             operation_name,
-            variables,
-            data,
             identity,
+            ..
         } = input;
         self.hydrate_optimistic().await?;
         let normalized = match normalization {
@@ -1708,15 +1761,7 @@ impl<S: Storage> Engine<S> {
         // search on each event, whatever the event touched.
         let reports_search_changes = is_query || op.kind == OperationKind::Subscription;
         let mut normalized = normalized;
-        Self::complete_network_records(
-            &self.schema,
-            self.response_records,
-            op,
-            (variables, data),
-            &mut normalized.updates,
-            retain_pages,
-            allow_contacts,
-        )?;
+        Self::complete_network_records(&mut normalized.updates, retain_pages, allow_contacts)?;
         let mut updates = normalized.updates;
 
         if let Some(observed) = identity {
@@ -2233,14 +2278,19 @@ impl<S: Storage> Engine<S> {
         // Publish only after the atomic write succeeds. Otherwise a failed
         // write could poison the hot tier and make its retry look unchanged.
         // Records go in in update order, so the LRU ends as it did when every
-        // record was cloned into one list.
+        // record was cloned into one list. A changed record goes in, since
+        // the reads it invalidates come for it next; an unchanged one only if
+        // it was there, since reading it from storage to merge into says
+        // nothing about whether anything will read it.
         let mut to_persist = to_persist.into_iter();
         let mut unchanged = unchanged.into_iter();
         for persisted in persisted {
             let next = if persisted {
                 to_persist.next()
             } else {
-                unchanged.next().map(|(key, record, _)| (key, record))
+                unchanged
+                    .next()
+                    .and_then(|(key, record, was_hot)| was_hot.then_some((key, record)))
             };
             if let Some((key, record)) = next {
                 self.hot.put(key, record);
@@ -2373,6 +2423,7 @@ impl<S: Storage> Engine<S> {
         self.ensure_revision_can_advance()?;
         let mut live_projection_keys = live_query::projection_keys(&self.optimistic);
         let BeginOptimisticWrite {
+            task_dependency_recipe,
             client_metadata,
             uuid: _,
             query,
@@ -2448,6 +2499,7 @@ impl<S: Storage> Engine<S> {
             IdentityState::NotHydrated | IdentityState::Missing => None,
         };
         let source = OptimisticSource {
+            task_dependency_recipe: task_dependency_recipe.cloned(),
             client_metadata: client_metadata.cloned(),
             identity_bindings: identity_bindings.to_vec(),
             mutation_data: data.clone(),
@@ -3224,9 +3276,6 @@ impl<S: Storage> Engine<S> {
             }
         };
         let publish_snapshot = publish_snapshot && unwritable.is_none();
-        if publish_snapshot && let Some(records) = self.response_records {
-            updates.extend(records(&self.schema, op, variables, data, &updates)?);
-        }
         if updates
             .keys()
             .any(|key| key.typename() == Some("GraphqlContact"))
@@ -3925,6 +3974,23 @@ impl<S: PredicateIndexStorage> Engine<S> {
         Ok(self.revisioned(affected))
     }
 
+    /// [`Self::delete_keys_with_projection_changes`] for records the server
+    /// reported deleted (a cache deletion in a mutation or subscription), which
+    /// are also fenced from sync runs, as an invalidation is: a page read before
+    /// the deletion must not write them back.
+    pub async fn delete_reported_keys(
+        &mut self,
+        keys: &[EntityKey<'static>],
+        projections: Vec<ProjectionMutation>,
+    ) -> Result<Revisioned<BTreeSet<OpId>>, EngineError<S::Error>> {
+        let deleted = self
+            .delete_keys_with_projection_changes(keys, projections)
+            .await?;
+        self.sync_fence
+            .fence(without_metadata(keys).iter().cloned());
+        Ok(deleted)
+    }
+
     /// Reconcile server-page membership and local candidates at one engine revision.
     pub async fn reconcile_predicate_index(
         &mut self,
@@ -3970,7 +4036,7 @@ impl<S: PredicateIndexStorage> Engine<S> {
 /// `peek` (no recency mutation) — recency is refreshed once per read from
 /// the dep set.
 struct EngineSource<'a> {
-    hot: &'a LruCache<EntityKey<'static>, Record>,
+    hot: &'a HotTier,
     /// Durable records batch-fetched from storage during this read.
     fetched: &'a HashMap<EntityKey<'static>, Record>,
     /// Optimistically touched keys: durable base + layers, pre-merged.

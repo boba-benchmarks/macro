@@ -56,6 +56,7 @@ import {
 import { createSearchState } from '@app/features/next-soup/soup-view/create-search-state';
 import {
   featureSearchResults,
+  foldedChats,
   rankBestMatches,
   withFeaturedRowData,
 } from '@app/features/next-soup/soup-view/featured-search-results';
@@ -86,7 +87,6 @@ import {
   ENABLE_FEATURED_SEARCH_RESULTS,
   enableInboxNotifiedSort,
   enableSearchOperators,
-  enableSupportedSoupForeignEntities,
 } from '@core/constant/featureFlags';
 import { useUserId } from '@core/context/user';
 import { isTouchDevice } from '@core/mobile/isTouchDevice';
@@ -1116,9 +1116,6 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
     )
   );
 
-  const showSupportedForeignEntitiesFF = useFeatureFlag(
-    enableSupportedSoupForeignEntities
-  );
   // Create filter context for context-aware filter predicates
   const getFilterContext = (): FilterContext => ({
     userId: userId(),
@@ -1192,7 +1189,7 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
           !search.isSearching() &&
           !searchAwaitingInput() &&
           !operatorNamesPending(),
-        showSupportedForeignEntities: showSupportedForeignEntitiesFF().enabled,
+        showSupportedForeignEntities: true,
         onBeforeGraphqlRefresh: () => groupQueries.resetToInitialPage(),
         meta: {
           itemFilter: createSoupViewEntityFilter(filterSnapshot(view)),
@@ -1284,6 +1281,9 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
       listInput,
     ]);
   });
+  const serviceRowIds = createMemo(() =>
+    search.serviceSearchResults().map((entity) => entity.id)
+  );
   const searchPages = advanceEmptyPages({
     scope: searchPagesScope,
     enabled: () =>
@@ -1301,10 +1301,9 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
     // The server's own rows: a page client filters empty is not one the
     // service cut short.
     rows: () =>
-      (search.isSearching()
-        ? search.serviceSearchResults()
-        : (itemsQueryData()?.entities ?? [])
-      ).map((entity) => entity.id),
+      search.isSearching()
+        ? serviceRowIds()
+        : (itemsQueryData()?.entities ?? []).map((entity) => entity.id),
     hasNextPage: () => searchPagesLeft(),
     loadMore: () =>
       search.isSearching()
@@ -1330,11 +1329,15 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
 
   // While a new search reads on through pages that held none of its rows,
   // the last search's rows stay on screen, as they do while it loads.
-  const readsOnWithoutRows = () =>
-    readsOnEmptyPages() &&
-    search.isSearching() &&
-    searchPages.isFetching() &&
-    search.serviceSearchResults().length === 0;
+  // A memo: every page read flips `isFetching`, and without one the whole
+  // list is rebuilt on each flip while this stays false.
+  const readsOnWithoutRows = createMemo(
+    () =>
+      readsOnEmptyPages() &&
+      search.isSearching() &&
+      searchPages.isFetching() &&
+      search.serviceSearchResults().length === 0
+  );
   // The operators and the request of the search whose rows are on screen,
   // set below once a search's rows are current.
   const [foundWith, setFoundWith] = createSignal(untrack(searchParts));
@@ -1605,14 +1608,14 @@ export const createSoupViewState = (props: SoupViewContextProviderProps) => {
         moreChats: [],
         shownChats: chatsNarrowed() ? [] : ranked.moreChats,
       };
+    const moreChats = foldedChats(
+      entities,
+      ranked,
+      search.localChannelMatchIds()
+    );
     return {
-      ...featureSearchResults(
-        entities,
-        ranked.best,
-        ranked.moreChats,
-        ranked.others
-      ),
-      moreChats: ranked.moreChats,
+      ...featureSearchResults(entities, ranked.best, moreChats, ranked.others),
+      moreChats,
       shownChats: [],
     };
   });

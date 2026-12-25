@@ -13,13 +13,15 @@ use crate::engine::{
     AffectedOperationsResultWire, CalendarRangeResultWire, ClaimedMutationWire,
     CommitOptimisticWriteResultWire, DeferOptimisticWriteResultWire, EngineHandle,
     EnqueueOptimisticMutationResultWire, EntityFilterRequest, EntityFilterResult,
-    MutationUpsertKindWire, ReadResultWire, RecordSelectionResultWire,
-    RollbackOptimisticWriteResultWire, WriteRegistration, WriteRequest, WriteResultWire,
+    MutationUpsertKindWire, PhysicalResetOutcome, PhysicalResetRecovery, ReadResultWire,
+    RecordSelectionResultWire, RollbackOptimisticWriteResultWire, WriteRegistration, WriteRequest,
+    WriteResultWire, reset_telemetry_fields,
 };
 use crate::sync::SyncRunOutcome;
 use crate::{
-    CacheState, InitializedCache, emit_cache_changed, emit_cache_changed_with_hints,
-    emit_mutation_settled, emit_ops_affected, emit_sync_publication,
+    CacheState, InitializedCache, StorageResetRequiredEvent, emit_cache_changed,
+    emit_cache_changed_with_hints, emit_mutation_settled, emit_ops_affected,
+    emit_storage_reset_required, emit_sync_publication,
 };
 use cache_core::calendar::{CalendarCommit, CalendarRangeRequest};
 use cache_core::entity_resolver::EntityResolver;
@@ -37,7 +39,7 @@ use cache_core::{
 };
 use cache_turso::{SchemaAdoption, TursoFileDatabase, TursoStorage, TursoStorageError, Unrecorded};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, State};
 
@@ -165,14 +167,18 @@ pub async fn graphql_cache_init_with_schema<R: Runtime>(
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let (storage, adoption, report) = open_cache(&dir, &scope, &incoming)?;
             let events = app.clone();
-            let handle = EngineHandle::with_schema(storage, hot_capacity, adoption.schema)
-                .with_authority_listener(scope.clone(), move |authority| {
-                    crate::emit_cache_event(
-                        &events,
-                        "graphql-cache://authority-changed",
-                        authority,
-                    );
-                });
+            let recovery =
+                build_physical_reset_recovery(app.clone(), dir.clone(), scope.clone(), &state.sync);
+            let handle = EngineHandle::with_schema_and_recovery(
+                storage,
+                hot_capacity,
+                adoption.schema,
+                Some(recovery),
+            )
+            .with_authority_listener(scope.clone(), move |authority| {
+                let legacy_safe = authority.clone().without_visibility_revision();
+                crate::emit_cache_event(&events, "graphql-cache://authority-changed", &legacy_safe);
+            });
             *guard = Some(InitializedCache {
                 scope,
                 handle: handle.clone(),
@@ -182,6 +188,64 @@ pub async fn graphql_cache_init_with_schema<R: Runtime>(
     };
     handle.install_schema(&incoming).await?;
     Ok(report)
+}
+
+pub(crate) fn build_physical_reset_recovery<R: Runtime>(
+    app: AppHandle<R>,
+    dir: PathBuf,
+    scope: String,
+    sync: &crate::sync::SyncRuns,
+) -> PhysicalResetRecovery {
+    let recovery_dir = dir;
+    let recovery_scope = scope.clone();
+    let cancel_sync = sync.reset_canceller();
+    let reset_events = app;
+    PhysicalResetRecovery {
+        authority_scope: Some(scope),
+        reopen: Box::new(move |schema| {
+            cancel_sync();
+            let database = TursoFileDatabase::new(recovery_dir.join("cache.turso"))
+                .map_err(|e| e.to_string())?;
+            database.physical_reset().map_err(|e| e.to_string())?;
+            let (storage, adoption, _report) = open_cache(&recovery_dir, &recovery_scope, schema)?;
+            Ok((storage, adoption.schema))
+        }),
+        on_reset: Box::new(move |outcome: PhysicalResetOutcome| {
+            let (reset_reason, open_outcome) = reset_telemetry_fields(outcome.reason);
+            if outcome.recovered {
+                tracing::warn!(
+                    graphql_cache.epoch = outcome.epoch,
+                    graphql_cache.physical_reset_reason = ?outcome.reason,
+                    "graphql cache physically replaced latched storage and reopened"
+                );
+            } else {
+                tracing::error!(
+                    graphql_cache.epoch = outcome.epoch,
+                    graphql_cache.physical_reset_reason = ?outcome.reason,
+                    "graphql cache physical reset did not recover latched storage"
+                );
+            }
+            emit_storage_reset_required(
+                &reset_events,
+                StorageResetRequiredEvent {
+                    epoch: outcome.epoch,
+                    reset_reason,
+                    open_outcome,
+                },
+            );
+            if outcome.recovered {
+                emit_ops_affected(&reset_events, &outcome.affected_ops, None, None);
+                emit_cache_changed(&reset_events, &outcome.revision, true, None);
+                if let Some(authority) = outcome.authority {
+                    crate::emit_cache_event(
+                        &reset_events,
+                        "graphql-cache://authority-changed",
+                        authority.without_visibility_revision(),
+                    );
+                }
+            }
+        }),
+    }
 }
 
 /// What opening the cache did to its records, for the webview: it records
@@ -403,7 +467,7 @@ fn adopt_schema(
 pub async fn graphql_cache_current_revision(
     state: State<'_, CacheState>,
 ) -> Result<String, String> {
-    Ok(engine_handle(&state)?.current_revision().await.to_string())
+    Ok(engine_handle(&state)?.current_revision().await?.to_string())
 }
 
 /// Returns the durable cache generation, initializing it when absent.
@@ -425,12 +489,18 @@ pub async fn graphql_cache_current_storage_generation(
 pub async fn graphql_cache_current_authority(
     state: State<'_, CacheState>,
     identity: String,
+    include_visibility_revision: Option<bool>,
     traceparent: Option<String>,
     request_id: Option<String>,
 ) -> Result<cache_core::engine::authority::CacheAuthority, String> {
-    reading_handle(&state, request_id)?
+    let authority = reading_handle(&state, request_id)?
         .current_authority(&identity)
-        .await
+        .await?;
+    Ok(if include_visibility_revision == Some(true) {
+        authority
+    } else {
+        authority.without_visibility_revision()
+    })
 }
 
 /// Apply a fresh permission proof under the cache owner's mutation lock.
@@ -440,6 +510,10 @@ pub async fn graphql_cache_current_authority(
     fields(graphql_cache.ipc.command = "transition-authority", upstream.trace_id = traceparent.as_deref().and_then(|parent| parent.split('-').nth(1))),
     err
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri command fields preserve the existing flat IPC wire contract"
+)]
 #[tauri::command]
 pub async fn graphql_cache_transition_authority<R: Runtime>(
     app: AppHandle<R>,
@@ -447,10 +521,14 @@ pub async fn graphql_cache_transition_authority<R: Runtime>(
     identity: String,
     expected: uuid::Uuid,
     policy: String,
+    visibility_revision: Option<u64>,
+    include_visibility_revision: Option<bool>,
     traceparent: Option<String>,
 ) -> Result<crate::engine::AuthorityTransitionWire, String> {
-    let result = engine_handle(&state)?
-        .transition_authority(&identity, expected, policy)
+    let retain_revision =
+        include_visibility_revision == Some(true) || visibility_revision.is_some();
+    let mut result = engine_handle(&state)?
+        .transition_authority_with_revision(&identity, expected, policy, visibility_revision)
         .await?;
     if result.changed {
         emit_ops_affected(
@@ -465,6 +543,9 @@ pub async fn graphql_cache_transition_authority<R: Runtime>(
             false,
             Some(result.authority.generation.to_string()).as_deref(),
         );
+    }
+    if !retain_revision {
+        result.authority = result.authority.without_visibility_revision();
     }
     Ok(result)
 }
@@ -1019,6 +1100,7 @@ pub async fn graphql_cache_enqueue_optimistic_mutation<R: Runtime>(
     operation_name: Option<String>,
     variables: Option<Variables>,
     data: serde_json::Value,
+    task_dependency_recipe: Option<cache_core::task_dependency::TaskDependencyRecipe>,
     link_patches: Option<Vec<OptimisticLinkPatch>>,
     revalidations: Option<Vec<QueryRevalidation>>,
     identity_bindings: Option<Vec<cache_core::identity::IdentityBinding>>,
@@ -1047,6 +1129,7 @@ pub async fn graphql_cache_enqueue_optimistic_mutation<R: Runtime>(
             lease_expires_at_ms,
             client_metadata,
             uncertain_calendar_event_keys.unwrap_or_default(),
+            task_dependency_recipe,
         )
         .await?;
     emit_ops_affected(

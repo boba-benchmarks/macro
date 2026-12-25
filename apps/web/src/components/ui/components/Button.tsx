@@ -45,14 +45,14 @@ const buttonFrames = {
 };
 
 const buttonMutedTextStyles =
-  'not-data-disabled:hover:text-ink not-data-disabled:focus-visible:text-ink not-data-disabled:active:text-ink aria-pressed:text-ink popup-open:text-ink';
+  'not-data-disabled:hover:text-ink keyboard:not-data-disabled:focus-visible:text-ink not-data-disabled:active:text-ink aria-pressed:text-ink popup-open:text-ink';
 // Disclosure state stays semantic; only open popups receive active styling.
 const buttonPressedStyles =
   'not-data-disabled:active:bg-none aria-pressed:bg-none popup-open:bg-none not-data-disabled:active:shadow-none aria-pressed:shadow-none popup-open:shadow-none';
 
 /** Shared recipe for Button and headless controls that own their rendering. */
 const buttonStyles = createVariants(
-  'relative inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full border font-medium select-none transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 data-disabled:cursor-not-allowed data-disabled:opacity-45 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-edge-focus motion-reduce:transition-none forced-colors:focus-visible:outline-current touch:min-h-9 touch:min-w-9',
+  'relative inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full border font-medium select-none transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 data-disabled:cursor-not-allowed data-disabled:opacity-45 outline-none keyboard-focus:focus-visible:outline-2 keyboard-focus:focus-visible:outline-solid keyboard-focus:focus-visible:-outline-offset-2 keyboard-focus:focus-visible:outline-edge-focus motion-reduce:transition-none forced-colors:keyboard-focus:focus-visible:outline-current touch:min-h-9 touch:min-w-9',
   {
     variant: {
       primary: cn(
@@ -62,7 +62,7 @@ const buttonStyles = createVariants(
       ),
       value: cn(
         buttonFrames.value,
-        'px-2.5 not-touch:not-data-disabled:hover:bg-button-secondary-hover not-data-disabled:active:bg-button-secondary-hover keyboard:focus-visible:ring-2 keyboard:focus-visible:ring-edge-muted keyboard:popup-open:ring-[1.5px] keyboard:popup-open:ring-accent',
+        'px-2.5 not-touch:not-data-disabled:hover:bg-button-secondary-hover not-data-disabled:active:bg-button-secondary-hover keyboard-focus:focus-visible:ring-2 keyboard-focus:focus-visible:ring-edge-muted keyboard:popup-open:ring-[1.5px] keyboard:popup-open:ring-accent',
         buttonPressedStyles
       ),
       accent: cn(
@@ -117,10 +117,6 @@ const buttonStyles = createVariants(
       'icon-xs': iconControlSizes.xs,
       'icon-sm': iconControlSizes.sm,
       'icon-md': iconControlSizes.md,
-      sheet: 'min-h-11 touch:min-h-11 px-4 py-2 text-base',
-      'sheet-row': 'min-h-11 touch:min-h-11 px-0 py-2 text-base font-normal',
-      field: 'h-9 px-3 text-base font-normal',
-      select: 'h-8 min-w-0 justify-between rounded-lg px-3 text-sm font-normal',
       'icon-lg': iconControlSizes.lg,
       'icon-xl': iconControlSizes.xl,
     },
@@ -205,6 +201,7 @@ export type ButtonTooltipOptions = {
   content: JSX.Element;
   placement?: ComponentProps<typeof Tooltip.Root>['placement'];
   disabled?: boolean;
+  measureTarget?: ComponentProps<typeof Tooltip.Root>['measureTarget'];
   hotkey?: HotkeyToken | HotkeyToken[];
   shortcut?: string | string[];
 };
@@ -233,7 +230,7 @@ export type ButtonProps<T extends ValidComponent = 'button'> = PolymorphicProps<
 /**
  * Actions use Button; navigation uses anchors. Framed variants adapt to the device.
  * @do Use primary for solid neutral emphasis and accent for explicit theme-color emphasis.
- * @do Use value for quiet editable values, and sheet size for 44px sheet actions.
+ * @do Use value for quiet editable values; context owners supply sheet, field, and select geometry.
  * @do Set aria-label for icon-only actions and use an explicit icon-* size.
  * @do Use tooltip strings for content only, or options for hotkeys and placement.
  * @dont Use Button for links or size descendant icons through the control.
@@ -325,6 +322,7 @@ export function Button<T extends ValidComponent = 'button'>(
       <Tooltip.Root
         disabled={tooltip().disabled}
         placement={tooltip().placement}
+        measureTarget={tooltip().measureTarget}
       >
         <Control
           {...native}

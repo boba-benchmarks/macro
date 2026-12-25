@@ -16,6 +16,7 @@ the Soup-backed thread list, mail search, and `kind: "email"` saved views.
 
 ## Gotchas
 
+- `email-labels.tsx` writes to one inbox; rename is Gmail-only.
 - Write filters through `setFilters`/`clearFilters`, never by emptying facets.
   Never query while a selected view is loading or unavailable: that lists all
   mail under the view's name. Persist `beforeSavedView`, not the view's filters.
@@ -45,6 +46,5 @@ the Soup-backed thread list, mail search, and `kind: "email"` saved views.
 From `apps/web`:
 
 - `bun run test src/features/email-view src/features/saved-views`
-- `bunx playwright test --config src/features/email-view/browser-test/playwright.config.ts`
 
 Docs: `docs/agent-guide/email.md`, `docs/design/saved-views.md`.

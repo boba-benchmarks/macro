@@ -21,7 +21,8 @@ documented exceptions. Browse the components at `/app/component/ui`
 | An action in a mobile chrome row (sidebar toggle, filters, search, clear) | `Button variant="ghost" finish="island"` | `island`, a fill or a size on the Button's `class`, or a tab pill used as a button |
 | Text entry, search fields | `Input`, `InputGroup`, `SearchBar`, `settings-input` | A raw `<input>` with its own border, radius, or focus color |
 | Several short values picked from suggestions or typed (domains, people and companies) | `ChipCombobox`; message recipients use `RecipientSelector` | A comma-separated text `Input` |
-| Menu, popover, floating toolbar or editor panel | `Dropdown`, `Toolbar`, or `menu-surface` on the overlay root | A hand-built fill, border, and shadow, or `bg-menu-glass` |
+| An anchored panel of form controls (tabs, selects, switches) opened from a button | `Popover` (`Trigger`, `Content`, `Section`, `Title`); extend it when it lacks a part | Form controls in a `Dropdown`, or `@kobalte/core/popover` with a hand-built panel in new code |
+| Menu, floating toolbar, editor panel, or a popover that is not a form panel | `Dropdown`, `Toolbar`, or `menu-surface` on the overlay root | A hand-built fill, border, and shadow, or `bg-menu-glass` |
 | Dialog or modal card | `Dialog`, or `elevated-surface` for a custom dialog root | `bg-dialog`/`bg-surface` with its own radius and shadow |
 | A card on a page, in a message, or in a document (routines, template and document cards, agent session cards) | `Card variant="raised"`, the Discover cards' surface, composed of `Card.Header`, `Card.Body`, `Card.Footer`; its main action is `secondary`, the rest `ghost` | The default `outlined` Card, a `rounded-xl border bg-panel` frame, a border or fill of its own, or a `primary` button inside the card |
 | A card in an agent chat or dialog (agent tool cards, approvals) | `Card` (`variant="filled" depth={3}`) composed of `Card.Header` with an `Item`, `Card.Body`, `Card.Footer`; a block nested in any card is `Card variant="filled" offset={1}` | A hand-built frame, tiles or pills, or a `primary` button inside the card |
@@ -45,12 +46,17 @@ composed to the loaded layout, at the same height:
   in. A Root that mounts while another shown Root is mounted, or within
   100 ms of one unmounting, appears at once, so chained fallbacks never
   blink. Under reduced motion it is a static fill with no fade.
+- Each fill sweeps once when mounted, then rests at the base color while
+  loading continues.
 - Atoms (`Line`, `Text`, `Circle`, `Box`) are `aria-hidden` and must render
   inside a Root (a dev error otherwise). `Line` heights follow the type scale.
 - Presets (`Row`, `List`, `Pane`, `Table`, `Board`, `DocPage`, `EditorFrame`,
   `Media`, `Chip`, `Section`, `Breadcrumb`, `CalendarGrid`) open their own
   Root when given a `label`, or join an enclosing one. When none fits, compose
   atoms in a thin local `*-skeleton.tsx`; never add a fill or animation.
+- Share the loaded view's layout classes, sizing rules, or wrappers so the
+  content keeps its alignment across pane sizes. A few varied lines usually
+  convey a document or message body.
 - `<Suspense fallback={<Skeleton.X label="…" />}>` around the content that
   changes, never around chrome; `fallback={null}` only for invisible
   backstops. Nested boundaries must not re-skeleton an area already drawn.
@@ -118,6 +124,11 @@ mock; prefer not mocking `@ui`.
   submenu advances again, clamped at depth 4. An explicit `depth` overrides the
   offset; without any enclosing Layer, preserve the normal depth-2 menu fallback.
   The menu's glass and raised controls derive from the resulting surface.
+  A host whose depth varies by where it opens pins its own Layer, as the
+  calendar composer does (3). `LayerScope` sets the depth nested layers
+  inside measure from without the data-depth marker, recolouring nothing:
+  composers in a popover split or a dialog pass `EntityComposer.Root
+  depth={1}`, so every menu in them is depth 2.
 - Use shared `createMenuStack`/`MenuStack` for portaled submenus: inherit the
   parent's portal host outside its painted content and stack above its effective
   z-index, independently of surface depth; never patch z-order per caller.
@@ -221,7 +232,8 @@ mock; prefer not mocking `@ui`.
   `ToastContent` is the shared renderer for isolated gallery regions, not an
   alternative application service.
 - Setup prompts use an accent leading icon for their subject (`calendar` for
-  calendar access, `tray-arrow-down` for history import); setup actions and
+  calendar access, `desktop` for local runtime setup, `tray-arrow-down` for
+  history import); setup actions and
   Not now stay text-only. Recovery prompts use danger titles and subject icons:
   `envelope` for inbox-only reconnect and email access, `calendar` with
   “Reconnect email and calendar” for combined reconnect, `plug` for
@@ -246,6 +258,7 @@ mock; prefer not mocking `@ui`.
   toast. Toast "Link copied to clipboard" only for a keyboard shortcut or
   command-menu copy. Copy helpers report failures and resolve to whether they
   copied.
+  Set `CopyButton.copiedTooltip` when the tooltip must show temporary success text.
 - Top-level More-menu actions take one shared interface icon, the same glyph
   for the same action in header, context, and mobile menus, per the
   [canonical action icons](../src/components/icon/system/README.md#menu-action-icons);

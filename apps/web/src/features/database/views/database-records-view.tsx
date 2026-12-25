@@ -5,9 +5,11 @@ import { DeleteDialog } from '@ui/components/DeleteDialog';
 import { cn } from '@ui/utils/classname';
 import {
   type Accessor,
+  createComputed,
   createMemo,
   type JSX,
   Match,
+  on,
   onCleanup,
   Show,
   Switch,
@@ -38,6 +40,7 @@ import {
   type GridCellProps,
 } from '../components/grid-cell';
 import { RecordPanel } from '../components/record-panel';
+import { RowName } from '../components/row-name';
 import type { DatabaseRowsSource } from '../context/table-source';
 import { toCellTimeRange } from '../core/cell-date-range';
 import type {
@@ -61,7 +64,6 @@ import type { GridCellEditorOptions } from '../core/grid-cell-editor';
 import {
   canEditCell,
   type DatabaseRow,
-  rowTitle,
   rowValue,
   titleColumn,
 } from '../core/table';
@@ -116,6 +118,8 @@ export type DatabaseRecordsViewProps = {
   name: string;
   source: DatabaseRowsSource;
   canEdit: boolean;
+  /** Whether new records may be started here, when `canEdit`; they may unless false. */
+  canAddRows?: boolean;
   /** The view on screen: a stored one, or the table's own All records. */
   view: DatabaseViewState;
   /** Whether the view is stored, so changing it changes it for everyone. */
@@ -139,6 +143,12 @@ export type DatabaseRecordsViewProps = {
   onOpenDocumentMention?: (id: string) => void;
   /** Opens a Projects cell's project. */
   onOpenProjectMention?: (id: string) => void;
+  /** Opens a database row cell's row directly in its database. */
+  onOpenDatabaseRowMention?: (id: string) => void;
+  /** Copies a direct link to a saved record; omitted on hosts without row URLs. */
+  onCopyRecordLink?: (rowId: string) => void;
+  /** Opens sharing for the parent database from the record panel, when permitted. */
+  onShareRecord?: () => void;
   /** A Projects cell was written: projects open elsewhere read their rows again. */
   onProjectReferencesChanged?: () => void;
   /** Opens what a record's title mentions, such as a pipeline row's company, in place of editing it. */
@@ -182,7 +192,8 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
   const controller = createTableController(props.source, (mutation, result) =>
     records.recordSaved(mutation, result)
   );
-  const draftRows = createDraftRows(controller);
+  // Read once a value is typed, after the columns below are known.
+  const draftRows = createDraftRows(controller, () => requiredColumns());
   const columns = () => props.source.columns();
   const rows = controller.rows;
   const layoutKind = () => props.view.layout.kind;
@@ -204,6 +215,73 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
   }
   const editCell = (rowId: string, columnId: string) =>
     withTable((controls) => controls.editCell(rowId, columnId));
+  /**
+   * Leaves focus in a failed edit's cell as its notice closes, as an edit does.
+   * `leaving` is a row about to go, a discarded draft or a deleted record.
+   */
+  function focusEditedCell(
+    rowId?: string,
+    columnId?: string,
+    leaving?: string
+  ) {
+    if (layoutKind() !== 'table') return;
+    table?.focusCell(
+      rowId && columnId ? { rowId, columnId } : undefined,
+      leaving
+    );
+  }
+  const refreshNoticeShown = createMemo(
+    () =>
+      !!(
+        controller.refreshWarning() ||
+        (props.source.error() && controller.snapshot())
+      )
+  );
+  let refreshNotice: HTMLDivElement | undefined;
+  // Runs before the notice leaves the DOM, and never while the view is torn down.
+  createComputed(
+    on(
+      refreshNoticeShown,
+      (shown) => {
+        if (!shown && refreshNotice?.contains(document.activeElement))
+          focusEditedCell();
+      },
+      { defer: true }
+    )
+  );
+  function focusFailedEdit(retrying: boolean) {
+    const failure = controller.failure();
+    if (!failure) return;
+    match(failure.mutation)
+      .with({ kind: 'cell' }, ({ rowId, columnId }) =>
+        focusEditedCell(draftRows.gridRowId(rowId), columnId)
+      )
+      .with({ kind: 'clear' }, ({ rowIds, columnIds }) =>
+        focusEditedCell(
+          rowIds[0] && draftRows.gridRowId(rowIds[0]),
+          columnIds[0]
+        )
+      )
+      .with({ kind: 'create' }, ({ values }) =>
+        focusEditedCell(draftRows.retryTarget(failure), Object.keys(values)[0])
+      )
+      .with({ kind: 'delete' }, ({ rowId }) =>
+        focusEditedCell(
+          undefined,
+          undefined,
+          retrying ? draftRows.gridRowId(rowId) : undefined
+        )
+      )
+      .exhaustive();
+  }
+  /** Whether a grid row's cell has an edit queued or saving, a new record's first values included. */
+  function cellPending(rowId: string, columnId: string) {
+    if (draftRows.cellPending(rowId, columnId)) return true;
+    const savedRowId = draftRows.savedRowId(rowId);
+    return (
+      savedRowId !== undefined && controller.cellPending(savedRowId, columnId)
+    );
+  }
   function focusColumn(columnId: string) {
     if (!props.canEdit || layoutKind() !== 'table') return false;
     withTable((controls) => controls.renameColumn(columnId));
@@ -237,6 +315,18 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
     },
   });
   const visibleColumns = columnLayout.visibleColumns;
+  // Columns a new record needs before it is created; the host fills the ones with a default.
+  const requiredColumns = createMemo(() =>
+    visibleColumns()
+      .filter(
+        (column) =>
+          canEditCell(column) &&
+          column.nullable === false &&
+          column.defaultValue === undefined
+      )
+      .map((column) => column.id)
+  );
+  const canAddRows = () => props.canEdit && props.canAddRows !== false;
   const filtered = () => filterConditionCount(props.view.query.filter) > 0;
   const records = createRecordActions({
     controller,
@@ -246,6 +336,7 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
     visibleColumns,
     layout: layoutKind,
     canEdit: () => props.canEdit,
+    canAdd: canAddRows,
     constrained: filtered,
     editCell,
   });
@@ -257,7 +348,7 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
   }
   const gridRows = createHeldGridRows({
     rows: () =>
-      props.canEdit && visibleColumns().some(canEditCell)
+      canAddRows() && visibleColumns().some(canEditCell)
         ? draftRows.project(rows())
         : rows(),
     knownRows: controller.knownRows,
@@ -369,6 +460,7 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
       resolveCellMentionOpener(column(), isTitle(), {
         document: props.onOpenDocumentMention,
         project: props.onOpenProjectMention,
+        databaseRow: props.onOpenDatabaseRowMention,
         title: props.onOpenTitleMention,
       });
     const relationCell = () => {
@@ -386,7 +478,11 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
             {...options}
             column={column()}
             rowCells={row().cells}
-            emptyLabel={options?.emptyLabel ?? ''}
+            emptyLabel={
+              draftRows.needs(row().rowId, column().id)
+                ? 'Required'
+                : (options?.emptyLabel ?? '')
+            }
             value={rowValue(row(), column().id)}
             canEdit={props.canEdit}
             renderTextEditor={props.renderTextEditor}
@@ -482,21 +578,28 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
               }
               actionLabel={outcomeUnknown() ? 'Refresh' : 'Retry'}
               pending={controller.pending()}
-              onAction={() => fireAndForget(records.retry(), 'database')}
+              onAction={() => {
+                if (!outcomeUnknown()) focusFailedEdit(true);
+                fireAndForget(records.retry(), 'database');
+              }}
               onDiscard={
-                uncertainDraft() ? records.dismissSaveFailure : undefined
+                uncertainDraft()
+                  ? () => {
+                      focusEditedCell(undefined, undefined, uncertainDraft());
+                      records.dismissSaveFailure();
+                    }
+                  : undefined
               }
-              onDismiss={controller.dismissFailure}
+              onDismiss={() => {
+                focusFailedEdit(false);
+                controller.dismissFailure();
+              }}
             />
           )}
         </Show>
-        <Show
-          when={
-            controller.refreshWarning() ||
-            (props.source.error() && controller.snapshot())
-          }
-        >
+        <Show when={refreshNoticeShown()}>
           <RefreshNotice
+            ref={(element) => (refreshNotice = element)}
             onRefresh={() => fireAndForget(controller.refresh(), 'database')}
           />
         </Show>
@@ -514,11 +617,21 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
                     : 'Record saved outside this view'
               }
               message={
-                records.hiddenSavedRecord()?.noEditableColumns
-                  ? 'This view has no editable columns. Open the record to see its details.'
-                  : records.hiddenSavedRecord()?.unloaded
-                    ? 'Open the record to view or edit it.'
-                    : `“${rowTitle(row(), columns())}” doesn’t match your filters.`
+                records.hiddenSavedRecord()?.noEditableColumns ? (
+                  'This view has no editable columns. Open the record to see its details.'
+                ) : records.hiddenSavedRecord()?.unloaded ? (
+                  'Open the record to view or edit it.'
+                ) : (
+                  <>
+                    “
+                    <RowName
+                      row={row()}
+                      column={titleColumn(columns())}
+                      renderMentionValue={props.renderMentionValue}
+                    />
+                    ” doesn’t match your filters.
+                  </>
+                )
               }
               onOpen={() => openRecord(row().rowId)}
               onDismiss={records.dismissHiddenRecord}
@@ -537,17 +650,20 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
                 draftRows.isUncertain(failure().id) ? 'Refresh' : 'Retry'
               }
               pending={controller.pending()}
-              onAction={() =>
-                fireAndForget(
-                  draftRows.isUncertain(failure().id)
-                    ? controller.refresh()
-                    : records.retry(),
-                  'database'
-                )
-              }
+              onAction={() => {
+                if (draftRows.isUncertain(failure().id)) {
+                  fireAndForget(controller.refresh(), 'database');
+                  return;
+                }
+                focusEditedCell(failure().id, Object.keys(failure().cells)[0]);
+                fireAndForget(records.retry(), 'database');
+              }}
               onDiscard={
                 draftRows.isUncertain(failure().id)
-                  ? () => draftRows.discardUncertain(failure().id)
+                  ? () => {
+                      focusEditedCell(undefined, undefined, failure().id);
+                      draftRows.discardUncertain(failure().id);
+                    }
                   : undefined
               }
             />
@@ -587,8 +703,8 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
               createPending={controller.createPending}
               createComplete={controller.createComplete}
               onOpen={openRecord}
-              onCreate={records.createRow}
-              onCompose={props.onComposeRecord}
+              onCreate={canAddRows() ? records.createRow : undefined}
+              onCompose={canAddRows() ? props.onComposeRecord : undefined}
               controlsRef={(controls) => {
                 boardControls = controls;
               }}
@@ -607,16 +723,17 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
               }
               rowPending={controller.rowPending}
               onOpen={openRecord}
-              onCreate={records.createRow}
+              onCreate={canAddRows() ? records.createRow : undefined}
               onWrite={writeRowCell}
-              onCompose={props.onComposeRecord}
-              onDuplicate={records.duplicateRow}
+              onCompose={canAddRows() ? props.onComposeRecord : undefined}
+              onDuplicate={canAddRows() ? records.duplicateRow : undefined}
               onRequestDelete={records.requestDelete}
               renderMentionValue={props.renderMentionValue}
             />
           </Match>
           <Match when={layoutKind() === 'table'}>
             <DatabaseTableView
+              cellPending={cellPending}
               hasMoreRows={props.source.pagination?.hasMore()}
               onLoadMore={() => {
                 if (props.source.pagination?.hasMore())
@@ -685,23 +802,37 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
               onResizeColumn={
                 props.onViewChange ? columnLayout.resizeColumn : undefined
               }
+              wraps={columnLayout.wraps()}
+              onWrapColumn={
+                (!props.stored || props.canEdit) && props.onViewChange
+                  ? columnLayout.wrapColumn
+                  : undefined
+              }
               canEdit={props.canEdit}
               pending={controller.pending()}
               addColumn={addColumn()}
               renderCell={renderCell}
-              renderCellPreview={(row, column) => (
+              renderCellPreview={(row, column, wrap) => (
                 <GridCellPreview
                   column={column()}
+                  wrap={wrap()}
                   value={rowValue(row(), column().id)}
                   rowCells={row().cells}
                   canEdit={props.canEdit}
+                  renderMentionValue={props.renderMentionValue}
                 />
               )}
               controlsRef={tableReady}
               titleColumnId={titleColumn(columns())?.id}
-              getRowTitle={(row) => rowTitle(row, columns())}
+              renderRowName={(row) => (
+                <RowName
+                  row={row()}
+                  column={titleColumn(columns())}
+                  renderMentionValue={props.renderMentionValue}
+                />
+              )}
               onOpen={openRecord}
-              onDuplicate={records.duplicateRow}
+              onDuplicate={canAddRows() ? records.duplicateRow : undefined}
               onRequestDelete={records.requestDelete}
               relationTables={props.relationTables}
               columnCasts={props.columnCasts}
@@ -751,31 +882,44 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
           </Match>
         </Switch>
         <Show when={records.selected()}>
-          {(row) => (
-            <RecordPanel
-              row={row()}
-              tableName={props.name}
-              columns={columns()}
-              canEdit={props.canEdit}
-              pending={controller.pending()}
-              outsideViewReason={
-                records.selectedPosition() < 0 &&
-                filtered() &&
-                !props.source.pagination?.hasMore()
-                  ? `This record doesn’t match your filters. You can ${props.canEdit ? 'keep editing' : 'view'} it here.`
-                  : undefined
-              }
-              saveError={recordSaveError(row().rowId)}
-              onRetry={() => fireAndForget(records.retry(), 'database')}
-              position={records.selectedPosition()}
-              total={rows().length}
-              renderCell={renderCell}
-              onClose={records.closeRecord}
-              onNavigate={records.navigate}
-              returnFocus={records.returnFocus()}
-              onRequestDelete={() => records.requestDelete(row().rowId)}
-            />
-          )}
+          {(row) => {
+            const savedRowId = () => draftRows.savedRowId(row().rowId);
+            return (
+              <RecordPanel
+                row={row()}
+                tableName={props.name}
+                columns={columns()}
+                canEdit={props.canEdit}
+                pending={controller.pending()}
+                outsideViewReason={
+                  records.selectedPosition() < 0 &&
+                  filtered() &&
+                  !props.source.pagination?.hasMore()
+                    ? `This record doesn’t match your filters. You can ${props.canEdit ? 'keep editing' : 'view'} it here.`
+                    : undefined
+                }
+                saveError={recordSaveError(row().rowId)}
+                onRetry={() => fireAndForget(records.retry(), 'database')}
+                position={records.selectedPosition()}
+                total={rows().length}
+                renderCell={renderCell}
+                renderMentionValue={props.renderMentionValue}
+                onClose={records.closeRecord}
+                onNavigate={records.navigate}
+                returnFocus={records.returnFocus()}
+                onRequestDelete={() => records.requestDelete(row().rowId)}
+                onCopyLink={
+                  props.onCopyRecordLink && savedRowId()
+                    ? () => {
+                        const id = savedRowId();
+                        if (id) props.onCopyRecordLink?.(id);
+                      }
+                    : undefined
+                }
+                onShare={props.onShareRecord}
+              />
+            );
+          }}
         </Show>
         <DeleteDialog
           open={!!records.deleteTarget()}
@@ -797,9 +941,19 @@ export function DatabaseRecordsView(props: DatabaseRecordsViewProps) {
           }}
           body={
             <>
-              <p class="break-words">
-                “{records.deleteTarget()?.name}” will be deleted.
-              </p>
+              <Show when={records.deleteTarget()}>
+                {(target) => (
+                  <p class="break-words">
+                    “
+                    <RowName
+                      row={target().row}
+                      column={titleColumn(columns())}
+                      renderMentionValue={props.renderMentionValue}
+                    />
+                    ” will be deleted.
+                  </p>
+                )}
+              </Show>
               <Show when={records.deletionError()}>
                 <p role="alert" class="mt-2 text-failure-ink">
                   {records.deletionError()}

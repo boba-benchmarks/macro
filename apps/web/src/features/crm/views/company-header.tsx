@@ -1,20 +1,20 @@
+import { t } from '@app/lib/i18n';
 import { EntityIcon } from '@core/component/EntityIcon';
 import { InlineTitleEditor } from '@core/component/InlineTitleEditor';
-import type { DateValue } from '@core/util/date';
-import {
-  type CrmCompanyEntity,
-  formatDateAndTime,
-  formatRelativeTimestamp,
-} from '@entity';
-import ClockIcon from '@icon/system/regular/clock.svg';
+import type { CrmCompanyEntity } from '@entity';
 import { createResizeObserver } from '@solid-primitives/resize-observer';
-import { Tooltip } from '@ui';
+import { Button, Dropdown } from '@ui';
 import { Skeleton } from '@ui/components/Skeleton';
-import { createEffect, createSignal, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { AddToPipeline } from '../add-to-pipeline';
+import { RecordLastInteracted } from '../components/record-last-interacted';
+import { useCrmContext } from '../context/crm-context';
 import { CompanyDomainField } from './company-domain-field';
 import { CompanyVisibilityButton } from './company-visibility-button';
 import { CompanyHeadingActions } from './record-actions';
+import { RecordDeleteButton } from './record-deletion';
+import { RecordPrivacyControl } from './record-privacy-menu';
+import { RecordVisibilityBadge } from './record-visibility-badge';
 import { useSetCompanyNameMutation } from './use-crm';
 
 function Description(props: { text: string }) {
@@ -75,30 +75,81 @@ function TitleEditor(props: { company: CrmCompanyEntity }) {
   );
 }
 
-/** When the team last emailed with the company, from synced workspace mail. */
-function LastInteracted(props: { at: DateValue }) {
+function CompanyLogoEditor(props: { company: CrmCompanyEntity }) {
+  const context = useCrmContext();
+  const mutation = context.changeCompanyLogo();
+  let alive = true;
+  onCleanup(() => {
+    alive = false;
+  });
+  const save = (file: File | null) => {
+    if (mutation.isPending) return;
+    mutation
+      .mutateAsync({ companyId: props.company.id, file })
+      .catch(() => context.feedback.failure(t('crmRecord.logoFailed')));
+  };
   return (
-    <Tooltip label={formatDateAndTime(props.at)}>
-      <span class="inline-flex items-center gap-1 self-start text-xs text-ink-muted">
-        <ClockIcon class="size-3" />
-        Last interacted {formatRelativeTimestamp(props.at)}
-      </span>
-    </Tooltip>
+    <Dropdown>
+      <Dropdown.Trigger
+        as={Button}
+        variant="ghost"
+        size="icon-md"
+        aria-label={t('crmRecord.changeLogo')}
+        tooltip={t('crmRecord.changeLogo')}
+        disabled={mutation.isPending}
+      >
+        <EntityIcon
+          targetType="crm_company"
+          iconUrl={props.company.iconUrl}
+          customLogoFileId={props.company.customLogoFileId}
+          size="fill"
+        />
+      </Dropdown.Trigger>
+      <Dropdown.Content class="min-w-56 max-w-[calc(100vw-2rem)]">
+        <Dropdown.Item
+          onSelect={() => {
+            const id = props.company.id;
+            context.chooseCompanyLogo((file) => {
+              if (alive && props.company.id === id) save(file);
+            });
+          }}
+        >
+          {props.company.customLogoFileId
+            ? t('crmRecord.replaceLogo')
+            : t('crmRecord.uploadLogo')}
+        </Dropdown.Item>
+        <Show when={props.company.customLogoFileId}>
+          <Dropdown.Item onSelect={() => save(null)}>
+            {t('crmRecord.resetLogo')}
+          </Dropdown.Item>
+        </Show>
+      </Dropdown.Content>
+    </Dropdown>
   );
 }
 
 /**
- * Company overview header laid out like a project: the name; its domains
- * beside Email, Task and Add to pipeline; its pre-generated description; then when the
- * team last heard from it. Rows sit an even 16px apart.
+ * Company overview header laid out like a project: the name, with Restore
+ * once archived; its domains beside Email, Task, Add to pipeline and Archive,
+ * which wrap together and take their own line on phones; its pre-generated
+ * description; then when the team last heard from it. Rows sit an even 16px
+ * apart.
  */
 export function CompanyHeader(props: { company?: CrmCompanyEntity }) {
+  const context = useCrmContext();
   return (
     <div class="flex flex-col gap-4">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <div class="size-8 shrink-0">
-          <EntityIcon targetType="crm_company" size="fill" />
-        </div>
+        <Show
+          when={props.company}
+          fallback={
+            <div class="size-8 shrink-0">
+              <EntityIcon targetType="crm_company" size="fill" />
+            </div>
+          }
+        >
+          {(company) => <CompanyLogoEditor company={company()} />}
+        </Show>
         <h1 class="min-w-0 max-w-full mobile:flex-1 text-2xl font-semibold">
           <Show
             when={props.company}
@@ -111,6 +162,14 @@ export function CompanyHeader(props: { company?: CrmCompanyEntity }) {
             {(company) => <TitleEditor company={company()} />}
           </Show>
         </h1>
+        <Show when={props.company}>
+          {(company) => (
+            <RecordVisibilityBadge
+              private={!!company().private}
+              archived={company().hidden}
+            />
+          )}
+        </Show>
         <Show when={props.company}>
           {(company) => (
             <CompanyVisibilityButton identity companyId={company().id} />
@@ -137,17 +196,44 @@ export function CompanyHeader(props: { company?: CrmCompanyEntity }) {
                 <CompanyDomainField company={company()} surface="header" />
               )}
             </Show>
-            <CompanyHeadingActions company={company()} />
-            <AddToPipeline
-              record={{
-                type: 'company',
-                id: company().id,
-                name: company().name,
-                detail: company().domains[0]?.domain ?? '',
-              }}
-            />
+            <div class="flex shrink-0 items-center gap-2 mobile:w-full">
+              <CompanyHeadingActions company={company()} />
+              <AddToPipeline
+                record={{
+                  type: 'company',
+                  id: company().id,
+                  name: company().name,
+                  detail: company().domains[0]?.domain ?? '',
+                }}
+              />
+              <RecordPrivacyControl
+                kind="company"
+                id={company().id}
+                private={!!company().private}
+              />
+              <CompanyVisibilityButton companyId={company().id} />
+              <RecordDeleteButton
+                record={{
+                  type: 'company',
+                  id: company().id,
+                  name: company().name,
+                }}
+              />
+            </div>
           </div>
         )}
+      </Show>
+      <Show
+        when={props.company?.emailBlocked || props.company?.emailSync === false}
+      >
+        <Button
+          variant="link"
+          size="sm"
+          class="self-start"
+          onClick={() => context.openBlockedDomains()}
+        >
+          {t('crmRecord.emailBlocked')}
+        </Button>
       </Show>
       <Show when={props.company?.description}>
         {(description) => <Description text={description()} />}
@@ -155,7 +241,7 @@ export function CompanyHeader(props: { company?: CrmCompanyEntity }) {
       {/* `updatedAt` carries `crm_companies.last_interaction`, which the
           backend keeps fresh from synced workspace emails. */}
       <Show when={props.company?.updatedAt}>
-        {(lastInteraction) => <LastInteracted at={lastInteraction()} />}
+        {(lastInteraction) => <RecordLastInteracted at={lastInteraction()} />}
       </Show>
     </div>
   );

@@ -58,6 +58,10 @@
         ]
         ++ pkgs.lib.optionals isDarwin [
           libiconv
+        ]
+        # code_execution_sandbox compiles its seccomp filter with libseccomp.
+        ++ pkgs.lib.optionals isLinux [
+          libseccomp
         ];
 
       # Do not add glibc.dev directly to buildInputs/libraries on Linux. The
@@ -90,6 +94,16 @@
       # the Rust source hash.
       routineCatalogFilter =
         path: _type: builtins.match ".*/crates/ai/routines/routine_program/src/catalog/[^/]*\\.ts$" (toString path) != null;
+      # `services/code_execution_service` embeds its startup self-test's escape
+      # probe with `include_str!`. Only that directory, for the same reason.
+      selfTestProbeFilter =
+        path: _type:
+        builtins.match ".*/services/code_execution_service/src/self_test/[^/]*\\.ts$" (toString path) != null;
+      # `crates/documents/artifacts/core` embeds its versioned static page scripts
+      # with `include_str!`. Only that assets dir: matching every `.js` would pull
+      # the web app into the Rust source hash.
+      artifactsAssetsFilter =
+        path: _type: builtins.match ".*/crates/documents/artifacts/core/src/assets/[^/]*\\.js$" (toString path) != null;
       # Rust templates (askama, minijinja) include their stylesheets, such as
       # `services/mcp_auth_proxy_service/templates/broker_page.css`. Only `templates/`
       # stylesheets under Rust crates and services: matching every `.css` would
@@ -119,6 +133,8 @@
         || (pdfiumFilter path type)
         || (assetFilter path type)
         || (routineCatalogFilter path type)
+        || (selfTestProbeFilter path type)
+        || (artifactsAssetsFilter path type)
         || (templateCssFilter path type)
         || (binFilter path type)
         || (starterAgentFilter path type)
@@ -316,6 +332,7 @@
               "packages/code-mode-sdk"
               "packages/sdk"
               "packages/sdk-docs"
+              "packages/sdk-mcp"
             ]
           );
       };
@@ -556,6 +573,15 @@
           binaries = [ "calendar_service" ];
         }
         {
+          serviceName = "code-execution-service";
+          packageName = "code_execution_service";
+          binaries = [
+            "code_execution_service"
+            "code_sandbox_init"
+            "code_sandbox_spawner"
+          ];
+        }
+        {
           serviceName = "connection-gateway";
           packageName = "connection_gateway";
           binaries = [ "connection_gateway_service" ];
@@ -592,6 +618,11 @@
           serviceName = "email-focus-worker";
           packageName = "email_focus_worker";
           binaries = [ "email_focus_worker" ];
+        }
+        {
+          serviceName = "event-stream-service";
+          packageName = "event_stream_service";
+          binaries = [ "event_stream_service" ];
         }
         {
           serviceName = "image-proxy-service";
@@ -727,7 +758,7 @@
       guestBinaryDefinitions = [
         {
           pname = "macrod";
-          packageName = "macrod";
+          packageName = "macrod_cli";
         }
         {
           pname = "harnessd";
@@ -894,10 +925,12 @@
       localStackDeployServiceNames = [
         "agent-harness-service"
         "calendar-service"
+        "code-execution-service"
         "connection-gateway"
         "contacts-service"
         "document-storage-service"
         "email-service"
+        "event-stream-service"
         "image-proxy-service"
         "notification-service"
         "static-file-service"
@@ -1276,13 +1309,51 @@
         )
       );
 
+      qualifier = pkgs.callPackage ./_qualifier.nix { };
+
+      # mj wraps the heavy command of every heavy `just` recipe and records
+      # its time and resource use (tooling/mj/AGENTS.md). It has its own
+      # lockfile, so the dev shell builds it without the root workspace. It
+      # shares the local telemetry settings crate, so the source is both.
+      mjArgs = {
+        # The root Cargo.toml only supplies local_telemetry_config's
+        # `workspace = true` versions; mj has its own workspace and lockfile.
+        src = pkgs.lib.fileset.toSource {
+          root = ../.;
+          fileset = pkgs.lib.fileset.unions [
+            ../Cargo.toml
+            (craneLib.fileset.commonCargoSources ../tooling/mj)
+            (craneLib.fileset.commonCargoSources ../tooling/local_telemetry_config)
+          ];
+        };
+        cargoToml = ../tooling/mj/Cargo.toml;
+        cargoLock = ../tooling/mj/Cargo.lock;
+        postUnpack = ''
+          cd $sourceRoot/tooling/mj
+          sourceRoot="."
+        '';
+        strictDeps = true;
+      };
+      mjCargoArtifacts = craneLib.buildDepsOnly mjArgs;
+      mj = craneLib.buildPackage (
+        mjArgs
+        // {
+          cargoArtifacts = mjCargoArtifacts;
+          # The tests run as `checks.mj`, so a test cannot block the dev shell.
+          doCheck = false;
+          meta.mainProgram = "mj";
+        }
+      );
+
       shellTools =
         with pkgs;
         [
           kache
+          mj
           daytona
           goalert-mcp
           goalert-mcp-macro
+          qualifier
           nsc
           parallel
           docker-compose
@@ -1336,6 +1407,7 @@
           just
           just-lsp
           taplo
+          buf
           bun
           brotli
           pnpm
@@ -1370,6 +1442,7 @@
     {
       checks = {
         code-mode-assets = codeModeAssets;
+        mj = craneLib.cargoTest (mjArgs // { cargoArtifacts = mjCargoArtifacts; });
         # Deploy builds compile [patch.crates-io] crates from the pruned
         # source, and deps-only builds from their dummy source, so their real
         # code (not mkDummySrc's stubs) must be in both. Each vendored crate
@@ -1524,6 +1597,7 @@
           nextestArchive
           goalert-mcp
           goalert-mcp-macro
+          mj
           ;
         default = cargoArtifacts;
         code-mode-assets = codeModeAssets;

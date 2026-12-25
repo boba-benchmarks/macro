@@ -34,10 +34,7 @@ fn every_name_is_registered_once_under_its_family() {
 
 #[test]
 fn an_account_manager_sees_no_webhook_lifecycle() {
-    let visible = visible_to(
-        &principal(PrincipalKind::AccountManager { user: user() }),
-        true,
-    );
+    let visible = visible_to(&principal(PrincipalKind::AccountManager { user: user() }));
 
     assert!(
         visible
@@ -55,7 +52,7 @@ fn a_bot_its_user_does_not_own_sees_no_purely_personal_events() {
         owned_by_user: false,
     });
 
-    let visible = visible_to(&bot, true);
+    let visible = visible_to(&bot);
 
     assert!(visible.iter().all(|entry| entry.name != "call.ringing"));
     assert!(
@@ -359,4 +356,16 @@ fn message_events_register_every_parent_entity_type() {
             );
         }
     }
+}
+
+#[test]
+fn a_topic_lists_the_events_its_union_families_register() {
+    let email: Vec<_> = topic_events("macro.email").collect();
+    assert!(email.contains(&"email.link_connected"));
+    assert!(
+        email
+            .iter()
+            .all(|name| CATALOG.iter().any(|entry| entry.name == *name))
+    );
+    assert_eq!(topic_events("macro.not_a_topic").count(), 0);
 }

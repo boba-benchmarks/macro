@@ -21,6 +21,7 @@ async fn transition(engine: &CacheEngine, scope: &str, policy: &str) -> Value {
         scope.into(),
         before["generation"].as_str().unwrap().into(),
         policy.into(),
+        None,
     ))
     .await["authority"]
         .clone()
@@ -66,6 +67,7 @@ async fn opfs_stale_generation_settles_commands_without_restoring_retired_respon
             JsValue::UNDEFINED,
             JsValue::UNDEFINED,
             generation.clone(),
+            JsValue::UNDEFINED,
         ))
         .await;
         assert_eq!(enqueued["initialClaim"]["kind"], "claimed");

@@ -6,6 +6,8 @@ export function groupedDocument(
 ): Extract<SoupItemFieldsFragment, { __typename: 'GraphqlSoupDocument' }> {
   return {
     __typename: 'GraphqlSoupDocument',
+    taskDependencies: null,
+    viewerPermission: null,
     appearance: null,
     id,
     entityType: 'DOCUMENT',
@@ -33,7 +35,11 @@ export function groupedDocument(
         specificEntityType: null,
         isSystem: false,
         isMetadata: false,
-        value: { __typename: 'GraphqlSelectOptionPropertyValue', optionIds },
+        value: {
+          __typename: 'GraphqlSelectOptionPropertyValue',
+          optionIds,
+          selectedOptions: null,
+        },
       },
     ],
   };

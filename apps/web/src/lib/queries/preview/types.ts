@@ -30,11 +30,18 @@ type PreviewItemAccess = {
   loading: false;
   rawName: string;
   name: string;
+  /** Resolved company logo; absent for other entity kinds. */
+  iconUrl?: string | null;
+  /** Custom image from the authorized company projection. */
+  customLogoFileId?: string | null;
   fileType?: FileType;
   subType?: SubType;
   channelType?: never;
 } & BasePreviewItem<
-  Exclude<ItemType, 'project' | 'document' | 'channel' | 'calendar_event'>
+  Exclude<
+    ItemType,
+    'project' | 'document' | 'channel' | 'calendar_event' | 'database_row'
+  >
 >;
 
 type PreviewProjectAccess = {
@@ -53,6 +60,8 @@ type PreviewProjectAccess = {
 export type PreviewDocumentMetadata = {
   properties: Property[];
   canEdit: boolean;
+  /** Authoritative aggregate from the task dependency edge, absent on lightweight seeds. */
+  isBlocked?: boolean;
 };
 
 /** Undefined properties mean the rich preview is pending, not a REST fallback. */
@@ -100,12 +109,27 @@ export type PreviewCalendarEventAccess = {
   event: CalendarMentionEvent;
 } & BasePreviewItem<'calendar_event'>;
 
+export type PreviewDatabaseRowAccess = {
+  access: Extract<AccessType, 'access'>;
+  loading: false;
+  rawName: string;
+  name: string;
+  databaseId: string;
+  tableId: string;
+  tableName?: string | null;
+  databaseName?: string | null;
+  fileType?: never;
+  subType?: never;
+  channelType?: never;
+} & BasePreviewItem<'database_row'>;
+
 export type AccessiblePreviewItem =
   | PreviewItemAccess
   | PreviewProjectAccess
   | PreviewDocumentAccess
   | PreviewChannelAccess
-  | PreviewCalendarEventAccess;
+  | PreviewCalendarEventAccess
+  | PreviewDatabaseRowAccess;
 
 export type PreviewItem =
   | PreviewItemLoading
@@ -150,4 +174,10 @@ export const isCalendarEventPreviewItem = (
   item: PreviewItem
 ): item is PreviewCalendarEventAccess => {
   return isAccessiblePreviewItem(item) && item.type === 'calendar_event';
+};
+
+export const isDatabaseRowPreviewItem = (
+  item: PreviewItem
+): item is PreviewDatabaseRowAccess => {
+  return isAccessiblePreviewItem(item) && item.type === 'database_row';
 };

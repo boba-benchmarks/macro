@@ -1,5 +1,8 @@
 import { EntityDetailTopBar } from '@app/components/entity-detail/EntityDetailTopBar';
 import { useViewTabHotkeys } from '@app/components/view-shell';
+import { AskMacroButton } from '@app/features/chat/ChatWithAgentButton';
+import { t } from '@app/lib/i18n';
+import { HeaderActionGroup } from '@components/app/HeaderActionGroup';
 import {
   splitRootScope,
   useSplitPanel,
@@ -54,17 +57,31 @@ export function ProjectDetailHeader(props: ProjectDetailHeaderProps) {
           onChange={props.onSectionChange}
         />
       )}
-    >
-      <Show when={props.source.project()}>
-        {(project) => (
-          <ShareTrigger
-            onClick={props.onShare}
-            id={project().id}
-            blockType="initiative"
-            hotkeyScope={props.hotkeyScope}
-          />
-        )}
-      </Show>
-    </EntityDetailTopBar>
+      actions={({ copyLinkHidden }) => (
+        <Show when={props.source.project()}>
+          {(project) => (
+            <>
+              <HeaderActionGroup label={t('entityActions.askMacro')}>
+                <AskMacroButton
+                  grouped
+                  entity={{
+                    type: 'initiative',
+                    id: project().id,
+                    name: project().name,
+                  }}
+                />
+              </HeaderActionGroup>
+              <ShareTrigger
+                onClick={props.onShare}
+                id={project().id}
+                blockType="initiative"
+                hotkeyScope={props.hotkeyScope}
+                showCopyLink={!copyLinkHidden()}
+              />
+            </>
+          )}
+        </Show>
+      )}
+    />
   );
 }

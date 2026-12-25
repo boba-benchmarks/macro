@@ -45,7 +45,10 @@ Use a pale blue selection highlight (#b8d5ff) with dark text (#101820) in both w
 The homepage uses the feature-page hero.
 Let the H1 wrap naturally. Below 700px, left-align the hero, include “SaaS”
 before “apps” in the supporting H2, and cap its width at 360px. Keep Get
-Macro (signup) beside Book a demo. `HomepageTour` follows in an 800px
+Macro (signup) beside Request demo. Demo links across the website open the
+published Macro Form. The dialog starts narrow and widens on desktop for the
+calendar.
+`HomepageTour` follows in an 800px
 maximum desktop frame at 16:9. Each module
 (Home, Mail, Chat, Tasks, Calendar, Docs, CRM, Calls) has a tab showing its
 captured app window on a `TutorialWallpaper`. The tour advances every five
@@ -75,7 +78,7 @@ palette.
 The first-paint scripts and `sitePalette.ts` must apply the same palette policy
 before and after hydration.
 
-The light homepage uses the cream palette like every other page, with a black Get Macro button and a white Book a demo button in the hero. The header Sign Up and Book a demo buttons use the same finishes. Both pairs use shadows and rims 30% softer than the standard light button. Use a sidebar matching the page background, and explicit navigation ink for search text; do not inherit the legacy dark input colors.
+The light homepage uses the cream palette like every other page, with a black Get Macro button and a white Request demo button in the hero. The header Sign Up and Request demo buttons use the same finishes. Both pairs use shadows and rims 30% softer than the standard light button. Use a sidebar matching the page background, and explicit navigation ink for search text; do not inherit the legacy dark input colors.
 
 Public actions share the raised white pill, one-pixel glass rim, and subtle
 pointer highlight from #9993. In light mode, keep the lift and rim at 75% of that original treatment, including the header button. The homepage and feature hero buttons use
@@ -1221,15 +1224,15 @@ Size feature-hero descriptions from the headline width, about 10px narrower, and
 Feature-page heroes embed the app's Block tutorials through
 `TutorialVideoEmbed`, with its play disc, presenter portrait, byline, and duration.
 Videos load on play, never autoplay, and replace the old interactive hero mockups. Keep long demo labels inside the player on phones: allow wrapping and hide the portrait and divider below 400px.
-Use consistent bottom-left app-window framing for every video placeholder, with
+Center each app-window preview with equal wallpaper gutters on both sides, using
 an original layered landscape in `TutorialWallpaper`: distinct colors and ridge
 shapes for each feature, in the style of the soft Monterey landscape. `*-preview.jpg` files are overview frames from each tutorial;
 the shared CSS crops their 1700×918 app window at (110, 132) from the 1920×1080
 frame. Extract at 3.8s, except Drive at 3.4s and Chat/Calls/Agents at 5.6s.
 The Spreadsheets and Databases previews normalize the opening zoomed window to that same frame before display. Their app-window crops at 3.8s are `(320, 164, 1600, 864)` and `(0, 114, 1864, 966)`, respectively, resized to 1700×918 and placed at (110, 132).
 The decorative preview disappears on play; the original video and native poster
-remain unchanged. Keep the player borderless, with 44px squircle corners
-(28px on phones) and matching clipping during playback. Browsers without
+remain unchanged. Keep the player borderless, with the homepage’s 32px squircle corners
+(20px on phones) and matching clipping during playback. Browsers without
 `corner-shape` support retain rounded corners.
 `ProductHero` keys the player by tutorial ID so switching tutorials resets playback
 and the presenter pill before the next video starts.
@@ -1254,7 +1257,7 @@ previews, already cropped to the app window, and the homepage's
 `src/assets/homepage/*-light.webp` windows. A tutorial listed in
 `LIGHT_PREVIEWS` (`core/tutorial-videos.ts`) shows its light preview; the
 others, whose module the sample workspace does not have, keep their dark
-frame. A light preview shows the whole window, with wallpaper margins as
+frame. Both themes show the full window width, with wallpaper margins as
 wide as the stage's corner radius (`--tutorial-video-radius`) and the window
 running off the bottom; the play pill is light glass on the light palette.
 Do not invert screenshots or portraits. Keep the per-feature

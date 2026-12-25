@@ -31,7 +31,7 @@ channels_outbound = { workspace = true, default-features = true }
 chrono.workspace = true
 dateparser.workspace = true
 connection_gateway_client = { workspace = true }
-email_service_client = { workspace = true }
+document_storage_rpc = { workspace = true }
 entity_access_outbound = { workspace = true, default-features = true }
 entity_registry_db_utils = { workspace = true }
 item_filters = { workspace = true, default-features = true }
@@ -41,7 +41,6 @@ macro_aws_config = { workspace = true }
 macro_env_var = { workspace = true }
 macro_queues = { workspace = true }
 macro_user_id = { workspace = true }
-url = { workspace = true }
 shared_types = { workspace = true, default-features = true }
 entity_kind = { workspace = true }
 model_owner = { workspace = true }
@@ -58,7 +57,6 @@ reqwest.workspace = true
 readonly_pool = { workspace = true }
 rootcause = { workspace = true }
 schemars.workspace = true
-search_service_client = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 sqs_client = { workspace = true, features = ["email", "gmail"] }
@@ -82,9 +80,9 @@ project_id = { workspace = true }
 properties_inbound = { workspace = true, features = ["ai_tools"] }
 import_clickup = { workspace = true }
 import_asana = { workspace = true }
-connectors_core = {workspace = true, default-features = false}
-connectors_inbound = {workspace = true, default-features = false}
-connectors_outbound = {workspace = true, features = ["macro_env_var", "providers"], default-features = true}
+integrations_core = {workspace = true, default-features = false}
+integrations_inbound = {workspace = true, default-features = false}
+feature_flags_core = { workspace = true, default-features = false }
 feature_flags_outbound = {workspace = true, default-features = false}
 import_attio_outbound = {workspace = true, default-features = false}
 import_hubspot_outbound = {workspace = true, default-features = false}
@@ -141,7 +139,7 @@ contacts_core = {workspace = true}
 contacts_outbound = {workspace = true}
 crm_core = {workspace = true, features = ["call_link"], default-features = true}
 crm_inbound = {workspace = true, features = ["ai_tools", "call_link", "merge"], default-features = true}
-crm_outbound = {workspace = true, features = ["ai_tools", "call_link", "lookup", "merge"], default-features = true}
+crm_outbound = {workspace = true, features = ["logo_images", "ai_tools", "call_link", "lookup", "merge"], default-features = true}
 database_sql_runner_core = {workspace = true, features = ["ai_tools"], default-features = false}
 database_sql_runner_inbound = {workspace = true, features = ["ai_tools"], default-features = false}
 email_core = {workspace = true, features = ["ai_schema", "ai_tools"], default-features = false}
@@ -203,6 +201,8 @@ documents_inbound = {workspace = true, features = ["ai_tools", "attachment", "sc
 documents_outbound = {workspace = true, features = ["ai_tools", "attachment", "schema", "document_create", "document_create_adapters", "markdown_init", "purge", "service"], default-features = true}
 
 [dev-dependencies]
+integration_catalog = { workspace = true, features = ["test-fakes"] }
+harnesses_core = { workspace = true, features = ["test-utils"] }
 wiremock = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 macro_db_migrator = { workspace = true }

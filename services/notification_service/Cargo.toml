@@ -59,12 +59,12 @@ pagination_types = { workspace = true, features = [
   "axum",
 ] }
 soup_types = { workspace = true }
-notification_db_client = { workspace = true }
 readonly_pool = { workspace = true }
 redis = { workspace = true }
 rootcause = { workspace = true }
 secretsmanager_client = { workspace = true }
 notification_inbound = { workspace = true  }
+connection_gateway_client = { workspace = true }
 notification_outbound = { workspace = true, default-features = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

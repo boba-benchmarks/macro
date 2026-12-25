@@ -1,5 +1,12 @@
+import { t } from '@app/lib/i18n';
+import { useFlow } from '@app/observability/flow';
 import { usePropertyEditor } from '@property/hooks/usePropertyEditor';
-import { selectablePropertyOptions } from '@property/utils/select-options';
+import { createTaskDependencyQuery } from '@property/queries/task-dependencies';
+import {
+  selectablePropertyOptions,
+  withoutCopiedStatuses,
+} from '@property/utils/select-options';
+import { isCompletedStatus } from '@property/utils/task-status';
 import {
   useAddPropertyOptionMutation,
   usePropertyOptionsQuery,
@@ -11,6 +18,8 @@ import { useProperty } from '../../core/context';
 import { PropertyEmptyIcon } from '../../extractors/PropertyEmpty';
 import type { PropertyApiValues, SelectProperty } from '../../types';
 import { formatOptionValue, isSelectProperty } from '../../utils';
+import { propertyNameInSentence } from '../../utils/system-labels';
+import { TaskStatusBlockers } from '../../views/task-status-blockers';
 import {
   PropertyOptionRowsSkeleton,
   PropertyOptionSelector,
@@ -23,29 +32,42 @@ import { EditorPopover } from './EditorPopover';
  * on close (matches existing modal UX — single-select closes-on-pick,
  * multi-select stays open until Done/click-out/ESC).
  */
-export function SelectEditor() {
+export function SelectEditor(props: { taskId?: string }) {
   const ctx = useProperty();
   return (
     <Show when={ctx.editorOpen() && isSelectProperty(ctx.property())}>
-      <SelectEditorBody />
+      <SelectEditorBody taskId={props.taskId} />
     </Show>
   );
 }
 
-function SelectEditorBody() {
+function SelectEditorBody(props: { taskId?: string }) {
   const ctx = useProperty();
   const property = ctx.property() as SelectProperty;
+  const flow = useFlow();
+  const isTaskStatus = () =>
+    !!props.taskId &&
+    property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS;
+  const facts = isTaskStatus() ? useTaskStatusFacts(props.taskId!) : undefined;
+  const completionDisabled = () => facts?.preventCompletion() ?? false;
 
   const optionsQuery = usePropertyOptionsQuery(
     () => property.propertyDefinitionId
   );
   const addOptionMutation = useAddPropertyOptionMutation({});
 
-  const options = () =>
-    selectablePropertyOptions(
+  const options = () => {
+    const listed = selectablePropertyOptions(
       property,
       usablePropertyOptions(optionsQuery, property.options)
     );
+    return property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS
+      ? withoutCopiedStatuses(
+          listed,
+          Array.isArray(property.value) ? property.value.map(String) : []
+        )
+      : listed;
+  };
 
   const isLoading = () => optionsQuery.isLoading || addOptionMutation.isPending;
 
@@ -72,7 +94,14 @@ function SelectEditorBody() {
       values: arr.length > 0 ? arr : null,
     };
     try {
-      await ctx.onSave?.(property, apiValues);
+      if (isTaskStatus()) {
+        await flow.task('tasks.status.pick', async (span) => {
+          span.setAttr('task.id', props.taskId!);
+          await ctx.onSave?.(property, apiValues);
+        });
+      } else {
+        await ctx.onSave?.(property, apiValues);
+      }
     } catch {
       // mutation onError owns toast
     }
@@ -94,14 +123,37 @@ function SelectEditorBody() {
         <PropertyOptionSelector
           config={{
             isMultiSelect: property.isMultiSelect,
-            placeholder: `${property.isMultiSelect ? 'Add' : 'Change'} ${property.displayName.toLowerCase()}...`,
+            placeholder: property.isMultiSelect
+              ? t('taskProperties.addValuePlaceholder', {
+                  property: propertyNameInSentence(property),
+                })
+              : t('taskProperties.changeValuePlaceholder', {
+                  property: propertyNameInSentence(property),
+                }),
             inputType:
               property.valueType === 'SELECT_NUMBER' ? 'number' : 'text',
             canAddOption: property.isSystemProperty ? undefined : canAddOption,
           }}
+          header={
+            isTaskStatus() && props.taskId ? (
+              <TaskStatusBlockers
+                taskId={props.taskId}
+                canEdit={ctx.canEdit()}
+              />
+            ) : undefined
+          }
           options={options().map((opt) => ({
             id: opt.id,
             label: formatOptionValue(opt),
+            status:
+              property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS
+                ? opt
+                : undefined,
+            disabled: isCompletedStatus(opt) && completionDisabled(),
+            disabledReason:
+              isCompletedStatus(opt) && completionDisabled()
+                ? t('entityActions.taskBlockedCompletion')
+                : undefined,
           }))}
           optionIconClass={
             property.propertyDefinitionId === SYSTEM_PROPERTY_IDS.STATUS ||
@@ -112,12 +164,18 @@ function SelectEditorBody() {
           isLoading={false}
           error={null}
           selectedOptions={editor.selectedOptions}
-          onToggleOption={editor.toggleOption}
+          onToggleOption={(id) => {
+            const option = options().find((candidate) => candidate.id === id);
+            if (isCompletedStatus(option ?? id) && completionDisabled()) return;
+            editor.toggleOption(id);
+          }}
           onAddOption={property.isSystemProperty ? undefined : editor.addOption}
           clearOption={
             !property.isMultiSelect && !property.isRequired
               ? {
-                  label: `No ${property.displayName.toLowerCase()}`,
+                  label: t('taskProperties.noNamedValue', {
+                    property: propertyNameInSentence(property),
+                  }),
                   icon: (
                     <PropertyEmptyIcon
                       propertyDefinitionId={property.propertyDefinitionId}
@@ -133,4 +191,14 @@ function SelectEditorBody() {
       </Show>
     </EditorPopover>
   );
+}
+
+function useTaskStatusFacts(taskId: string) {
+  const dependency = createTaskDependencyQuery(() => taskId);
+  return {
+    // Unknown policy remains subject to authoritative server admission.
+    preventCompletion: () =>
+      dependency.data?.taskDependencies?.isBlocked === true &&
+      dependency.data.taskDependencies.completionPolicyEnabled === true,
+  };
 }

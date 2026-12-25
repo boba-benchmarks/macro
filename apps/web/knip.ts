@@ -8,13 +8,15 @@ const config: KnipConfig = {
     // those discovery roots as entries; their imports make the rest of each
     // block reachable without hiding dead block-local files from Knip.
     'src/features/block-*/definition.ts',
+    // Devtools finds its tabs and installers the same way.
+    'src/features/devtools/tabs/*/definition.ts',
+    'src/features/devtools/install/*.ts',
+    // The devtools page is its own HTML entry (`devtools.html`).
+    'src/features/devtools/page/entry.tsx',
     'src/lib/workers/**/*.{js,ts,tsx}',
     // Feature browser harnesses load from their own HTML and Playwright specs.
     'src/features/*/browser-test/*.{ts,tsx}',
-    'src/lib/i18n/browser-test/*.{ts,tsx}',
-    'src/lib/core/component/LexicalMarkdown/component/decorator/browser-test/*.tsx',
-    'src/lib/core/component/LexicalMarkdown/component/menu/MentionsMenu/browser-test/*.{ts,tsx}',
-    'src/lib/core/component/LexicalMarkdown/fuzz/{fixture.tsx,*.browser.e2e.ts}',
+    'tests/{engines,ui}/**/*.{ts,tsx}',
     'src/features/billing-lab/entry.tsx',
     // Native test runners are invoked by scripts, not the application graph.
     'tests/native/{runner,links-runner,notifications-runner}.ts',

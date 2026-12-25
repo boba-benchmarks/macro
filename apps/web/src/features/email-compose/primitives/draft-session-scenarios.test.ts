@@ -3,6 +3,7 @@ import type { Accessor } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { message } from '../../email-message/tests/messages';
 import {
+  DraftDiscardChangedElsewhere,
   DraftPersistRejected,
   type DraftSaveResult,
   type EmailComposeHost,
@@ -11,10 +12,11 @@ import {
   type SaveEmailDraft,
 } from '../context/compose-capabilities';
 import { decodeBase64Utf8 } from '../core/decode-base64';
-import type { LocalDraft } from '../core/local-draft';
+import { type LocalDraft, LocalDraftRemoved } from '../core/local-draft';
 import { createComposeContext } from '../tests/capabilities';
 import { mountEmailComposer } from '../tests/composer';
 import { mountReplyComposer } from '../tests/reply';
+import { serverDraftSeedId } from './draft-session';
 import { resetScheduledNoticesForTests } from './email-send-schedule';
 
 /** A save the durable queue accepted under the composer's own handles. */
@@ -119,6 +121,77 @@ describe('draft session: reply composer', () => {
         expect(context.notices.feedback.alert).toHaveBeenCalledExactlyOnceWith(
           'The draft changed elsewhere. Your newer text was kept as a new draft.'
         );
+      } finally {
+        state.dispose();
+      }
+    }
+  );
+
+  it.each([
+    {
+      name: 'a thread-supplied draft missing from the cache',
+      queued: false,
+      notices: [
+        'The draft changed elsewhere. Your newer text was kept as a new draft.',
+        'Previously saved attachments could not be copied to the new draft. Please attach those files again.',
+      ],
+      files: 0,
+    },
+    {
+      name: 'an explicitly queued draft adopting its first server identity',
+      queued: true,
+      notices: [],
+      files: 1,
+    },
+  ])(
+    'reconciles $name without confusing replacement with first save',
+    async (scenario) => {
+      const context = createComposeContext();
+      const draft = message('seed-draft', {
+        is_draft: true,
+        replying_to_id: 'parent',
+        attachments_draft: [
+          {
+            id: 'saved-file',
+            content_type: 'text/plain',
+            file_name: 'notes.txt',
+            s3_key: 'fixture',
+            size: 12,
+          },
+        ],
+      });
+      const loaded = scenario.queued
+        ? { draft, persistence: 'queued' as const }
+        : undefined;
+      context.drafts.readDraft = async () => loaded;
+      context.drafts.watchDrafts = () => () => {};
+      vi.mocked(context.drafts.saveDraft).mockResolvedValue(
+        committed('replacement')
+      );
+      const state = mountReplyComposer(context, undefined, {
+        draft,
+        initialSavedDraftId: serverDraftSeedId(
+          draft.db_id,
+          await context.drafts.readDraft(draft.db_id)
+        ),
+      });
+      try {
+        expect(state.form.attachments.list()).toHaveLength(1);
+        state.edit('Later reply text');
+        await vi.advanceTimersByTimeAsync(600);
+
+        expect(state.savedDraftId()).toBe('replacement');
+        expect(
+          decodeBase64Utf8(state.collectDraft()?.body_html ?? '')
+        ).toContain('Later reply text');
+        expect
+          .soft(
+            vi
+              .mocked(context.notices.feedback.alert)
+              .mock.calls.map(([text]) => text)
+          )
+          .toEqual(scenario.notices);
+        expect.soft(state.form.attachments.list()).toHaveLength(scenario.files);
       } finally {
         state.dispose();
       }
@@ -548,6 +621,11 @@ describe.each(['reply', 'compose'] as const)(
           schedule: root.handleSendTimeChange,
           cancelSchedule: root.cancelSchedule,
           addAttachment: (file: File) => root.handleAddAttachments([file]),
+          /** The full-screen reply's Back: keeps what was written, then closes. */
+          leave: async () => {
+            root.flushPending();
+            await root.flushLocal();
+          },
         };
       }
       const root = mountEmailComposer(context, host);
@@ -570,6 +648,8 @@ describe.each(['reply', 'compose'] as const)(
         cancelSchedule: root.state.context.schedule.onCancel,
         addAttachment: (file: File) =>
           root.state.context.onAddAttachments([file]),
+        /** Back out of compose, keeping the draft. */
+        leave: () => root.state.flushLocal(),
       };
     };
 
@@ -770,7 +850,16 @@ describe.each(['reply', 'compose'] as const)(
     ) {
       let local: LocalDraft | undefined;
       let sentKey: string | undefined;
+      let removed:
+        | { key: string; discarding: boolean; refusal: Promise<void> }
+        | undefined;
       let notify!: () => void;
+      // As the store does, a copy another tab removed refuses edits.
+      const refuseRemoved = async (copy: LocalDraft | undefined) => {
+        if (!removed || copy?.key !== removed.key) return;
+        await removed.refusal;
+        throw new LocalDraftRemoved(removed.discarding);
+      };
       vi.mocked(context.drafts.saveDraft).mockImplementation(async (input) =>
         queued(input)
       );
@@ -783,6 +872,7 @@ describe.each(['reply', 'compose'] as const)(
             : local;
         if (previous && previous.key === sentKey)
           throw new Error('Cancel and restore the queued send before editing');
+        await refuseRemoved(previous);
         local = {
           key: previous?.key ?? key,
           draftId: previous?.draftId ?? key,
@@ -827,6 +917,14 @@ describe.each(['reply', 'compose'] as const)(
             generation: 'local-generation',
             revision: local?.revision ?? 0,
           };
+        },
+        /**
+         * Another tab discards the draft: its queue admitted the delete
+         * (`discarding`), or the delete or a send already removed the copy.
+         * A write to the copy is refused once `refusal` settles.
+         */
+        remove(discarding: boolean, refusal = Promise.resolve()) {
+          if (local) removed = { key: local.key, discarding, refusal };
         },
       };
     }
@@ -1390,6 +1488,188 @@ describe.each(['reply', 'compose'] as const)(
         await vi.advanceTimersByTimeAsync(1000);
 
         expect(newDraftSaves(context)).toEqual([]);
+      } finally {
+        root.dispose();
+      }
+    });
+
+    const changedElsewhere =
+      'The draft changed elsewhere. Your newer text was kept as a new draft.';
+    const serverState = (type: 'editing' | 'missing') => ({
+      ...sentElsewhere,
+      type,
+    });
+
+    it.each([
+      {
+        name: 'is discarding',
+        discarding: true,
+        // Its delete has not reached the server yet.
+        read: serverState('editing'),
+        notice: changedElsewhere,
+      },
+      {
+        name: 'has deleted',
+        discarding: false,
+        read: serverState('missing'),
+        notice: changedElsewhere,
+      },
+      {
+        name: 'has sent',
+        discarding: false,
+        read: sentElsewhere,
+        notice:
+          'This email was already sent. Your newer text was kept as a new draft and was not sent.',
+      },
+    ])(
+      'keeps text typed while another tab $name the draft as a new draft, with no save warning',
+      async ({ discarding, read, notice }) => {
+        const context = createComposeContext();
+        const workingCopy = queuedWorkingCopy(context);
+        readOnlyOnRefusal(context, async () => read);
+        const root = mount(context);
+        try {
+          root.edit('Reply that another tab removes');
+          await vi.advanceTimersByTimeAsync(600);
+          workingCopy.acknowledge();
+          await vi.advanceTimersByTimeAsync(0);
+          workingCopy.remove(discarding);
+          root.edit('Text typed meanwhile');
+          await vi.advanceTimersByTimeAsync(1000);
+
+          expect(context.notices.feedback.failure).not.toHaveBeenCalled();
+          expect(
+            context.notices.feedback.alert
+          ).toHaveBeenCalledExactlyOnceWith(notice);
+          const kept = newDraftSaves(context);
+          expect(kept).toHaveLength(1);
+          expect(decodeBase64Utf8(kept[0].draft.body_html ?? '')).toContain(
+            'Text typed meanwhile'
+          );
+        } finally {
+          root.dispose();
+        }
+      }
+    );
+
+    it('keeps its draft and says so when another tab wrote past what it shows', async () => {
+      const context = createComposeContext();
+      queuedWorkingCopy(context);
+      vi.mocked(context.drafts.deleteDraft).mockRejectedValue(
+        new DraftDiscardChangedElsewhere()
+      );
+      const root = mount(context);
+      try {
+        root.edit('Reply another tab keeps editing');
+        await vi.advanceTimersByTimeAsync(600);
+        const shown = vi
+          .mocked(context.drafts.saveLocalDraft!)
+          .mock.results.at(-1)!.value as Promise<LocalDraft>;
+        const { generation, revision } = await shown;
+        await root.discard();
+
+        expect(context.drafts.deleteDraft).toHaveBeenCalledWith(
+          expect.objectContaining({
+            expectedLocalVersion: { generation, revision },
+          })
+        );
+        expect(context.notices.feedback.alert).toHaveBeenCalledExactlyOnceWith(
+          'This draft changed in another tab. Reopen it to discard the latest version.'
+        );
+        expect(context.notices.feedback.failure).not.toHaveBeenCalled();
+        expect(context.notices.reportError).not.toHaveBeenCalled();
+      } finally {
+        root.dispose();
+      }
+    });
+
+    it('leaves at once when another tab discards the draft while text typed since is saving', async () => {
+      const context = createComposeContext();
+      const workingCopy = queuedWorkingCopy(context);
+      readOnlyOnRefusal(context, async () => serverState('editing'));
+      const root = mount(context);
+      try {
+        root.edit('Reply that another tab discards');
+        await vi.advanceTimersByTimeAsync(600);
+        workingCopy.acknowledge();
+        await vi.advanceTimersByTimeAsync(0);
+        const [first] = vi.mocked(context.drafts.saveLocalDraft!).mock.calls[0];
+        workingCopy.remove(true);
+        root.edit('Text typed meanwhile');
+
+        await root.leave();
+
+        const saved = vi.mocked(context.drafts.saveLocalDraft!).mock.lastCall;
+        expect(saved?.[0].clientHandles?.draftId).not.toBe(
+          first.clientHandles?.draftId
+        );
+        expect(decodeBase64Utf8(saved?.[0].draft.body_html ?? '')).toContain(
+          'Text typed meanwhile'
+        );
+        expect(context.notices.reportError).not.toHaveBeenCalled();
+        expect(context.notices.feedback.failure).not.toHaveBeenCalled();
+      } finally {
+        root.dispose();
+      }
+    });
+
+    it('shows no save warning when its own read settles the draft before a refused write returns', async () => {
+      const context = createComposeContext();
+      const workingCopy = queuedWorkingCopy(context);
+      const root = mount(context);
+      try {
+        root.edit('Reply that another tab discards');
+        await vi.advanceTimersByTimeAsync(600);
+        workingCopy.acknowledge();
+        await vi.advanceTimersByTimeAsync(0);
+        const refusal = Promise.withResolvers<void>();
+        workingCopy.remove(true, refusal.promise);
+        root.edit('Text typed meanwhile');
+        await vi.advanceTimersByTimeAsync(0);
+
+        context.setDraftLifecycle(serverState('missing'));
+        await vi.advanceTimersByTimeAsync(0);
+        refusal.resolve();
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(context.notices.feedback.failure).not.toHaveBeenCalled();
+        expect(context.notices.feedback.alert).toHaveBeenCalledExactlyOnceWith(
+          changedElsewhere
+        );
+        const kept = newDraftSaves(context);
+        expect(kept).toHaveLength(1);
+        expect(decodeBase64Utf8(kept[0].draft.body_html ?? '')).toContain(
+          'Text typed meanwhile'
+        );
+      } finally {
+        root.dispose();
+      }
+    });
+
+    it('does not hold leaving on a read of a removed copy that never answers', async () => {
+      const context = createComposeContext();
+      const workingCopy = queuedWorkingCopy(context);
+      readOnlyOnRefusal(context, () => new Promise(() => {}));
+      const root = mount(context);
+      try {
+        root.edit('Reply that another tab removed');
+        await vi.advanceTimersByTimeAsync(600);
+        workingCopy.acknowledge();
+        await vi.advanceTimersByTimeAsync(0);
+        workingCopy.remove(false);
+        root.edit('Text typed meanwhile');
+        const left = (async () => {
+          try {
+            await root.leave();
+          } catch (error) {
+            return error;
+          }
+        })();
+
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        // The refusal stands as before: Leave reports it instead of hanging.
+        expect(await left).toBeInstanceOf(LocalDraftRemoved);
       } finally {
         root.dispose();
       }

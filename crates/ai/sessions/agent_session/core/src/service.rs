@@ -58,6 +58,7 @@ use tracing::instrument::WithSubscriber as _;
 
 use bots_core::models::BotId;
 
+use super::agent_defaults::AgentDefaults;
 use super::coding_preferences::CodingPreferences;
 use super::connection::{RuntimeAttachment, RuntimeConnectionId};
 use super::error::{AgentSessionError, Result};
@@ -65,10 +66,9 @@ use super::lifecycle::session_identity;
 use super::model::{
     AgentSession, AgentSessionId, AgentSessionLog, AgentSessionPreview, AgentSessionRenamed,
     AuthorKind, ClaimOutcome, CreateAgentSessionParams, FoldedSessionLog, LogAppended,
-    MAX_AGENT_SESSION_NAME_CHARS, MAX_PREVIEW_SESSION_IDS, Message, MessageId, ReplicaId,
-    SandboxSize, SessionClaim, SessionLog, SessionManagement, SessionPreviewCandidate,
-    SessionRelease, StoredAgentSessionLog, StoredQueuedAction, ThreadSession,
-    cursor_run_checkpoint,
+    MAX_PREVIEW_SESSION_IDS, Message, MessageId, ReplicaId, SandboxSize, SessionClaim, SessionLog,
+    SessionManagement, SessionPreviewCandidate, SessionRelease, StoredAgentSessionLog,
+    StoredQueuedAction, ThreadSession, cursor_run_checkpoint, validate_agent_session_name,
 };
 use super::model::{SessionBot, SessionSource, SessionVisibility, TurnPrompter};
 use super::ports::{
@@ -88,17 +88,23 @@ const COMMAND_BUFFER: usize = 1028;
 const USER_CLEANUP_BATCH_SIZE: std::num::NonZeroUsize = std::num::NonZeroUsize::new(100).unwrap();
 /// Persistence may delay lifecycle teardown, but never indefinitely.
 const SESSION_PERSIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long a command may sit queued behind the ACP handshake
-/// (`Booting`/`Initializing`/`Opening`) before the caller gives up on it.
-/// The runtime never completes a queued command on its own until it reaches
-/// `Live` - see [`super::session::session::SessionMachine::on_command`] - so
-/// without this bound a stalled handshake (e.g. the runtime process never
-/// sends `AcpReady`, or never answers `initialize`/`session/new`) hangs the
-/// caller forever.
-#[cfg(not(test))]
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(test)]
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a caller waits for its command's reply before it decides the
+/// actor has stalled and stops it, unless a handshake is under way then.
+///
+/// A command queues behind the ACP handshake (`Booting`/`Initializing`/
+/// `Opening`), and the runtime never completes a queued command until it
+/// reaches `Live` - see [`super::session::session::SessionMachine::on_command`].
+/// A runtime that has not reported its agent ready this long has stalled
+/// (e.g. it never sends `AcpReady`), and failing sooner than the actor's own
+/// deadline lets the caller retry on a fresh connection.
+const COMMAND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long past the actor's own deadline for a handshake under way a
+/// caller still waits. The actor fails what waited behind a handshake that
+/// outlives its deadline, so the caller decides only for an actor that has
+/// stopped answering, and never cuts short a handshake the actor still
+/// allows: agents on customers' own computers can take most of a minute to
+/// open a session.
+const HANDSHAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct ActiveSession {
     commands: Option<mpsc::Sender<SessionMessage>>,
@@ -110,6 +116,9 @@ struct ActiveSession {
     /// The actor's handshake outcome: `None` until its ACP session opens or
     /// fails. Absent until an actor starts.
     opened: Option<watch::Receiver<Option<bool>>>,
+    /// The actor's deadline for the handshake under way, `None` while there
+    /// is none. Absent until an actor starts.
+    handshaking_until: Option<watch::Receiver<Option<tokio::time::Instant>>>,
     marker: Arc<()>,
     deleting: bool,
     stopping: bool,
@@ -194,6 +203,20 @@ pub trait AgentSessionService: Send + Sync + 'static {
         &self,
         params: CreateAgentSessionParams,
     ) -> impl Future<Output = Result<AgentSession>> + Send;
+
+    /// Record the ACP session id of a session being adopted from a live runtime.
+    fn set_acp_session_id(
+        &self,
+        id: AgentSessionId,
+        acp_session_id: SessionId,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Set a validated initial user-facing name on a newly created session.
+    fn set_initial_name(
+        &self,
+        id: AgentSessionId,
+        name: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Rotate the credential provided to an authenticated runtime attachment.
     fn set_egress_token_hash(
@@ -528,6 +551,19 @@ pub trait AgentSessionService: Send + Sync + 'static {
         user_id: &MacroUserIdStr<'static>,
         preferences: CodingPreferences,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// The user's defaults for new conversations; neither mode has one until set.
+    fn user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+    ) -> impl Future<Output = Result<AgentDefaults>> + Send;
+
+    /// Replace the user's defaults for new conversations, after validating them.
+    fn set_user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+        defaults: AgentDefaults,
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Agent session service backed by one durable repository and local actors.
@@ -671,6 +707,7 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
                     mcp_servers: Vec::new(),
                     stopped,
                     opened: None,
+                    handshaking_until: None,
                     marker: marker.clone(),
                     deleting: false,
                     stopping: false,
@@ -723,6 +760,8 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
         active.connection = attachment.connection;
         let (opened, opened_rx) = watch::channel(None);
         active.opened = Some(opened_rx);
+        let (handshaking_until, handshaking_until_rx) = watch::channel(None);
+        active.handshaking_until = Some(handshaking_until_rx);
         drop(active);
         let (marker, stopped_tx) = reservation.commit();
 
@@ -760,7 +799,9 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
             Arc::clone(&self.tool_catalog),
         )
         .with_initial_model(initial_model)
-        .with_opened(opened);
+        .with_prefer_load(attachment.prefer_load)
+        .with_opened(opened)
+        .with_handshaking_until(handshaking_until);
         self.tasks.spawn(
             run_session(
                 actor,
@@ -784,10 +825,16 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
         action: AgentAction,
         action_id: AgentActionId,
     ) -> Result<()> {
-        let (commands, transport_closed) = self
+        let (commands, transport_closed, handshaking_until) = self
             .active
             .get(&id)
-            .and_then(|entry| Some((entry.commands.clone()?, entry.transport_closed.clone())))
+            .and_then(|entry| {
+                Some((
+                    entry.commands.clone()?,
+                    entry.transport_closed.clone(),
+                    entry.handshaking_until.clone(),
+                ))
+            })
             .ok_or(AgentSessionError::Disconnected(id))?;
 
         let (completed, result) = oneshot::channel();
@@ -798,9 +845,11 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
             agent.command.queue_wait_ms = tracing::field::Empty,
             agent.session.runtime_phase_at_dequeue = tracing::field::Empty,
             agent.command.handshake_wait_ms = tracing::field::Empty,
+            agent.command.wait_expired = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
         );
+        let command_span = span.clone();
         if commands
             .send(SessionMessage::Action(SessionCommand {
                 user_id,
@@ -824,7 +873,7 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
         // A transport that has already ended has no reply coming, however
         // long we wait: race the connector's own closed signal (when it has
         // one) alongside the reply so that case fails at once instead of
-        // riding out the rest of `HANDSHAKE_TIMEOUT` for nothing. A
+        // riding out the rest of its wait for nothing. A
         // connector with no such signal just never resolves this side of
         // the select, unchanged from before.
         let transport_closed_first = async {
@@ -834,14 +883,23 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
             }
         };
         let timed_out = tokio::select! {
-            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, result) => Some(res),
+            res = Self::wait_reply(result, handshaking_until) => Some(res),
             () = transport_closed_first => None,
         };
         match timed_out {
             Some(Ok(Ok(result))) => result,
             Some(Ok(Err(_))) => Err(AgentSessionError::Disconnected(id)),
-            Some(Err(_elapsed)) => {
-                // The actor is presumably still stuck in the handshake, so it
+            Some(Err(expired)) => {
+                // Recorded before the teardown below, which waits for the
+                // actor to stop.
+                let expired: &'static str = expired.into();
+                command_span.record("agent.command.wait_expired", expired);
+                tracing::warn!(
+                    %id,
+                    wait_expired = expired,
+                    "agent session command timed out waiting for the session actor"
+                );
+                // The runtime or the actor has stalled, so the actor
                 // is stopped directly - the same "drop the sender, the actor
                 // notices and tears itself down" mechanism `close_session`
                 // uses - rather than left to queue behind the same stall
@@ -851,7 +909,6 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
                 self.active.remove_if(&id, |_, active| {
                     Arc::ptr_eq(&active.marker, &marker) && !active.deleting
                 });
-                tracing::warn!(%id, "agent session command timed out waiting for the ACP handshake");
                 Err(AgentSessionError::Disconnected(id))
             }
             None => {
@@ -893,6 +950,7 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
                     mcp_servers: Vec::new(),
                     stopped: stopped.clone(),
                     opened: None,
+                    handshaking_until: None,
                     marker: marker.clone(),
                     deleting,
                     stopping: true,
@@ -909,6 +967,52 @@ impl<R, Folds, Rt, Namer> AgentSessionServiceImpl<R, Folds, Rt, Namer> {
             let _ = stopped.wait_for(|value| *value).await;
         }
     }
+
+    /// Wait for a command's reply: [`COMMAND_WAIT_TIMEOUT`], and then, while
+    /// the actor has a handshake under way, until [`HANDSHAKE_GRACE`] past
+    /// its own deadline for it. A handshake begun meanwhile (a reload) is
+    /// waited for too; a deadline the actor let pass is not.
+    async fn wait_reply(
+        mut result: oneshot::Receiver<Result<()>>,
+        handshaking_until: Option<watch::Receiver<Option<tokio::time::Instant>>>,
+    ) -> std::result::Result<
+        std::result::Result<Result<()>, oneshot::error::RecvError>,
+        CommandWaitExpired,
+    > {
+        if let Ok(reply) = tokio::time::timeout(COMMAND_WAIT_TIMEOUT, &mut result).await {
+            return Ok(reply);
+        }
+        let mut waited_until = None;
+        loop {
+            let until = handshaking_until
+                .as_ref()
+                .and_then(|until| *until.borrow())
+                .filter(|until| waited_until.is_none_or(|waited| *until > waited));
+            let Some(until) = until else {
+                return Err(if waited_until.is_some() {
+                    CommandWaitExpired::HandshakeOverran
+                } else {
+                    CommandWaitExpired::NoHandshake
+                });
+            };
+            waited_until = Some(until);
+            if let Ok(reply) = tokio::time::timeout_at(until + HANDSHAKE_GRACE, &mut result).await {
+                return Ok(reply);
+            }
+        }
+    }
+}
+
+/// Which wait ran out on a command whose reply never came.
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum CommandWaitExpired {
+    /// No handshake was under way after [`COMMAND_WAIT_TIMEOUT`]: the runtime
+    /// never reported its agent ready, or the actor stopped answering.
+    NoHandshake,
+    /// A handshake was under way, and no reply came by [`HANDSHAKE_GRACE`]
+    /// past the actor's deadline for it.
+    HandshakeOverran,
 }
 
 impl<R, Folds, Rt, Namer> AgentSessionService for AgentSessionServiceImpl<R, Folds, Rt, Namer>
@@ -951,6 +1055,19 @@ where
             params.thread_id.is_some() || params.originating_message_id.is_some(),
         )?;
         AgentSessionRepo::create(&self.repo, params).await
+    }
+
+    async fn set_acp_session_id(
+        &self,
+        id: AgentSessionId,
+        acp_session_id: SessionId,
+    ) -> Result<()> {
+        self.repo.set_acp_session_id(id, acp_session_id).await
+    }
+
+    async fn set_initial_name(&self, id: AgentSessionId, name: &str) -> Result<()> {
+        let name = validate_agent_session_name(name)?;
+        self.repo.set_name(id, name).await
     }
 
     async fn rename_session(
@@ -1542,6 +1659,22 @@ where
             .set_user_coding_preferences(user_id, preferences)
             .await
     }
+
+    async fn user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+    ) -> Result<AgentDefaults> {
+        self.repo.user_agent_defaults(user_id).await
+    }
+
+    async fn set_user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+        defaults: AgentDefaults,
+    ) -> Result<()> {
+        defaults.validate()?;
+        self.repo.set_user_agent_defaults(user_id, defaults).await
+    }
 }
 
 async fn initial_prompt_for_rename<Folds>(
@@ -1846,24 +1979,6 @@ fn frame_telemetry(content: &Message) -> (&'static str, Option<&str>) {
         Message::ToRuntime(_) => ("acp_to_runtime", None),
         Message::Notification(_) => ("notification", None),
     }
-}
-
-fn validate_agent_session_name(raw: &str) -> Result<&str> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err(AgentSessionError::InvalidName("name must not be blank"));
-    }
-    if name == crate::model::DEFAULT_AGENT_SESSION_NAME {
-        return Err(AgentSessionError::InvalidName(
-            "name must be more specific than the default",
-        ));
-    }
-    if name.chars().count() > MAX_AGENT_SESSION_NAME_CHARS {
-        return Err(AgentSessionError::InvalidName(
-            "name must be at most 100 characters",
-        ));
-    }
-    Ok(name)
 }
 
 fn owner_access_session_id(
@@ -2499,6 +2614,21 @@ where
         self.repo
             .set_user_coding_preferences(user_id, preferences)
             .await
+    }
+
+    async fn user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+    ) -> Result<AgentDefaults> {
+        self.repo.user_agent_defaults(user_id).await
+    }
+
+    async fn set_user_agent_defaults(
+        &self,
+        user_id: &MacroUserIdStr<'static>,
+        defaults: AgentDefaults,
+    ) -> Result<()> {
+        self.repo.set_user_agent_defaults(user_id, defaults).await
     }
 
     async fn delete(&self, id: AgentSessionId) -> Result<()> {

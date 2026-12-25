@@ -1,5 +1,14 @@
 # AI Chat (Agents)
 
+## Delete an agent conversation
+
+Deleting a conversation from its title menu returns its split to the preceding
+page. With no preceding page, the split closes when another split is open; a
+lone split returns to Agents. Background tabs showing the deleted conversation
+also return to their preceding page, or to Agents when nothing came before it,
+without closing or switching tabs. The deleted conversation is removed from Back
+and Forward history. The same behavior applies to standalone phone sessions.
+
 ## Add existing items by dragging
 
 Drag an email thread, document, task, channel, Drive item, or project onto the
@@ -16,7 +25,7 @@ termination path.
 
 ## Agent Activity in an agent session
 
-With agent session activity enabled, the first side panel section, **Agent
+The first side panel section, **Agent
 Activity (N)**, lists items the agent changed in code mode. It appears only
 after the session has activity rows; older sessions without rows keep it
 hidden. Each row shows the item's icon, name, latest step (`Edited (xN)` for
@@ -107,7 +116,8 @@ authorization does not add apps outside that scope.
 
 ## Checking first-response latency
 
-From outside an editor, press `c`, then `a`, type a prompt, and press Enter.
+From outside an editor, press `c`, then `a` with search mode off (or choose Agent),
+type a prompt, and press Enter.
 Repeat with the default model and with an explicit model/effort selection.
 The first visible output and the first answer text should appear as they arrive;
 later chunks can arrive in batches. Reasoning or a tool row should not delay the
@@ -166,8 +176,7 @@ An empty worker startup error does not by itself establish that the tab is stale
 While a reply streams, the transcript follows its end. Pressing a disclosure in
 it (a tool group, a tool row, a thought) stops following, so what you open stays
 under the pointer while text keeps arriving below; scrolling back to the bottom
-or the jump-to-latest button follows again. The backend-free desktop/phone check
-is `bunx playwright test --config apps/web/src/features/block-agent/browser-test/playwright.config.ts transcript.browser.e2e.ts`.
+or the jump-to-latest button follows again.
 
 Repeat from Home, Agents, and the create menu with an already-ready session.
 The first prompt can be accepted before its destination mounts; navigating into
@@ -220,7 +229,7 @@ The assistant can take the same item actions as the app's menus. Messages
 and comments: edit, delete, or react to channel messages; edit or delete
 document comments; open a DM. Items: move to trash, duplicate, rename, change
 sharing, favorite, and mute or snooze notifications. Also: create CRM companies
-and contacts, merge duplicate companies (admins, once the merge flag is on),
+and contacts, merge duplicate companies and people (admins and owners),
 rename or delete calls, create skills, and run or delete routines.
 Edits and deletes act as the message or comment's author, so the assistant
 changes its own messages as itself and the user's as the user. Reactions are
@@ -311,7 +320,7 @@ unified diff with **Back to conversation**; returning preserves the unsent draft
 The phone collection uses one measured floating header and one vertical list scroller. The scroller reserves the island row with top padding. Waiting on you, Favorites, and Conversations each contain their own normal in-flow heading and rows. Headings scroll with their sections instead of sticking over list content. Archived uses the same structure, with its heading immediately below the islands. Section gaps and padding own the spacing; the embedded empty panel does not add another scroller or top inset. All phone list headings and row-leading slots share the 24px line, including Waiting, Favorites, Conversations, and Archived. The rows share a fixed-width leading slot, so their icons and title text align.
 The phone list shows startable custom agents as bubbles, followed by the Waiting on you and Favorites cards, then the **Conversations** section and its remaining rows. The hamburger opens the shell's left navigation drawer with Conversations, Archived, an Agents row with New agent, and routines with their schedules and New routine. Custom agents appear only in the bubbles, not as drawer rows. Choosing a destination closes the drawer. The Agents roster and Routines list keep the hamburger when opened from this drawer; external links and other entry points retain Back. This choice follows the current history entry on Back and Forward. Archived keeps the hamburger, has no bubbles or Back button, and retains the dock and accessory composer. Conversation and archive totals appear only after all pages load. Empty views use the shared AI illustration without search or filter controls; **Start a conversation** focuses the existing composer. Tap a bubble to focus that composer with its agent selected. Long-press a row for entity actions; the quiet shared touch highlight spans the full row rather than a bright title-only button. Use the Agents composer or global create menu to start
 a conversation. Returning to the list and reopening the composer preserves the
-draft, attachments, agent, model, repository, and branch. Tap the model pill to open its card. Thinking and Speed change there without dismissal; tap the name to open the agent/model sheet. The sheet lists recent agent bubbles, Auto, Recent, Suggested, and More models. Suggested excludes Auto and Recent and appears only for matching frontier models. More models pushes a complete provider catalog in the same sheet. An agent card has a Model row that opens its runtime's models without changing the agent. Picking closes the sheet; Back returns to the card. Search filters all available models and agent names. Unavailable agents retain their existing connection action.
+draft, attachments, agent, model, repository, and branch. Tap the model pill to open its card. Thinking and Speed change there without dismissal; tap the name to open the agent/model sheet. The sheet lists recent agent bubbles, Auto, Recent, Suggested, and More models. Suggested has one row per model line (Opus, Sonnet, GPT Astra, ...) under its newest release's name, excludes Auto and Recent, and follows that line to newer releases; picking a release in More models pins it. More models pushes a complete provider catalog in the same sheet. An agent card has a Model row that opens its runtime's models without changing the agent. Picking closes the sheet; Back returns to the card. Search filters all available models and agent names. Unavailable agents retain their existing connection action.
 
 The floating mobile composer appears only on **Agents**; Home and other views
 keep their New action or their own reply/comment composer.
@@ -492,7 +501,8 @@ remain usable. Wait for named conversation buttons before selecting a session;
 the placeholders are decorative and cannot be focused. Reduced motion disables
 the shimmer.
 
-- On desktop the Agents sidebar lists the team's agent teammates in an
+- On desktop the Agents sidebar lists the agent teammates the viewer owns (their
+  creator while still on the team, else the team's owner) in an
   **Agents** section above the conversation lists (behind
   `enable-agent-teammates`): each row shows the teammate's face with a status
   badge (working, waiting on you, online, setting up, setup failed, offline,
@@ -510,15 +520,16 @@ the shimmer.
   (**New agent** until named) and "Not added yet". Add replaces the creator
   with the agent's DM in the same pane, and the row then opens that DM until
   the teammate's own row has it. The draft is UI state only, never saved:
-  leaving the creator without Add ends it and its row, so does the row's X
-  (**Dismiss <name>**), and a reload shows the Agents view without it.
+  leaving the creator without Add ends it and its row, so do the creator's
+  **Close** (`X`), **Cancel**, Escape, clicking outside its card, or the
+  sidebar row's X (**Dismiss <name>**), and view restoration never captures an
+  unsaved draft URL.
   Opening the creator closes a teammate's screen split left open beside the
   last DM. The section's count leaves out agents not added yet. On a
   phone the section heads the Agents list and its rows and `+` open the DM,
   or the creator, as a page; for a viewer who can invite, that `+` is the
-  list's one create control (no **New agent** bubble beside it). Teammates' DMs are listed here,
-  not in Chat. Backend-free regression:
-  `bunx playwright test --config src/features/agents-view/browser-test/teammate-agents/playwright.config.ts`.
+  list's one create control (no **New agent** bubble beside it). Owned teammates' DMs are listed here,
+  while Chat's lists omit agent teammates' DMs.
 
 - If session creation fails, the session view shows **Unable to start this agent**
   with the service's reason. Repository access requires a GitHub connection to
@@ -539,9 +550,9 @@ the shimmer.
   Integrations page. It shows installed tools above the app catalog, with personal Gmail/GitHub account links in a separate section above.
 - Ask the agent to connect an MCP server by URL (for example "connect the MCP
   server at https://mcp.example.com/mcp"). It calls **ConnectMcpServer**, which
-  adds a public `https` server to Connections and renders a **Connected MCP
+  adds a public `https` server to Settings → Integrations and renders a **Connected MCP
   server** card; when the server needs a sign-in, the agent asks the user to
-  click Connect next to it in Connections.
+  click Connect next to it in Settings → Integrations.
 
   In a secondary desktop split, the new-conversation page and existing chats show
   one close button beside **Show navigation** while the sidebar is collapsed.
@@ -614,8 +625,9 @@ the shimmer.
   Changing the composer mode does not filter the sidebar.
   Selecting a row opens its own mode; Shift-click opens it in a new split.
   Switching conversations keeps the sidebar mounted (no reload or scroll reset)
-  and moves the selection at once; the pane shows a skeleton until the next
-  conversation has loaded. Verify by tagging the workspace and row nodes and
+  and moves the selection at once. While the next conversation loads, the
+  skeleton uses the transcript and composer widths of the session pane.
+  Verify by tagging the workspace and row nodes and
   checking they survive the click. Selecting the open conversation again does
   not remount it.
   Switching to **Agents**, **Routines**, or **Archived** changes only the destination,
@@ -695,7 +707,7 @@ the shimmer.
   **Auto** (sparkle, the sidebar's Agents icon) hides the agent, model, effort, and speed controls. On send, the
   input is briefly blocked (“Choosing Chat or Code…”) while `POST /agent-mode-choice` on the
   agent harness asks Cloudflare's Clef Flash whether the prompt needs a coding agent. Code
-  starts the user's most recently used coding agent (else the first that can start) with its default model and
+  starts the user's saved coding default (else the most recently used coding agent, else the first that can start) with the default's model or the agent's own and
   **Auto-detect** for the repository, not the saved default; Chat starts the chat agent with the same
   model Chat mode would use. If no coding agent can start, the prompt goes to Chat
   without asking; any failure or a 3s timeout also falls back to Chat. The session opens
@@ -710,7 +722,32 @@ the shimmer.
   over 200ms, with reduced-motion preferences respected. **Agent** and **Send**
   sit inside the input on the right.
   The unified trigger shows its provider or agent icon and name, a Thinking level only when it differs from the model default, and an accent speed glyph for Fast or Ultrafast. An agent's non-default model appears separately in muted text, followed by a pin when kept. Routine configuration always retains its model label.
-- When Auto is the selected model, tap its trigger to open the model list directly (the model sheet on phone). Picking a real model restores the card on the next open. Other models open their card first. This behavior is shared by Home, the full and compact Agents composers, and session composers. On desktop the card and model menu open 6px below the trigger, end-aligned, and flip above only when space requires it. Phone popovers and sheets retain their existing placement. Tap the name to reach search, recent agent bubbles, Auto, Recent models, Suggested, and More models. Suggested uses only fixed frontier matches, excludes Auto and Recent, shows at most five models, and hides when empty. Recent remembers five unique models per signed-in user. See all opens the full existing agent groups. More models opens an in-place complete provider page on desktop and the same pushed page inside the phone sheet. Search covers the full catalog. Desktop search takes focus; ArrowDown/ArrowUp enter matching rows. Escape returns directly to the card, then dismisses it. On desktop, picking returns to the card; on phone it closes the sheet. An agent's Model row opens a separate provider-grouped page without changing the agent; a single-model runtime keeps a fixed row.
+- **Defaults** (`enable-conversation-defaults`). A user can save one Chat and
+  one Code default, each a model (on Macro, or on the row's agent) or an agent
+  (which fixes where it runs, on its own model), from Settings → Agents →
+  Defaults or from the selector card. A default's model is saved as its
+  release channel (`channel:<id>`), so it follows the line's newest release: a
+  new conversation starts on the model the channel resolves to then, and the
+  Defaults picker leads with the channels (Suggested) under the model each runs
+  on now. Only a model outside every channel is saved as its id. A model id
+  saved before this (one since retired read through `RETIRED_MODELS` first)
+  reads as its channel. New conversations on the Agents
+  page, Home, the phone composer and Cmd+K start on the mode's default, and
+  replace the remembered last agent, last Macro model and kept pin while one is
+  saved; with none saved those still decide. A pick in the selector lasts one
+  conversation: after a send the next one starts on the default again. The
+  card's last row (new-conversation hosts only, not session composers,
+  Cmd+K or routines) reads `Use this for every new chat?` with **Set as
+  default** when none is saved, `Your default` with **Change** (Settings →
+  Agents → Defaults) on it, and `Default: <name>` with **Use default** and **Set as
+  default** after a swap. A default that can't start falls back for the
+  conversation and says why under the composer and in the card: an agent
+  deleted or unshared (Macro, or the last agent used), an agent whose machine
+  or Cursor is unavailable, or a model the catalog no longer lists or the plan
+  doesn't include (the agent's own model, with **Upgrade** for a paid model).
+  Saving: `GET`/`PUT /agent-defaults` on the agent harness; the selector traces
+  it as `agents.model_selector.set_default`.
+- When Auto is the selected model, tap its trigger to open the model list directly (the model sheet on phone). Picking a real model restores the card on the next open. Other models open their card first. This behavior is shared by Home, the full and compact Agents composers, and session composers. On desktop the card and model menu open 6px below the trigger, end-aligned, and flip above only when space requires it. Phone popovers and sheets retain their existing placement. Tap the name to reach search, recent agent bubbles, Auto, Recent models, Suggested, and More models. Suggested shows one row per release channel in the catalog, named after its newest model, excludes Auto and Recent, lists every line the catalog has, and hides when empty; a Suggested pick follows the channel to newer releases at send time, and a pick in More models pins that release. A running session stays on its model: on an older release its own row is checked and the channel row offers the newer one. Recent remembers five unique models per signed-in user. See all opens the full existing agent groups. More models opens an in-place complete provider page on desktop and the same pushed page inside the phone sheet. Search covers the full catalog, with matching channel rows first. Desktop search takes focus; ArrowDown/ArrowUp enter matching rows. Escape returns directly to the card, then dismisses it. On desktop, picking returns to the card (a host that opens on the list, Settings → Agents → Defaults, closes instead); on phone it closes the sheet. An agent's Model row opens a separate page without changing the agent: the runtime's release channels under Suggested (Cursor's Opus, Sonnet, Sol, ... under their newest names), then every release grouped by provider. A channel pick checks only its Suggested row and a pinned release only its own row; a search lists the matching channels before the matching releases. A channel the runtime's list cannot resolve, because the list failed to load, does not send. A single-model runtime keeps a fixed row.
   The popover is the card surface, without a second padded frame. Card content has 8px padding on desktop and 12px on phone, with 8px between the name row and fields. The Model-row and Speed controls match the name button's height, horizontal padding, text and icon sizing. Agent Model rows keep a 6px left inset on desktop or 10px on phone and no right inset; Thinking label rows keep the matching inset on both sides; the visible slider spans the content edges, while its own container padding bounds the thumb's travel. The phone thumb retains an invisible 44px hit target. Provider logos sit one spacing step closer to names than Thinking levels, and names and Thinking values share their type size. Desktop selection pages use 400px width and a content-sized, capped scroll region.
   Search is separated from the first section by a parent-owned 24px desktop gap or 16px phone gap. The search input fills its field on desktop and phone with normal text line-height. The phone search row does not initiate sheet dragging, so tapping, focusing, and selecting text keep the sheet open. Empty search shows a centered search icon, **No matches for “query”**, and a **Clear search** pill on every selection page. The pill clears the query and restores field focus; ArrowDown reaches it and Enter activates it. The phone card unmounts while its sheet is open, so keyboard viewport changes cannot reposition a hidden card. Navigation, hidden or detached triggers, outside taps, and Escape dismiss the selector; its portals retain the list composer's expanded interaction state. Open selector controls own keyboard dismissal, so touching their portaled card, sheet, or search does not blur the editor through the composer's outside-touch handler. The composer stays expanded through the closing transition and final focus handoff; afterward it remains expanded only if focus returns inside it. Repository, branch, and Add controls use the same focus-scope lifetime, including overlapping settings handoffs.
   Auto has its own heading-free section between the agents and model groups, including on More models, agent-model pages, and matching search results. Every section groups its heading and rows in one container; parent gaps provide 24px from the agents' names to Auto and 16px between model sections, without child layout margins. Each row in More models carries its provider logo; provider headings are text-only. Agent identities reuse the Agents view's circular, surface-1 avatars with muted glyphs. Returning from a phone sheet waits until its closing focus trap retires before showing the card again.
@@ -753,7 +790,13 @@ the shimmer.
   A check identifies the selected model, including a configured default.
   Escape returns directly to the card, then dismisses it.
   Disconnected Cursor offers **Connect Cursor**, opening Settings → Agents → Machines.
-  An unavailable paired machine retains its connection action and Offline badge.
+  An unavailable paired machine retains its connection action and Offline badge;
+  its Model row lists the catalog the machine last reported, which a release
+  channel resolves against and which never retires a kept model.
+  On a paired machine, Claude Code's aliases (`opus[1m]`, `sonnet`, `haiku`)
+  are the channels' rows and are sent as they are, named for the release
+  their description gives ("Opus 5 (1M context)"); `default` is not a
+  channel. Codex's slugs (`gpt-6-astra`) follow their channel by version.
   The same badge appears in the `@` menu, where offline agents cannot be mentioned at all
   (clicking or pressing Enter leaves the menu open and inserts nothing).
   The built-in sandbox and paired macrod machines are not offered here.
@@ -894,12 +937,25 @@ the shimmer.
   **Your machines** (every machine you own, offline ones included, connected
   ones first, each with
   **Connected** or **Offline**, **Share**, **Options** and **Remove**),
-  **Teammates' machines**, **Built-in machines**, and **New machine**.
+  **Built-in machines**, and **New machine** (teammates' machines are not
+  listed).
+  On the desktop app, **Machines** opens with a **This computer** card that sets
+  up the bundled macrod daemon in one click: **Set up** detects installed agents,
+  then **Set up <agent>** starts, pairs (auto-approved, no code) and creates a
+  private `@<agent>` coding agent on it. Before this computer is paired, a
+  dismissible **Run agents on this computer** invitation appears above the
+  Agents new-conversation and active-session inputs. Clicking it runs the same
+  setup in a dialog; dismissing it affects only this desktop installation and
+  signed-in user.
   Machines is available on desktop even when the newer Agents view is still
   rolling out. Each paired computer keeps its own machine identity and appears
-  separately under Your machines. In the agent form, a machine that is away is labelled
+  separately under Your machines. The manual flow below remains for pairing
+  other machines. In the agent form, a machine that is away is labelled
   **· Offline** but stays selectable: binding an agent to a sleeping computer is
   normal.
+  On the desktop app with its bundled macrod, **New machine** opens on **This
+  computer** (the same one-click setup) with **Connect a different machine** for
+  the steps below; elsewhere it shows them directly.
   **New machine** shows three steps: install macrod with the shown `curl … |
   sh` (macOS, Linux) or `irm … | iex` (Windows) command, run `macrod` and
   configure your agent in Quickstart, then enter your pairing
@@ -915,7 +971,7 @@ the shimmer.
   This works in herdr 0.9 and in the herdr app (herdr-core, which names its `hc` in each terminal's `HC_BIN`),
   where session tabs open in macrod's space. Under herdr-core, Codex reports no
   status, so its permission prompts must be answered in Herdr; see "Herdr
-  versions" in `crates/ai/teammates/macrod/README.md`.
+  versions" in `crates/ai/macrod/README.md`.
   Native Herdr sessions offer `/compact`, `/init`, and `/fast` in the slash menu;
   Codex also offers `/ultrafast`. Macro confirms delivery of speed commands;
   check their result and any confirmation in Herdr. For Claude, use `/fast on`
@@ -1832,8 +1888,8 @@ marked done.
 
 ## Notification settings for one agent session
 
-Behind `enable-agent-session-notification-settings` (on in local development;
-`VITE_ENABLE_AGENT_SESSION_NOTIFICATION_SETTINGS` overrides it), a session's
+Behind `enable-agent-session-notification-settings` (locally, set in the
+stack's flagPig dashboard), a session's
 entity menu (right-click its row in the Agents list or Home, or the open
 session's title menu caret) has **Notification settings**, in a group of its
 own between separators, with the current choice under its name. On a phone the
@@ -1926,13 +1982,13 @@ suggestions. There is only ever one Macro entry in the mention menu.
 
 ## Agent sessions
 
-With `enableAgentSessionActivity`, an open floating details panel stays open
+An open floating details panel stays open
 when the transcript is clicked in panes at least 900px wide. The transcript and
 composer clear its width, and the panel's open state is remembered. In narrower
 panes, clicking outside the panel closes it.
 
 An agent session is `/app/agent/<uuid>`. The composer placeholder is
-**`Message the agent, @mention anything`**. Creating one (`c` then `a`, or
+**`Message the agent, @mention anything`**. Creating one (`c` then `a` with search mode off, or
 `Create` → `Agent`) leaves that composer focused. Type `/` to
 open sections for **Skills**, **Connections**, **Pull requests**, and **Commands**.
 Skills are available even before the connected agent advertises commands.
@@ -2014,7 +2070,8 @@ coderabbitai** naming the sender), a pass/fail pill when the event carries a
 `conclusion` (or a pull request `action` other than created), the body, and
 chips for the repository, branch, short commit, pull request (`#N`) and check
 count, plus **Open** for the event's or comment's link (repository, commit
-and pull request chips open GitHub). Cursor's escaped XML body is decoded; a
+chips open GitHub; the pull request chip opens the PR in Macro once synced,
+otherwise GitHub). Cursor's escaped XML body is decoded; a
 GitHub body (a whole PR comment) renders as markdown, cleaned as the PR block
 cleans comments, and other sources' bodies stay plain text. A body more than
 60px past 240px starts collapsed to 240px behind **Show more**; opening a
@@ -2045,11 +2102,13 @@ rename dialog. Do not expect a tap on the name itself to start
 an inline edit.
 
 When the session has opened a pull request, a compact `#N` status chip
-appears in the header (top right) and in the side-panel Details. Click it
-to open the pull request on GitHub; once GitHub has synced it, the chip
-previews it on hover. The icon and status word follow open / merged /
-closed. Merging happens from the PR entity's top bar or from a channel
-Magic Chip's PR row, not from this header chip.
+appears in the header (top right) and in the side-panel Details. Until
+GitHub has synced the PR, clicking it opens the pull request on GitHub; once
+synced, the chip previews it on hover (with **Open on GitHub**) and a click
+opens the PR view in a new split beside the session (in place on a phone).
+The icon and status word follow open / merged / closed. Merging happens from
+the PR entity's top bar or from a channel Magic Chip's PR row, not from this
+header chip.
 
 Agent prose sets the documents, sessions, pull requests, and contacts it
 mentions in the accent color, as people mentions already are.
@@ -2315,7 +2374,9 @@ stays aligned when earlier diffs finish rendering. Wheel, pointer, or keyboard
 interaction releases the anchor for manual scrolling; refreshing files does not
 jump back to an unchanged selection. Its header row
 (`[role="group"][aria-label="Changes controls"]`) has no visible Changes title.
-It shows `head → base · #N` as one plain-text GitHub link (**View pull request #N**),
+It shows `head → base · #N` as one plain-text button (**View pull request #N**) that
+opens the PR in Macro once synced, as other Macro items open (otherwise GitHub; hosts
+that open PRs only on GitHub show a GitHub link instead),
 with an underline on hover and no icon or pill background. The header Changes toggle
 has no diff totals and becomes icon-only below 28rem of header width, retaining
 its accessible name, tooltip, and pressed state. When open, accent text and a tinted
@@ -2405,7 +2466,7 @@ or failed GitHub request never falls back to estimated transcript totals.
 
 While the pane is closed and a capture has files, a **Changes ready to
 review** card sits above the composer with **Review changes**, **Pull request
-#N** (opens GitHub), and **Dismiss**. With no linked PR, the pane explains
+#N** (opens the PR in Macro once synced, otherwise GitHub), and **Dismiss**. With no linked PR, the pane explains
 that a GitHub PR is required. Ask the agent to open one and register its URL
 with `set_pull_request`, then use **Refresh changes**. An unavailable or
 oversized PR is explained in the pane; there is no branch or container fallback.
@@ -2552,10 +2613,9 @@ must stay hidden; subsequent live messages must still appear.
   becomes the next user message in the transcript.
 - Keyboard: Up at the very start of the composer input opens the bottom
   (next-to-send) queue row for editing; further Up presses walk toward newer entries,
-  Down walks back and past the bottom row returns to the input. The queued-message
-  fixture at `apps/web/src/features/block-agent/browser-test/queued.html` renders
-  these rows over the real composer, with `?count=N` entries. With an empty composer the
-  busy action is Stop, and a plain Enter steers the top (newest) row, once per press;
+  Down walks back and past the bottom row returns to the input. With an empty
+  composer the busy action is Stop, and a plain Enter steers the top (newest)
+  row, once per press;
   otherwise the queue drains in order, oldest first,
   as each turn ends. Steer on a queued row is the interrupt for that one message. Each
   Steer shows its message as a pending bubble at once and drops its row; consecutive
@@ -2576,7 +2636,7 @@ must stay hidden; subsequent live messages must still appear.
   shows the agent's rule text as its tooltip. `More options` holds any further
   remembered choices with their full rule text. Native Herdr sessions (Claude
   Code or Codex in herdr) offer `Always allow` for recognized approval
-  dialogs; see `crates/ai/teammates/macrod/README.md`. Channel Magic Chips expose the same
+  dialogs; see `crates/ai/macrod/README.md`. Channel Magic Chips expose the same
   approval card in place of their loading state, alongside existing questions.
   Only authenticated users with **Edit** or **Owner** session access may answer;
   bot, harness, and internal-service credentials cannot approve on their behalf.
@@ -2613,8 +2673,9 @@ Every model control — production chat, the agent composer, running sessions,
 and the default-model fields in Settings — is the same `ModelCatalogPicker`: a
 searchable popover on desktop and a searchable `Choose a model` bottom sheet on
 touch devices, both with **Suggested** first and the complete provider catalog
-behind **More models**. Tapping or choosing a model applies it and closes the
-menu. Locked models stay listed, dimmed with a lock, and open the upgrade flow.
+behind **More models**. Its Suggested lists the newest release of each model
+line in the catalog; a default saved in Settings is that concrete release.
+Tapping or choosing a model applies it and closes the menu. Locked models stay listed, dimmed with a lock, and open the upgrade flow.
 
 On phones, the chat model control appears as a provider icon while the software
 keyboard is open. Its accessible name is `Choose model, <model name>`.
@@ -2753,11 +2814,17 @@ permissions before inference, including after a plan downgrade. Permission
 lookup failures prevent inference. Paid users retain the full supported catalog.
 Cursor and paired external runtimes keep their own model rules.
 
-The gated dev catalog can add **Gemini 4 Neon** and **Gemini 4 Carbon** under
+The Gemini 4 catalog adds **Gemini 4 Neon** and **Gemini 4 Carbon** under
 Google for paid Macro users. Carbon becomes eligible on December 1, 2026 UTC.
 Any conversation can switch to Neon or Carbon, including one another model
 replied in or one that was compacted. If a saved Neon or Carbon selection
 becomes unavailable, choose another model before sending.
+
+The catalog is on wherever the `agent-harness-service` Doppler config sets
+`GOOGLE_GEMINI_FRONTIER_API_KEY`, and always off locally. The service reads it
+only at startup, so restart it after changing it. When Neon or Carbon is
+missing from the picker, check that key in that environment, that the owner is
+on a paid plan, and that the agent doesn't run on its own provider key.
 
 To verify, start a Macro conversation as a free user with a previously saved
 paid-model preference: the composer should show Gemini and send that model.
@@ -2929,6 +2996,10 @@ Multiple drafts appear as a deck with subtle card edges behind the active compos
 The position button opens a searchable list of recipients/subjects or event
 titles/times. Only the active composer is mounted. A single email or event has no
 deck header, position counter, navigation, or batch action.
+Opening an email review imports its body locally without saving an edit.
+Verify this with both Markdown and saved HTML: wait beyond the edit debounce,
+then reload; neither open should write. Typing still saves, and sending an
+untouched Markdown draft must save its rendered HTML before submission.
 Navigation and batch submission save the visible editor first. In an import plan,
 untick every source, tick them back, then approve immediately: the imported set
 must match the restored selections. Repeat while the exclusion save is still in
@@ -2976,6 +3047,18 @@ with what happened (from the failure's kind, never the raw error) and
 expired or unusable. Dismissing it keeps that line and shows no plan rows.
 Approving a plan that is no longer ready (it failed, or a newer plan replaced
 it) is refused on the card and in chat, and nothing is written.
+A CRM deletion review (`crm_deletion`) is one card: the companies and people
+the agent named, the counts and **Block mail from** choice CRM's **Delete**
+asks with (counted as the acting account when it was presented), **Dismiss**
+and **Delete**. Only **Delete** on the card approves it; a yes in chat is
+refused, and the agent is told to point at the card. If the records changed
+since they were counted, nothing is deleted: the card shows the new counts and
+why, and waits for **Delete** again. After a deletion approved on the card, the
+splits showing what went close and CRM reads again, as after **Delete**. With
+`enable-crm-record-deletion` off, the card says deleting isn't turned on and
+offers only **Dismiss**. If the CRM didn't answer a **Delete**, the card says
+so and keeps **Block mail from** as sent until **Delete** again confirms it. A
+review kind this app doesn't know shows a one-line notice instead of a card.
 These events create no user bubble; events without an existing card use a
 quiet timeline row.
 The agent can read final drafts and confirmed outcomes through **GetReview**.
@@ -2988,11 +3071,11 @@ For browser verification, inspect email stacks without clicking Send, or dismiss
 a harmless draft to verify outcome context without sending. Confirm edits survive
 navigation and page reload,
 that a single draft has no stack controls, that a batch's picker finds drafts,
-that chat remains usable, and that another account cannot submit. Sending an email or
+that chat remains usable, and that another account cannot submit. For a CRM
+deletion card, name only throwaway records, and check that a teammate's
+private record makes the agent's request fail instead of showing. Sending an email or
 creating an event is a real action, including from a local app connected to dev.
-The backend-free browser regression for polling, announced revisions,
-presentation, and typing during a save is `bunx playwright test --config src/features/email-compose/browser-test/playwright.app.config.ts agent-review`
-(from `apps/web`).
+
 ## Agent reasoning effort
 
 Open the unified Agents card to change Thinking or Speed, or press its model
@@ -3054,7 +3137,7 @@ tasks · 3 projects", "Jira import finished"). The row never shows the
 report's error text. The row stays on one line and
 truncates on phones.
 
-The desktop Agents sidebar New menu offers Conversation, Work agent, Coding agent, and Routine, with short descriptions. Conversation opens the existing composer; Work agent and Coding agent open the agent editor with that kind preselected, including when a runtime setup page was previously open. Routine opens its unsaved composer. Canceling creation returns to the existing management flow.
+The desktop Agents sidebar New menu offers Conversation, Work agent, Coding agent, and Routine. Conversation opens the existing composer; Work agent and Coding agent open the agent editor with that kind preselected, including when a runtime setup page was previously open. Routine opens its unsaved composer. Canceling creation returns to the existing management flow.
 
 
 ## Explicit memory and activity

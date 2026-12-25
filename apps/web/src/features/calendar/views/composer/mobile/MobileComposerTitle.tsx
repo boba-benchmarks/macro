@@ -13,8 +13,9 @@ export function MobileComposerTitle(
   return (
     <SheetGroup>
       <SheetRow
-        icon={props.icon ?? <CalendarSwatch color={model.calendarColor()} />}
+        icon={props.icon ?? <CalendarSwatch color={model.eventColor()} />}
       >
+        {/* Return puts the keyboard away, and the sheet opens without it. */}
         <ComposerTitle
           autofocus={false}
           submitOnEnter={false}

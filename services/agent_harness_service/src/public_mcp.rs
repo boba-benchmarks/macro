@@ -15,6 +15,7 @@ use anyhow::Context;
 use macro_auth::middleware::decode_jwt::JwtValidationArgs;
 use mcp_auth_proxy::{
     domain::{
+        models::MicrosoftSignIn,
         redirect_uri::RedirectUriPolicy,
         resource::McpResources,
         service::{McpAuthProxyService, McpAuthProxyServiceDeps, McpAuthProxyServiceImpl},
@@ -25,6 +26,7 @@ use mcp_auth_proxy::{
         postgres::PostgresAuthStore,
         redis::{RedisClientRegistry, RedisInflightAuth},
         redis_cutover::{RedisCutoverAuthStore, backfill_from_redis},
+        sign_in_budgets::RateLimitedSignInBudgets,
     },
 };
 use rmcp::transport::streamable_http_server::{
@@ -64,6 +66,7 @@ pub async fn router(
     background_tasks: tokio_util::task::TaskTracker,
     cancellation: tokio_util::sync::CancellationToken,
     code_mode: Option<PublicCodeMode>,
+    microsoft_sign_in: MicrosoftSignIn,
     rollout: crate::anthropic_gateway::brain::BrainRollout,
 ) -> anyhow::Result<axum::Router> {
     let public_url = service_urls::McpPublicUrl::new()?;
@@ -74,6 +77,7 @@ pub async fn router(
         db.clone(),
         kms,
         jwt_args.clone(),
+        microsoft_sign_in,
     )
     .await?;
     // Agent teammates' brains authenticate with their own Macro API key; no
@@ -84,7 +88,7 @@ pub async fn router(
         ),
         rollout,
     ));
-    let analytics = build_analytics(config, db);
+    let analytics = build_analytics(config, service_urls::PosthogUrl::new()?, db);
     let item_base_url = service_urls::AppServiceUrl::new()?.to_string();
     let static_file_base_url =
         url::Url::parse(service_urls::StaticFileServiceUrl::new()?.as_ref())?;
@@ -173,6 +177,7 @@ async fn build_auth_proxy(
     db: sqlx::PgPool,
     kms: Arc<dyn macro_kms::Kms>,
     jwt_args: JwtValidationArgs,
+    microsoft_sign_in: MicrosoftSignIn,
 ) -> anyhow::Result<(
     McpAuthProxyServiceImpl<RedisCutoverAuthStore>,
     impl Future<Output = ()> + Send + 'static,
@@ -228,6 +233,11 @@ async fn build_auth_proxy(
     let redis_client = redis::Client::open(config.redis_uri.as_ref().to_owned())
         .context("failed to initialize redis client for MCP auth proxy")?;
     let legacy_clients = Arc::new(RedisClientRegistry::new(redis_client.clone()));
+    let sign_in_budgets = RateLimitedSignInBudgets::new(rate_limit_core::RateLimitServiceImpl {
+        repo: rate_limit_outbound::redis::RedisRateLimitAdapter {
+            redis: redis_client.clone(),
+        },
+    });
     let macro_api_tokens = macro_api_tokens::SignedMacroApiTokens {
         signer: agent_egress_outbound::macro_mcp::MacroApiTokenSigner::new(
             db.clone(),
@@ -269,26 +279,24 @@ async fn build_auth_proxy(
         refresh_token_bindings: store,
         oauth_provider: Arc::new(auth_provider),
         email_codes: Arc::new(email_codes),
+        sign_in_budgets: Arc::new(sign_in_budgets),
         resources,
         macro_api_tokens: Arc::new(macro_api_tokens),
-    });
+        microsoft_sign_in,
+    })?;
     Ok((auth_proxy, backfill))
 }
 
-/// PostHog MCP analytics when `POSTHOG_API_KEY` is set; otherwise disabled.
-fn build_analytics(config: &Config, db: sqlx::PgPool) -> McpAnalytics {
-    let Some(api_key) = config.posthog_api_key.value() else {
-        tracing::info!("POSTHOG_API_KEY unset; MCP analytics disabled");
-        return McpAnalytics::disabled();
-    };
+/// PostHog MCP analytics.
+fn build_analytics(
+    config: &Config,
+    url: service_urls::PosthogUrl,
+    db: sqlx::PgPool,
+) -> McpAnalytics {
     let client = AnalyticsClient::new(AnalyticsClientConfig {
         posthog: Some(PostHogConfig {
-            api_key: api_key.to_owned(),
-            host: config
-                .posthog_host
-                .value()
-                .unwrap_or("https://us.i.posthog.com")
-                .to_owned(),
+            api_key: config.posthog_api_key.as_ref().to_owned(),
+            host: url,
         }),
         ..AnalyticsClientConfig::default()
     });

@@ -1,7 +1,9 @@
+import { t } from '@app/lib/i18n';
 import PushPinIcon from '@icon/system/regular/push-pin.svg';
 import PushPinSlashIcon from '@icon/system/regular/push-pin-slash.svg';
 import TrashIcon from '@icon/system/regular/trash.svg';
 import { usePropertiesContext } from '@property/context/PropertiesContext';
+import { SYSTEM_PROPERTY_IDS } from '@property/identifiers';
 import type { Property } from '@property/types';
 import { Button } from '@ui';
 import {
@@ -48,6 +50,12 @@ type PropertyRowActionsProps = {
 const PropertyRowActionsContext =
   createContext<PropertyRowActionsContextValue>();
 
+const TASK_STATE_DEFINITION_IDS = new Set<string>([
+  SYSTEM_PROPERTY_IDS.STATUS,
+  SYSTEM_PROPERTY_IDS.DEPENDS_ON,
+  SYSTEM_PROPERTY_IDS.BLOCKING,
+]);
+
 export function isPendingProperty(property: Property): boolean {
   return property.propertyId.startsWith('pending:');
 }
@@ -76,11 +84,22 @@ function PropertyRowActionsProvider(props: PropertyRowActionsProps) {
     Boolean(
       props.onPropertyPinned && ctx.onPropertyUnpinned && ctx.pinnedPropertyIds
     );
-  const canRemove = () =>
-    props.canRemoveFromEntity &&
-    ctx.canEdit &&
-    !props.property.isMetadata &&
-    (isPendingProperty(props.property) || Boolean(ctx.removeProperty));
+  const canRemove = () => {
+    // Task state stays attached. Relationship editors clear values through the
+    // atomic task mutation, which includes reciprocal cache effects.
+    if (
+      ctx.entityType === 'TASK' &&
+      TASK_STATE_DEFINITION_IDS.has(props.property.propertyDefinitionId)
+    ) {
+      return false;
+    }
+    return (
+      props.canRemoveFromEntity &&
+      ctx.canEdit &&
+      !props.property.isMetadata &&
+      (isPendingProperty(props.property) || Boolean(ctx.removeProperty))
+    );
+  };
   const isPinned = () =>
     ctx.pinnedPropertyIds?.().includes(props.property.propertyId) ?? false;
   const canPin = () =>
@@ -90,7 +109,10 @@ function PropertyRowActionsProvider(props: PropertyRowActionsProps) {
       ? isPinned()
       : !isPendingProperty(props.property) ||
         props.canPinPendingProperty === true);
-  const pinLabel = () => (isPinned() ? 'Unpin from title' : 'Pin below title');
+  const pinLabel = () =>
+    isPinned()
+      ? t('taskProperties.unpinFromTitle')
+      : t('taskProperties.pinBelowTitle');
 
   const stopRowInteraction = (event: MouseEvent) => {
     event.preventDefault();
@@ -243,8 +265,8 @@ function PropertyRemoveAction() {
         variant="danger-ghost"
         size="icon-xs"
         data-property-row-action
-        tooltip="Remove from entity"
-        aria-label="Remove from entity"
+        tooltip={t('taskProperties.removeFromEntity')}
+        aria-label={t('taskProperties.removeFromEntity')}
         disabled={actions.isSaving()}
         class="transition pointer-events-none opacity-0 group-hover/property-row:pointer-events-auto group-hover/property-row:opacity-100 group-focus-within/property-row:pointer-events-auto group-focus-within/property-row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 touch:pointer-events-auto touch:opacity-100"
         onMouseDown={actions.stopRowInteraction}

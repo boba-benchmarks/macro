@@ -94,6 +94,7 @@ fn system_bot(bot_id: BotId) -> Bot {
 
 fn message(mentions: Vec<SimpleMention>) -> MessagePostedMetadata {
     MessagePostedMetadata {
+        silent: false,
         parent: messages_core::models::MessageParent::Channel(Uuid::from_u128(1)),
         message_id: Uuid::from_u128(2),
         thread_id: Some(Uuid::from_u128(3)),
@@ -134,6 +135,7 @@ fn session(id: AgentSessionId, bot_id: BotId) -> AgentSession {
         external: None,
         status: SessionStatus::NoMessages,
         runtime_credential_stale: false,
+        parent_session_id: None,
         created_at: Utc::now(),
         modified_at: Utc::now(),
         source: agent_session_core::model::SessionSource::User,

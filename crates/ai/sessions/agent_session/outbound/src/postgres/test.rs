@@ -882,6 +882,49 @@ async fn user_coding_preferences_default_off_and_upsert_both_fields(pool: PgPool
 }
 
 #[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn user_agent_defaults_are_unset_until_saved_and_replace_both_modes(pool: PgPool) {
+    let repo = test_repo(&pool);
+    insert_user(&pool, OWNER).await;
+    let owner = user_id(OWNER);
+
+    assert_eq!(
+        repo.user_agent_defaults(&owner).await.expect("missing row"),
+        AgentDefaults::default()
+    );
+
+    let saved = AgentDefaults {
+        chat: Some(AgentDefault {
+            agent_id: "macro".to_owned(),
+            model: Some("anthropic/claude-opus-5-5".to_owned()),
+        }),
+        code: Some(AgentDefault {
+            agent_id: "7d2f1c3a-1e4b-4a8f-9c6d-5b3e2a1f0c9d".to_owned(),
+            model: None,
+        }),
+    };
+    repo.set_user_agent_defaults(&owner, saved.clone())
+        .await
+        .expect("insert");
+    assert_eq!(
+        repo.user_agent_defaults(&owner).await.expect("inserted"),
+        saved
+    );
+
+    // Clearing one mode keeps nothing of it behind.
+    let chat_only = AgentDefaults {
+        code: None,
+        ..saved
+    };
+    repo.set_user_agent_defaults(&owner, chat_only.clone())
+        .await
+        .expect("replace");
+    assert_eq!(
+        repo.user_agent_defaults(&owner).await.expect("replaced"),
+        chat_only
+    );
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
 async fn get_missing_session_errors(pool: PgPool) {
     let repo = test_repo(&pool);
     let missing = AgentSessionId::new();
@@ -1039,6 +1082,49 @@ async fn find_for_thread_matches_the_originating_thread_and_bot(pool: PgPool) {
         .await
         .expect("look up an unrelated thread");
     assert!(matches!(wrong_thread, ThreadSession::None));
+}
+
+#[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
+async fn a_session_on_a_thread_parked_in_the_crm_trash_reads_without_a_parent(pool: PgPool) {
+    let repo = test_repo(&pool);
+    let bot = create_test_bot(&pool).await;
+    let record = macro_uuid::generate_uuid_v7();
+    let thread = macro_uuid::generate_uuid_v7();
+    let originating_message = macro_uuid::generate_uuid_v7();
+    for (id, thread_id) in [(thread, None), (originating_message, Some(thread))] {
+        sqlx::query!(
+            "INSERT INTO comms_messages (id, parent_entity_type, parent_entity_id, thread_id, sender_id, content)
+             VALUES ($1, 'crm_company_removed', $2::uuid::text, $3, 'macro|agent-session-thread-owner@example.com', '')",
+            id,
+            record,
+            thread_id,
+        )
+        .execute(&pool)
+        .await
+        .expect("park a CRM discussion thread");
+    }
+
+    let session = create_session(
+        &repo,
+        new_session(bot, Some(thread), Some(originating_message)),
+    )
+    .await;
+    assert_eq!(session.thread_parent, None);
+    let found = repo
+        .find_for_thread(Some(thread), Some(bot))
+        .await
+        .expect("find the session on a parked thread");
+    let ThreadSession::CreatedFromThread(matched) = found else {
+        panic!("expected the originating-thread session, got {found:?}");
+    };
+    assert_eq!(matched.thread_parent, None);
+    assert_eq!(
+        AgentSessionRepo::get(&repo, session.id)
+            .await
+            .expect("read the session")
+            .thread_parent,
+        None
+    );
 }
 
 #[sqlx::test(migrator = "MACRO_DB_MIGRATIONS")]
@@ -2786,6 +2872,7 @@ async fn a_document_session_preserves_its_origin_and_inherits_live_document_acce
             parent: parent.clone(),
             actor: OWNER.to_owned().try_into().unwrap(),
             triggered_via: None,
+            account_manager_grant_id: None,
             triggered_by: None,
             input: PostMessage {
                 id: None,

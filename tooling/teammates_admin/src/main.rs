@@ -1,6 +1,6 @@
 //! `teammates_admin`: the one operator CLI for agent teammates:
-//! `teammates_admin --env <local|dev|prod> <area> <verb>`. Every area but
-//! `channels` is a thin client of the control plane's one endpoint. Output
+//! `teammates_admin --env <local|dev|prod> <area> <verb>`. Most areas call
+//! the harness control plane. Output
 //! is a table, or JSON with `--json`; the exit code says how a run ended
 //! ([`cli::Exit`]). See `AGENTS.md` for the rules every subcommand keeps.
 
@@ -8,6 +8,8 @@
 
 #[cfg(feature = "operator")]
 mod agents;
+#[cfg(feature = "operator")]
+mod brain_migrations;
 #[cfg(feature = "operator")]
 mod channels;
 #[cfg(feature = "operator")]
@@ -48,7 +50,7 @@ use crate::cli::{Context, Env};
 struct Cli {
     /// The environment to act on. Required: nothing defaults to prod.
     #[cfg(feature = "operator")]
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum)]
     env: Option<Env>,
     /// Print the outcome as JSON, for scripts.
     #[cfg(feature = "operator")]
@@ -77,6 +79,9 @@ enum OperatorCommand {
     /// Agent teammates: list, show, remove on the owner's behalf, restart.
     #[command(subcommand)]
     Agents(agents::AgentCommandLine),
+    /// Read teammates' brain migration answers.
+    #[command(subcommand)]
+    BrainMigrations(brain_migrations::BrainMigrationCommand),
     /// Firecracker hosts: list, show, register, edit.
     #[command(subcommand)]
     Hosts(hosts::HostCommandLine),
@@ -118,13 +123,6 @@ async fn main() -> ExitCode {
 
 #[cfg(feature = "operator")]
 async fn operate(env: Option<Env>, json: bool, command: OperatorCommand) -> ExitCode {
-    #[cfg(feature = "release")]
-    let command = match command {
-        OperatorCommand::Runtime(runtime::RuntimeCommandLine::Publish(args)) => {
-            return finish(runtime::release(args).await);
-        }
-        command => command,
-    };
     let Some(env) = env else {
         eprintln!("give --env local, dev or prod: nothing defaults to an environment");
         return cli::Exit::Usage.code();
@@ -136,15 +134,14 @@ async fn operate(env: Option<Env>, json: bool, command: OperatorCommand) -> Exit
     let outcome = match command {
         OperatorCommand::Status => status::run(context).await,
         OperatorCommand::Agents(command) => agents::run(command, context).await,
+        OperatorCommand::BrainMigrations(command) => brain_migrations::run(command, context).await,
         OperatorCommand::Hosts(command) => hosts::run(command, context).await,
         OperatorCommand::Computers(command) => computers::run(command, context).await,
         OperatorCommand::Proxies(command) => proxies::run(command, context).await,
         OperatorCommand::Runtime(command) => runtime::run(command, context).await,
         OperatorCommand::Images(command) => images::run(command, context).await,
         OperatorCommand::Mail(command) => mail::run(command, context).await,
-        OperatorCommand::Channels(command) => channels::run(command, context.env)
-            .await
-            .map_err(Into::into),
+        OperatorCommand::Channels(command) => channels::run(command, context).await,
     };
     finish(outcome)
 }

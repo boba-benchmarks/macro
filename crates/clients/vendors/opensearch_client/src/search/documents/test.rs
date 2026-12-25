@@ -155,6 +155,85 @@ fn excluded_sub_types_leave_those_documents_out() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_build_bool_query_keeps_only_email_attachments() -> anyhow::Result<()> {
+    for mode in [
+        DocumentSearchMode::Content,
+        DocumentSearchMode::Name,
+        DocumentSearchMode::NameContent,
+    ] {
+        let builder = DocumentQueryBuilder::new(vec!["foo".to_string()])
+            .match_type("partial")
+            .user_id("alice")
+            .mode(mode)
+            .email_attachment(Some(true));
+
+        let json = builder.build_bool_query()?.build().to_json();
+        let filter = json["bool"]["filter"].as_array().expect("filter array");
+        assert!(
+            filter.contains(&serde_json::json!({"term": {"is_email_attachment": true}})),
+            "attachments-only should filter the parent on the flag in {mode:?}: {filter:?}"
+        );
+        assert!(json["bool"].get("must_not").is_none(), "{mode:?}: {json:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_build_bool_query_leaves_out_email_attachments_with_a_must_not() -> anyhow::Result<()> {
+    for mode in [
+        DocumentSearchMode::Content,
+        DocumentSearchMode::Name,
+        DocumentSearchMode::NameContent,
+    ] {
+        let builder = DocumentQueryBuilder::new(vec!["foo".to_string()])
+            .match_type("partial")
+            .user_id("alice")
+            .mode(mode)
+            .email_attachment(Some(false));
+
+        let json = builder.build_bool_query()?.build().to_json();
+        // must_not on true, never a filter on false: a parent indexed before the
+        // flag existed has no field and must still match.
+        assert_eq!(
+            json["bool"]["must_not"],
+            serde_json::json!([{"term": {"is_email_attachment": true}}]),
+            "{mode:?}"
+        );
+        let filter = json["bool"]["filter"].as_array().expect("filter array");
+        assert!(
+            !filter.iter().any(|f| f
+                .get("term")
+                .and_then(|t| t.get("is_email_attachment"))
+                .is_some()),
+            "no filter on the flag itself in {mode:?}: {filter:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_build_bool_query_without_the_attachment_filter_ignores_the_flag() -> anyhow::Result<()> {
+    for mode in [
+        DocumentSearchMode::Content,
+        DocumentSearchMode::Name,
+        DocumentSearchMode::NameContent,
+    ] {
+        let builder = DocumentQueryBuilder::new(vec!["foo".to_string()])
+            .match_type("partial")
+            .user_id("alice")
+            .mode(mode);
+
+        let json = builder.build_bool_query()?.build().to_json();
+
+        assert!(
+            !json.to_string().contains("is_email_attachment"),
+            "no clause on the flag in {mode:?}: {json:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_build_bool_query_join_shape_has_inner_hits() -> anyhow::Result<()> {
     let builder = DocumentQueryBuilder::new(vec!["foo".to_string(), "bar".to_string()])
         .match_type("partial")
@@ -259,6 +338,7 @@ fn test_build_bool_query_property_filters_emit_nested() -> anyhow::Result<()> {
         .property_filters(vec![
             PropertyFilterArg {
                 definition_id: "00000001-0000-0000-0000-000000000002".to_string(),
+                status_categories: Vec::new(),
                 values: vec![
                     "00000001-0000-0000-0002-000000000001".to_string(),
                     "00000001-0000-0000-0002-000000000004".to_string(),
@@ -268,6 +348,7 @@ fn test_build_bool_query_property_filters_emit_nested() -> anyhow::Result<()> {
             },
             PropertyFilterArg {
                 definition_id: "00000001-0000-0000-0000-000000000001".to_string(),
+                status_categories: Vec::new(),
                 values: vec!["macro|alice@example.com".to_string()],
                 date_range: None,
                 has_date: None,
@@ -309,6 +390,7 @@ fn test_build_bool_query_property_filter_empty_values_skipped() -> anyhow::Resul
         .user_id("alice")
         .property_filters(vec![PropertyFilterArg {
             definition_id: "00000001-0000-0000-0000-000000000002".to_string(),
+            status_categories: Vec::new(),
             values: vec![],
             date_range: None,
             has_date: None,
@@ -455,6 +537,7 @@ fn date_property_filters_constrain_candidates_before_search_pagination() -> anyh
         chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&chrono::Utc);
     let arg = PropertyFilterArg {
         definition_id: "00000001-0000-0000-0000-000000000004".into(),
+        status_categories: Vec::new(),
         values: vec![],
         date_range: Some(PropertyDateRange {
             start: Some(start),
@@ -520,6 +603,7 @@ fn open_date_ranges_only_emit_supplied_search_bounds() -> anyhow::Result<()> {
     ] {
         let query = build_property_filter(&PropertyFilterArg {
             definition_id: "00000001-0000-0000-0000-000000000004".to_owned(),
+            status_categories: Vec::new(),
             values: vec![],
             date_range: Some(PropertyDateRange { start, end }),
             has_date: None,
@@ -931,6 +1015,7 @@ fn a_left_out_term_drops_documents_it_matches_by_the_modes_fields() -> anyhow::R
 fn owners_and_property_matches_left_out_drop_those_documents() -> anyhow::Result<()> {
     let assignee = PropertyFilterArg {
         definition_id: "00000001-0000-0000-0000-000000000001".to_string(),
+        status_categories: Vec::new(),
         values: vec!["macro|alice@example.com".to_string()],
         date_range: None,
         has_date: None,

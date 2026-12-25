@@ -1,6 +1,10 @@
 //! Outbound infrastructure adapters.
+/// Authentication service call errors shared by the link adapters.
+pub mod auth_call;
 /// Nightly CRM cleanup effects.
 pub mod crm_cleanup;
+/// CRM population's pending entries, queue, slots and mailbox reads.
+pub mod crm_population;
 /// Email-owned invitation extraction.
 pub mod invitation_extraction;
 
@@ -36,6 +40,8 @@ pub mod message_source;
 
 /// Forwarded-attachment persistence facts.
 pub mod forwarded_attachments;
+pub(crate) mod label_catalog_look;
+pub(crate) mod label_rename;
 pub mod mailbox_settings;
 /// Provider reads of a user's newest inbox messages.
 pub mod recent_inbox;
@@ -71,7 +77,6 @@ pub mod sfs_deletion;
 /// URL-backed contact photos and self-contact refresh effects.
 pub mod sfs_upload;
 pub(crate) mod thread_reindex;
-pub mod user_deletion;
 
 /// Link-maintenance persistence, notifications, and temporary physical deletion.
 pub(crate) mod link_manager;

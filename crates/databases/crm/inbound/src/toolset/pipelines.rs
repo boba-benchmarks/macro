@@ -19,6 +19,7 @@ mod test;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::pipeline_workflows::models::PipelineSavedView;
 use ai_toolset::{AsyncToolCollection, ToolCallError};
 use bot_id::BotId;
 use macro_user_id::user_id::MacroUserIdStr;
@@ -358,6 +359,8 @@ pub struct ToolPipeline {
     /// Its fields in column order; the first names the tracked record, or in a
     /// generic pipeline the entry itself.
     pub fields: Vec<ToolField>,
+    /// Saved views and current sort, shared by everyone using the view. All records is browser-local.
+    pub views: Vec<PipelineSavedView>,
     /// Its version now; pass as `baseVersion` to refuse an update if the
     /// pipeline changed in between.
     pub version: i64,
@@ -380,6 +383,11 @@ impl From<&PipelineOverview> for ToolPipeline {
                 .fields
                 .iter()
                 .map(|field| ToolField::for_pipeline(field, overview))
+                .collect(),
+            views: overview
+                .views
+                .iter()
+                .map(|view| PipelineSavedView::new(view, overview))
                 .collect(),
             version: overview.version.0,
         }
@@ -503,8 +511,8 @@ pub(crate) fn workflow_error(error: WorkflowError) -> ToolCallError {
         }
         WorkflowError::Pipeline(PipelineError::Invalid(message)) => (*message).to_owned(),
         WorkflowError::Pipeline(PipelineError::Database(DatabaseError::VersionConflict)) => {
-            "The pipeline changed since it was read, so nothing was written. Read the entries \
-             again with FindPipelineEntries and retry with its version."
+            "The pipeline changed during the call, so nothing was written. Read the entries \
+             again with FindPipelineEntries, then retry; a change uses the version it returns."
                 .to_owned()
         }
         WorkflowError::Pipeline(PipelineError::Database(

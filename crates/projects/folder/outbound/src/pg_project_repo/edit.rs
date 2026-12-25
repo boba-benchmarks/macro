@@ -26,7 +26,8 @@ pub(super) async fn edit_project(
             "parentId" AS parent_id,
             "createdAt"::timestamptz AS created_at,
             "updatedAt"::timestamptz AS updated_at,
-            "deletedAt"::timestamptz AS deleted_at
+            "deletedAt"::timestamptz AS deleted_at,
+            initiative_id
         "#,
         args.project_id,
         args.name.is_some(),
@@ -36,6 +37,19 @@ pub(super) async fn edit_project(
     )
     .fetch_one(transaction.as_mut())
     .await?;
+    if let (Some(initiative_id), Some(name)) = (row.initiative_id, args.name.as_deref()) {
+        sqlx::query!(
+            r#"
+            UPDATE initiative
+            SET name = $2, updated_at = NOW()
+            WHERE id = $1
+            "#,
+            initiative_id,
+            name,
+        )
+        .execute(transaction.as_mut())
+        .await?;
+    }
     let project = super::map_project(
         row.id,
         row.name,
@@ -44,6 +58,7 @@ pub(super) async fn edit_project(
         row.created_at,
         row.updated_at,
         row.deleted_at,
+        row.initiative_id,
     )?;
 
     if args.update_parent
@@ -62,28 +77,4 @@ pub(super) async fn edit_project(
         share::edit_project_share_permission(transaction, &args.project_id, permission).await?;
     }
     Ok(project)
-}
-
-pub(super) async fn is_project_recursively_nested(
-    transaction: &mut Transaction<'_, Postgres>,
-    project_id: &str,
-    parent_id: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar!(
-        r#"
-        WITH RECURSIVE descendants AS (
-            SELECT id FROM "Project" WHERE "parentId" = $1 AND "deletedAt" IS NULL
-            UNION ALL
-            SELECT child.id
-            FROM "Project" child
-            JOIN descendants parent ON child."parentId" = parent.id
-            WHERE child."deletedAt" IS NULL
-        )
-        SELECT ($1 = $2) OR EXISTS(SELECT 1 FROM descendants WHERE id = $2) AS "exists!"
-        "#,
-        project_id,
-        parent_id,
-    )
-    .fetch_one(transaction.as_mut())
-    .await
 }

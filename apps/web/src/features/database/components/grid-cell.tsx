@@ -61,6 +61,8 @@ export type DatabaseMentionPickerProps = {
   onSearchChange?: (search: string) => void;
   onSelect: (mention: DatabaseMention, direction?: 1 | -1) => void;
   onClose: (restoreFocus?: boolean) => void;
+  /** Tab or Shift+Tab out of the picker without choosing, keeping the value. */
+  onLeave?: (direction: 1 | -1) => void;
   /** Where the picker mounts in place of the page body. */
   mount?: HTMLElement;
 };
@@ -334,14 +336,28 @@ export function GridCell(props: GridCellProps) {
       originalValue: props.value,
     };
     setSelectedMention(preview);
-    setEditing(false);
-    setMentionOpen(false);
+    if (isEntity()) {
+      // Close the picker first: removing the focused editor under an open menu
+      // makes it close as if dismissed, and that takes focus back to the cell.
+      setMentionOpen(false);
+      setEditing(false);
+    } else {
+      // A text editor removed while the picker is open does not save its draft.
+      setEditing(false);
+      setMentionOpen(false);
+    }
     fireAndForget(writeMention(onMention, preview), 'database');
     if (direction && props.onNavigate?.(direction)) return;
     queueMicrotask(() => {
       if (direction) focusAdjacent(trigger, direction);
       else trigger?.focus();
     });
+  };
+  const leaveMention = (direction: 1 | -1) => {
+    setMentionOpen(false);
+    setEditing(false);
+    if (props.onNavigate?.(direction)) return;
+    queueMicrotask(() => focusAdjacent(trigger, direction));
   };
   const finishEdit = (restoreFocus = true) => {
     setEditing(false);
@@ -418,7 +434,12 @@ export function GridCell(props: GridCellProps) {
   );
 
   return (
-    <div ref={cell} class="relative grid min-w-0" style={editorStyle()}>
+    <div
+      ref={cell}
+      class="relative grid min-w-0"
+      style={editorStyle()}
+      data-editing={editing() || undefined}
+    >
       <Switch>
         <Match when={cellKind() === 'editing'}>{renderEditor()}</Match>
         <Match when={cellKind() === 'boolean'}>
@@ -463,21 +484,33 @@ export function GridCell(props: GridCellProps) {
             }}
             tabindex={-1}
             data-cell-display
-            class="px-2.5 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ink/50"
+            class="flex min-h-9 min-w-0 items-center px-2.5 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ink/50"
             classList={{
               'min-h-8 font-normal': look.property,
               'text-ink': look.ink,
             }}
           >
             <Show
-              when={props.value !== null}
+              when={databaseCellValues(props.value, props.column).some(
+                (value) => value !== null
+              )}
               fallback={<EmptyValue look={look}>{props.emptyLabel}</EmptyValue>}
             >
-              <SelectPill
-                label={String(props.value)}
-                column={props.column}
-                ink={look.ink}
-              />
+              <span class="flex min-w-0 flex-wrap gap-1">
+                <For
+                  each={databaseCellValues(props.value, props.column)
+                    .filter((value) => value !== null)
+                    .map(String)}
+                >
+                  {(value) => (
+                    <SelectPill
+                      label={value}
+                      column={props.column}
+                      ink={look.ink}
+                    />
+                  )}
+                </For>
+              </span>
             </Show>
           </div>
         </Match>
@@ -547,6 +580,9 @@ export function GridCell(props: GridCellProps) {
           },
           onSelect: selectMention,
           onClose: closeMention,
+          get onLeave() {
+            return isEntity() ? leaveMention : undefined;
+          },
         })}
       </Show>
     </div>
@@ -653,14 +689,19 @@ export function GridCellPreview(props: {
   /** Other row values, including the denomination of monetary cells. */
   rowCells?: Record<string, DatabaseCellValue>;
   canEdit: boolean;
+  renderMentionValue?: GridCellProps['renderMentionValue'];
+  /** Text shows on as many lines as it needs, as the live cell's does. */
+  wrap?: boolean;
 }) {
+  const value = createMemo(() => props.value);
+  const entityIds = createMemo(() => multiEntityIds(props.column, value()));
   const muted = () => !(props.canEdit && canEditCell(props.column));
   const kind = () =>
     match({
       boolean:
         props.column.dataType === 'BOOLEAN' && !props.column.isMultiSelect,
       option: isOptionColumn(props.column),
-      // A mention's label is read per record, which is the cost being saved.
+      // Scalar mentions defer their label lookup until the live cell mounts.
       mention:
         props.column.dataType === 'ENTITY' &&
         !props.column.isMultiSelect &&
@@ -707,6 +748,17 @@ export function GridCellPreview(props: {
             </Show>
           </span>
         </Match>
+        <Match when={entityIds()}>
+          {(ids) => (
+            <span class="flex min-h-9 min-w-0 items-center px-2.5 py-1.5 text-[13px] leading-5 text-ink-muted">
+              <MultiEntityValue
+                ids={ids()}
+                entityType={props.column.specificEntityType}
+                renderMentionValue={props.renderMentionValue}
+              />
+            </span>
+          )}
+        </Match>
         <Match when={kind() === 'date'}>
           <span class="flex min-h-9 min-w-0 items-center px-2.5 py-1.5 text-[13px] leading-5 whitespace-nowrap text-ink-muted">
             <span class="truncate">
@@ -722,13 +774,56 @@ export function GridCellPreview(props: {
               'font-medium': props.column.dataType === 'STRING',
             }}
           >
-            <span class="truncate">
+            <span
+              classList={{
+                truncate: !props.wrap,
+                'min-w-0 wrap-break-word': props.wrap,
+              }}
+            >
               {formatCellValue(props.column, props.value, props.rowCells)}
             </span>
           </span>
         </Match>
       </Switch>
     </div>
+  );
+}
+
+function multiEntityIds(
+  column: DatabaseViewColumn,
+  value: DatabaseCellValue
+): string[] | undefined {
+  if (column.dataType !== 'ENTITY' || !column.isMultiSelect || column.relation)
+    return undefined;
+  if (typeof value !== 'string') return [];
+
+  return databaseCellValues(value, column).filter((id): id is string => {
+    if (typeof id !== 'string' || !id.trim()) return false;
+    // The shared parser falls back to the original value for a legacy scalar.
+    // A broken JSON payload must not become an ID through that fallback.
+    return id !== value || !/^[[{"]/.test(id.trimStart());
+  });
+}
+
+function MultiEntityValue(props: {
+  ids: string[];
+  entityType: DatabaseViewColumn['specificEntityType'];
+  renderMentionValue?: GridCellProps['renderMentionValue'];
+}) {
+  return (
+    <Show
+      keyed
+      when={props.renderMentionValue && props.entityType}
+      fallback={<span class="truncate">{props.ids.join(', ')}</span>}
+    >
+      {(type) => (
+        <span class="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
+          <For each={props.ids}>
+            {(id) => <>{props.renderMentionValue?.(id, type)}</>}
+          </For>
+        </span>
+      )}
+    </Show>
   );
 }
 
@@ -776,8 +871,15 @@ function TextCell(props: {
 }) {
   // Refreshes rebuild row objects; only a changed value may rerun renderers and remount previews.
   const value = createMemo(() => props.value);
+  const entityIds = createMemo(() => multiEntityIds(props.column, value()));
   const formatted = () =>
+    entityIds()?.join(', ') ??
     formatCellValue(props.column, value(), props.rowCells);
+  const hasMentionLabel = () =>
+    props.hasResolvedMentionLabel ||
+    (!!entityIds()?.length &&
+      !!props.column.specificEntityType &&
+      !!props.renderMentionValue);
   const renderedValue = () => {
     const current = value();
     if (typeof current !== 'string') return formatted();
@@ -798,21 +900,21 @@ function TextCell(props: {
       class="flex w-full min-w-0 items-center rounded px-2.5 py-1.5 text-left text-[13px] leading-5 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ink/50"
       classList={textCellClassList(props.look, {
         editable: props.editable,
-        placeholder: value() === null && !props.mentionPreview,
+        placeholder:
+          (value() === null || entityIds()?.length === 0) &&
+          !props.mentionPreview,
         string: props.column.dataType === 'STRING',
       })}
       aria-label={
-        props.hasResolvedMentionLabel
+        hasMentionLabel()
           ? undefined
           : `${props.column.name}: ${props.mentionPreview?.mention.label || formatted() || props.emptyLabel || 'Empty'}${hint() ? `. ${hint()}` : ''}`
       }
-      aria-description={
-        props.hasResolvedMentionLabel && hint() ? hint() : undefined
-      }
+      aria-description={hasMentionLabel() && hint() ? hint() : undefined}
       aria-readonly={!props.editable}
       title={
         props.mentionPreview?.mention.label ||
-        (!props.isEntity && formatted()) ||
+        (!props.isEntity && !hasMentionLabel() && formatted()) ||
         undefined
       }
       onContextMenu={(event) => {
@@ -872,7 +974,7 @@ function TextCell(props: {
         }
       }}
     >
-      <Show when={props.hasResolvedMentionLabel}>
+      <Show when={hasMentionLabel()}>
         <span class="sr-only">{props.column.name}: </span>
       </Show>
       <span
@@ -892,6 +994,15 @@ function TextCell(props: {
         >
           <Match when={props.mentionPreview}>
             {(preview) => preview().mention.label}
+          </Match>
+          <Match when={entityIds()?.length ? entityIds() : undefined}>
+            {(ids) => (
+              <MultiEntityValue
+                ids={ids()}
+                entityType={props.column.specificEntityType}
+                renderMentionValue={props.renderMentionValue}
+              />
+            )}
           </Match>
           <Match
             when={

@@ -8,7 +8,7 @@ use super::{
     calendar_events::OrganizerCalendars,
     call_records::CallRecordSearchMode,
     documents::{DocumentSearchMode, DocumentTermMatching, PropertyFilterArg},
-    emails::{EmailLabelCondition, EmailSenderCondition, EmailTextCondition},
+    emails::{EmailLabelCondition, EmailSenderCondition, EmailTextCondition, NarrowedSender},
 };
 use crate::OpenSearchEntityType;
 
@@ -80,6 +80,9 @@ pub struct UnifiedDocumentSearchArgs {
     pub sub_types: Vec<String>,
     /// Sub types left out, such as tasks for a search of documents alone.
     pub excluded_sub_types: Vec<String>,
+    /// `Some(true)` keeps only email attachments, `Some(false)` leaves them
+    /// out, `None` doesn't filter on it.
+    pub is_email_attachment: Option<bool>,
     /// Which fields the terms match.
     pub mode: DocumentSearchMode,
     /// Property filters every hit must pass.
@@ -144,6 +147,8 @@ pub struct UnifiedEmailSearchArgs {
     pub label_conditions: Vec<EmailLabelCondition>,
     /// The senders every hit must, or must not, be from.
     pub sender_condition: Option<EmailSenderCondition>,
+    /// The one `from:` sender whose mail is narrowed to its newest threads.
+    pub narrowed_sender: Option<NarrowedSender>,
     /// Threads no hit may belong to.
     pub exclude_thread_ids: Vec<String>,
     /// Only messages sent at or after this time, in epoch milliseconds.

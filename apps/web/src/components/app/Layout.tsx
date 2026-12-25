@@ -90,6 +90,7 @@ import { installRowPress } from './mobile/rowPress';
 import { SwipeDownDismissKeyboard } from './mobile/SwipeDownDismissKeyboard';
 import { SessionExpiredRedirect } from './SessionExpiredRedirect';
 import { useCloseTabShortcut } from './tab-layout/close-tab-shortcut';
+import { DesktopTabRow } from './tab-layout/DesktopTabStrip';
 import { useAppSquishHandlers } from './useAppSquishHandlers';
 
 const StarterDatabase = lazy(async () => {
@@ -110,9 +111,9 @@ const WhatsAppHistoryImportPrompt = lazyNamed(
     import('@app/features/whatsapp-linked/components/history-import-prompt'),
   'WhatsAppHistoryImportPrompt'
 );
-const MacrodPairingApprover = lazyNamed(
-  () => import('@macro/tauri/MacrodPairingApprover'),
-  'MacrodPairingApprover'
+const LocalRuntimeHost = lazyNamed(
+  () => import('@app/features/local-runtime/local-runtime-host'),
+  'LocalRuntimeHost'
 );
 const PropertyEditorModal = lazyNamed(
   () => import('@app/features/property/editor/PropertyEditorModal'),
@@ -134,6 +135,10 @@ const CreateContactModal = lazyNamed(
 const CrmMergeModal = lazyNamed(
   () => import('@app/features/crm/crm-merge-dialog'),
   'CrmMergeModal'
+);
+// Staff devtools: the gate, the window and its tabs load apart from the app.
+const DevtoolsRoot = lazy(
+  () => import('@app/features/devtools/components/DevtoolsRoot')
 );
 
 /** True from the first time `opened` is, so a dialog loads on first open and can animate closed. */
@@ -200,6 +205,7 @@ export function RootFrame(props: ParentProps) {
         <Show when={hasOverlayTitleBar}>
           <DesktopTitleBar />
         </Show>
+        <DesktopTabRow />
         <BundleUpdateProgressBar />
         <Show when={paywallOpen()}>
           <Suspense fallback={null}>
@@ -216,6 +222,9 @@ export function RootFrame(props: ParentProps) {
         </div>
         <SwipeDownDismissKeyboard />
         <DevStatusBar />
+        <Suspense fallback={null}>
+          <DevtoolsRoot />
+        </Suspense>
       </div>
     </MobileSettingsProvider>
   );
@@ -306,7 +315,7 @@ export function AppChrome(props: ParentProps) {
           </Suspense>
           <GlobalBulkEditEntityModal />
           <Show when={isDesktopPlatform()}>
-            <MacrodPairingApprover />
+            <LocalRuntimeHost />
           </Show>
           <NativeShareSheet />
           <MacroMcpSetupModal />

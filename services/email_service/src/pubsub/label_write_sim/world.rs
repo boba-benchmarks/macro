@@ -234,6 +234,7 @@ impl World {
             .gmail_ops_retry_queue(&queues.ops_retry)
             .gmail_label_write_batches(label_write_batches)
             .email_backfill_queue(&format!("{services_url}/queue/backfill"))
+            .email_crm_population_queue(&format!("{services_url}/queue/crm-population"))
             .email_link_manager_queue(&format!("{services_url}/queue/link-manager"))
             .sfs_uploader_queue(&format!("{services_url}/queue/sfs"));
         let email_api = wiring::gmail_api(
@@ -274,8 +275,8 @@ impl World {
                     sqs_sdk.clone(),
                     format!("{services_url}/queue/contacts"),
                     // No flags: list-aware contacts messages stay off.
-                    macro_env::Environment::Develop,
                     None,
+                    feature_flags_core::FlagRefresh::default(),
                 )),
                 email_api.clone(),
                 wiring::redis_client(redis_client.clone()),
@@ -307,6 +308,7 @@ impl World {
                 crm_service.clone(),
                 broker.clone(),
                 false,
+                Default::default(),
                 retry_worker,
             )
         };
@@ -341,8 +343,8 @@ impl World {
                     sqs_sdk.clone(),
                     format!("{services_url}/queue/contacts"),
                     // No flags: list-aware contacts messages stay off.
-                    macro_env::Environment::Develop,
                     None,
+                    feature_flags_core::FlagRefresh::default(),
                 )),
                 email_api.clone(),
                 wiring::redis_client(redis_client.clone()),
@@ -596,7 +598,12 @@ impl World {
         }
         let threads: Vec<(String, bool, bool, bool, bool)> = sqlx::query_as(
             "SELECT t.provider_id, t.inbox_visible, t.is_read,
-                COALESCE(bool_or(f.in_inbox AND NOT f.in_sent AND NOT f.in_trash AND NOT f.in_junk), false),
+                COALESCE(bool_or(f.in_inbox AND NOT f.in_trash AND NOT f.in_junk AND (NOT f.in_sent OR EXISTS (
+                    SELECT 1 FROM email_message_recipients r
+                    JOIN email_contacts recipient ON recipient.id = r.contact_id
+                    JOIN email_contacts sender ON sender.id = m.from_contact_id
+                    WHERE r.message_id = m.id AND LOWER(recipient.email_address) = LOWER(sender.email_address)
+                ))), false),
                 COALESCE(bool_and(m.is_read), true)
              FROM email_threads t
              JOIN email_messages m ON m.thread_id = t.id

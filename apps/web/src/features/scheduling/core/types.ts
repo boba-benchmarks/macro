@@ -167,6 +167,13 @@ export type PublicProfile = {
   description: string;
   eventTypes: PublicEvent[];
 };
+/** The visitor's dates in a range that have a start time. */
+export type AvailableDays = {
+  /** Dates with a start time (YYYY-MM-DD in the visitor's zone), earliest first. */
+  days: string[];
+  /** The last date the link's booking horizon reaches: no later date has times. */
+  bookableThrough: string;
+};
 export type BookingRequest = {
   startsAt: string;
   name: string;
@@ -353,7 +360,7 @@ export function eventIdentityIssues(
 ): EventValidationIssue[] {
   const issues: EventValidationIssue[] = [];
   if (!event.title.trim())
-    issues.push({ field: 'title', message: 'Give this event a title.' });
+    issues.push({ field: 'title', message: 'Give this booking link a title.' });
   if (event.slug.trim()) {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(event.slug))
       issues.push({
@@ -361,7 +368,10 @@ export function eventIdentityIssues(
         message: 'Use lowercase letters, numbers, and hyphens for the link.',
       });
     else if (others.some((e) => e.id !== event.id && e.slug === event.slug))
-      issues.push({ field: 'slug', message: 'Another event uses this link.' });
+      issues.push({
+        field: 'slug',
+        message: 'Another booking link uses this link.',
+      });
   }
   return issues;
 }
@@ -381,7 +391,7 @@ export function eventDurationIssues(event: EventType): EventValidationIssue[] {
     ? [
         {
           field: 'durationMinutes',
-          message: 'Duration must be between 5 mins and 8 hours.',
+          message: 'Duration must be between 5m and 8h.',
         },
       ]
     : [];

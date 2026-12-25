@@ -2,8 +2,11 @@
 
 Runbook for the search indexer monitors in
 [`monitors/search-freshness.ts`](../../infra/stacks/monitoring/monitors/search-freshness.ts).
-They post to the Alerts channel and never page. The Search freshness dashboard
-graphs each one; its header lists the metrics they read.
+The definitions route notifications to the Alerts channel without paging.
+Check the [monitor migration mapping](../../infra/stacks/observability/nixos/grafana-provisioning/datadog/MAPPING.md)
+and the deployed alert rules before relying on those notifications; source
+definitions alone do not establish that a monitor fired. The Search freshness
+dashboard graphs each one; its header lists the metrics they read.
 
 The target: 99% of live changes searchable within 60 s per entity type, and
 99.9% within 5 minutes, over 7 days. A change that never reaches search counts
@@ -27,7 +30,19 @@ children, which carry `partition`, `offset`, `event_type`, `entity_id` and
 
 The oldest unindexed change of a non-email entity type has been older than
 60 s for five minutes (warning: 30 s). The age is measured from the event's
-Kafka timestamp, so it includes time the event waited behind others.
+Kafka timestamp once received, so it includes time the event waited behind
+others. Before receipt, the sampler estimates age from observed watermarks
+and fetch queues. An unset application position after reassignment is not
+evidence of pending work: fresh fetch statistics can confirm it is caught up.
+
+Use `search.backlog_sample` spans for elevated or unknown readings. They record
+`topic`, `partition`, `position`, `high_watermark`, `oldest_open_offset`,
+`observed_position`, `prefetched`, `statistics_age_ms`, `rebalance_count`,
+`age_ms` and `age_source` (`open_record`, `watermark`, `inherited`, `prefetched`,
+`caught_up`, `unknown`). Statistics arrive every 10 s and expire after 30 s;
+known unfinished work keeps aging when the poll loop stops delivering them.
+Compare the backlog with processed-event lag and throughput before concluding
+that a quiet partition's rising gauge means indexing stopped.
 
 - **Processing has stopped** (the outcome panel is flat for the live entity
   types, everything but email): the live lane's consumer is stalled.
@@ -286,8 +301,9 @@ and take `x-internal-auth-key`.
 | --- | --- | --- |
 | `macro.email` | `POST /internal/backfill/emails` | `thread_ids`, `since` |
 | `macro.documents` | `POST /internal/backfill/documents` | `updated_after`, `updated_before` |
+| `macro.documents` | `POST /internal/backfill/missing-documents` | only the live documents the index lacks; a dry run unless `"dry_run": false`; `after_document_id`, `queued_per_second` |
 | `macro.chats` | `POST /internal/backfill/chats` | `chat_ids`, `user_ids`, `updated_after`, `updated_before` |
-| `macro.channels`, `macro.messages` | `POST /internal/backfill/channels` | `channel_ids` |
+| `macro.channels`, `macro.messages` | gRPC `search_processing.v1.Backfill/StartChannelBackfill` (port 8446, mTLS) | `channel_ids` (1–50) |
 | `macro.calls` | `POST /internal/backfill/calls` | `call_ids`, `started_after`, `started_before` |
 | `macro.agent_session_lifecycle` | `POST /internal/backfill/agent-sessions` | `agent_session_ids` |
 | `macro.projects` | `POST /internal/backfill/projects` | `updated_after`, `updated_before` |
@@ -307,5 +323,9 @@ and take `x-internal-auth-key`.
   property deletes its row, so no window finds it.
 - Deletions are not in the source any more, so only an agent-session backfill
   by id finds them (see [Offset reset](#offset-reset)).
+- A document whose first index never landed is missed by a time window that
+  no longer covers its last update. The missing-documents backfill compares
+  every live document with the index instead, without a window: run its dry
+  run for the count, then the real run at a low `queued_per_second`.
 - Poll `GET /internal/backfill/{job_id}` until the job finishes, then search for
   a few of the entities to confirm.

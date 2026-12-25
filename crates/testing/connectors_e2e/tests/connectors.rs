@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 
 use connectors_e2e::{
-    Account, CONNECT_APP, ConnectStep, Connector, GITHUB_LINKED, MCP_SERVER_URL, NOTION_PAGE,
-    PIPEDREAM_APP, Report, Status, Suite, Target, app_key, skip,
+    Account, ConnectStep, Connector, GITHUB_LINKED, MCP_SERVER_URL, NOTION_PAGE, PIPEDREAM_APP,
+    Report, Status, Suite, Target, app_key, skip,
 };
 use rootcause::prelude::*;
 
@@ -81,27 +81,6 @@ async fn every_list_follows_the_shared_rules() -> Result<(), Report> {
             not_held.body
         );
     }
-    Ok(())
-}
-
-/// Macro Connect, for the flagged account: an app it connected through
-/// Connect is connected and usable, and its catalog entry and connect step
-/// answer.
-#[tokio::test(flavor = "multi_thread")]
-async fn macro_connect_connection_works_end_to_end() -> Result<(), Report> {
-    let scenario = "macro_connect_connection_works_end_to_end";
-    let Some(suite) = Suite::from_env(scenario)? else {
-        return Ok(());
-    };
-    let Some(app) = suite.fixtures.connect_app.clone() else {
-        skip(scenario, CONNECT_APP);
-        return Ok(());
-    };
-    let connector = hosted_app_cycle(&suite.flagged, &app).await?;
-    assert!(
-        connector.mcp,
-        "a Connect connection provides MCP: {connector:?}"
-    );
     Ok(())
 }
 
@@ -216,9 +195,6 @@ async fn removing_a_hosted_connection_disconnects_it() -> Result<(), Report> {
         return Ok(());
     };
     let mut removals = Vec::new();
-    if let Some(app) = &suite.fixtures.connect_app {
-        removals.push((&suite.flagged, app.clone()));
-    }
     if let Some(app) = &suite.fixtures.pipedream_app {
         removals.push((&suite.unflagged, app.clone()));
     }
@@ -239,7 +215,7 @@ async fn removing_a_hosted_connection_disconnects_it() -> Result<(), Report> {
         let again = account.remove_raw(&key).await?;
         assert_eq!(again.status, 404, "removing {key} twice: {}", again.body);
         eprintln!(
-            "{:?}: removed {key}; reconnect it in Settings → Connections",
+            "{:?}: removed {key}; reconnect it in Settings → Integrations",
             account.kind()
         );
     }
@@ -391,7 +367,8 @@ async fn disable_then_enable(account: &Account, key: &str) -> Result<(), Report>
 fn expect_a_step(step: ConnectStep) -> Result<(), Report> {
     let page = match &step {
         ConnectStep::OpenUrl { url } => url,
-        ConnectStep::EmbeddedDialog { token, link, .. } => {
+        ConnectStep::EmbeddedDialog { token, link, .. }
+        | ConnectStep::NangoConnect { token, link, .. } => {
             if token.is_empty() {
                 bail!("the connect dialog has no token: {step:?}");
             }

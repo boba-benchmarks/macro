@@ -9,8 +9,7 @@ use crate::value::CacheValue;
 /// Stored access policy the cache was filled under.
 pub const AUTHORITY_META_KEY: &str = "__meta:authority";
 const AUTHORITY_FIELD: &str = "state";
-#[cfg(test)]
-const RETIREMENT_PAGE_SIZE: usize = 500;
+const AUTHORITY_VISIBILITY_REVISION_FIELD: &str = "visibilityRevision";
 
 #[cfg(test)]
 mod test;
@@ -29,11 +28,22 @@ pub struct CacheAuthority {
     pub generation: Uuid,
     /// Server-defined policy value; absent before the first permission proof.
     pub policy: Option<String>,
-    /// False until all protected snapshots have been retired durably.
+    /// Monotonic team visibility revision proven with `policy`, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility_revision: Option<u64>,
+    /// False until the first proof for this account. Earlier builds also
+    /// wrote it false, with the new policy, while a cleanup ran.
     pub ready: bool,
 }
 
 impl CacheAuthority {
+    /// Drop `visibility_revision` from wire payloads sent to legacy OTA bundles
+    /// whose strict schema predates the optional field.
+    pub fn without_visibility_revision(mut self) -> Self {
+        self.visibility_revision = None;
+        self
+    }
+
     pub(super) fn for_account(mut self, account: Option<String>) -> Self {
         if self.account == account {
             return self;
@@ -42,6 +52,7 @@ impl CacheAuthority {
             self.generation = Uuid::now_v7();
             if self.ready {
                 self.policy = None;
+                self.visibility_revision = None;
             }
             self.ready = false;
         }
@@ -50,16 +61,22 @@ impl CacheAuthority {
     }
 
     pub(super) fn record(&self) -> (EntityKey<'static>, Record) {
+        // Keep `"state"` in the exact 5-field shape that strict pre-revision
+        // builds decode (`deny_unknown_fields`), storing `visibilityRevision`
+        // in a sibling record field that older builds ignore on read and drop
+        // automatically whenever they overwrite `AUTHORITY_META_KEY`.
         let value = serde_json::json!({
             "identity": self.identity, "account": self.account,
             "generation": self.generation, "policy": self.policy, "ready": self.ready,
         });
-        (
-            EntityKey(AUTHORITY_META_KEY.into()),
-            Record {
-                fields: [(AUTHORITY_FIELD.into(), CacheValue::opaque(&value))].into(),
-            },
-        )
+        let mut fields = BTreeMap::from([(AUTHORITY_FIELD.into(), CacheValue::opaque(&value))]);
+        if let Some(revision) = self.visibility_revision {
+            fields.insert(
+                AUTHORITY_VISIBILITY_REVISION_FIELD.into(),
+                CacheValue::opaque(&serde_json::json!(revision)),
+            );
+        }
+        (EntityKey(AUTHORITY_META_KEY.into()), Record { fields })
     }
 }
 
@@ -82,6 +99,7 @@ pub struct AuthorityTransitionWire {
 #[cfg(any(test, feature = "schema"))]
 pub fn transport_schemas() -> serde_json::Value {
     serde_json::json!({"schemas": {
+        "TaskDependencyRecipe": schemars::schema_for!(crate::task_dependency::TaskDependencyRecipe),
         "CacheAuthority": schemars::schema_for!(CacheAuthority),
         "AuthorityTransition": schemars::schema_for!(AuthorityTransitionWire),
     }})
@@ -96,7 +114,7 @@ pub struct AuthorityTransition {
     pub revision: CacheRevision,
     /// Active reads that must discard their previously delivered snapshots.
     pub affected_ops: BTreeSet<OpId>,
-    /// Whether this proof changed policy or resumed incomplete retirement.
+    /// Whether this proof changed the generation.
     pub changed: bool,
 }
 
@@ -127,19 +145,32 @@ impl<S: Storage> Engine<S> {
             .map_err(EngineError::Storage)?;
         let authority = match rows.into_iter().next().flatten() {
             None => None,
-            Some(record) => match record.fields.get(AUTHORITY_FIELD) {
-                Some(CacheValue::Opaque(value)) => {
-                    Some(serde_json::from_str(value).map_err(|_| EngineError::InvalidAuthority)?)
+            Some(record) => {
+                let mut parsed: CacheAuthority = match record.fields.get(AUTHORITY_FIELD) {
+                    Some(CacheValue::Opaque(value)) => {
+                        serde_json::from_str(value).map_err(|_| EngineError::InvalidAuthority)?
+                    }
+                    _ => return Err(EngineError::InvalidAuthority),
+                };
+                match record.fields.get(AUTHORITY_VISIBILITY_REVISION_FIELD) {
+                    Some(CacheValue::Opaque(raw)) => {
+                        parsed.visibility_revision = Some(
+                            serde_json::from_str(raw).map_err(|_| EngineError::InvalidAuthority)?,
+                        );
+                    }
+                    Some(_) => return Err(EngineError::InvalidAuthority),
+                    None => {}
                 }
-                _ => return Err(EngineError::InvalidAuthority),
-            },
+                Some(parsed)
+            }
         };
         let _ = self.authority.set(authority.clone());
         Ok(authority)
     }
 
-    /// A durable cleanup interrupted by storage or process failure.
-    /// Owners finish it before returning cached content after reopening.
+    /// The closed marker of a cleanup an earlier build began and a storage or
+    /// process failure interrupted. Owners clear the cache under it before
+    /// returning cached content after reopening.
     pub async fn unfinished_retirement(
         &self,
     ) -> Result<Option<CacheAuthority>, EngineError<S::Error>> {
@@ -188,6 +219,7 @@ impl<S: Storage> Engine<S> {
             account,
             generation: Uuid::now_v7(),
             policy: None,
+            visibility_revision: None,
             ready: false,
         };
         self.store_authority(&authority).await?;
@@ -237,6 +269,11 @@ impl<S: Storage> Engine<S> {
             )
         });
         let input = BeginOptimisticWrite {
+            task_dependency_recipe: if accepted {
+                input.task_dependency_recipe
+            } else {
+                None
+            },
             data: if accepted { input.data } else { &empty },
             link_patches: if accepted { input.link_patches } else { &[] },
             revalidations: revalidations.as_deref().unwrap_or(input.revalidations),
@@ -271,171 +308,119 @@ impl<S: Storage> Engine<S> {
         self.settle_optimistic_response(transaction, claim, response, projections, publish_snapshot)
             .await
     }
-
-    /// Retire copied optimistic responses without deleting authored commands,
-    /// UUIDs, identity bindings, leases, retry state, or the local draft journal.
-    #[cfg(test)]
-    async fn retire_optimistic_snapshots(
-        &mut self,
-        typenames: &[String],
-    ) -> Result<WriteResult, EngineError<S::Error>> {
-        self.retire_optimistic_snapshots_where(|entry, source| {
-            let requested = |key: &EntityKey<'_>| {
-                key.typename()
-                    .is_some_and(|name| typenames.iter().any(|kind| kind == name))
-            };
-            entry.optimistic.normalized_updates.keys().any(requested)
-                || source
-                    .projection_mutations
-                    .iter()
-                    .any(|mutation| requested(&EntityKey(mutation.record_key().as_str().into())))
-        })
-        .await
-    }
 }
 
-impl<S: PredicateIndexStorage + crate::store::SyncStorage> Engine<S> {
-    /// Persist an incomplete permission transition before application-specific
-    /// retirement. Hold the owner lock until `complete_authority_transition`.
-    /// The application decides which policy changes require retirement. Initial
-    /// non-denials can become ready without evicting legacy offline snapshots.
-    pub async fn begin_authority_transition(
+impl<S: Storage> Engine<S> {
+    /// Apply a fresh server proof only to the generation captured before its
+    /// request; a conflict needs another server request, never the same proof
+    /// replayed against a newer generation. The application decides whether
+    /// the change retires what the cache holds (`clear`). Without it the
+    /// policy is recorded, and a first proof keeps the generation, so initial
+    /// non-denials preserve offline snapshots. A proof of the settled
+    /// authority (ready, same policy and revision) changes nothing, whatever
+    /// `clear` says.
+    ///
+    /// A clearing transition empties the cache as an account change does, in
+    /// the same storage transaction that records the new generation, so no
+    /// reopening can find old content under it, and nothing waits on a
+    /// half-done cleanup. What the person authored stays
+    /// ([`Storage::clear_keeping_queue`]): queued mutations are still sent and
+    /// settle their identities, with their copied overlays retired (`keep`
+    /// keeps the application's recovery metadata from them).
+    pub async fn transition_authority(
         &mut self,
         identity: &str,
         expected: Uuid,
         policy: String,
-        retire_snapshots: bool,
-    ) -> Result<CacheAuthority, EngineError<S::Error>> {
+        clear: bool,
+        keep: crate::queue::KeepAuthored,
+    ) -> Result<AuthorityTransition, EngineError<S::Error>> {
+        self.transition_authority_with_revision(identity, expected, policy, None, clear, keep)
+            .await
+    }
+
+    /// [`Self::transition_authority`] carrying an optional monotonic visibility
+    /// revision proven alongside `policy`.
+    pub async fn transition_authority_with_revision(
+        &mut self,
+        identity: &str,
+        expected: Uuid,
+        policy: String,
+        visibility_revision: Option<u64>,
+        clear: bool,
+        keep: crate::queue::KeepAuthored,
+    ) -> Result<AuthorityTransition, EngineError<S::Error>> {
         let current = self.current_authority(identity).await?;
         if current.generation != expected || policy.is_empty() {
             return Err(EngineError::StaleAuthority);
         }
-        if current.ready && current.policy.as_ref() == Some(&policy) {
-            return Ok(current);
-        }
-        // A persisted transition still owns its unfinished cleanup, even when
-        // the next proof repeats the policy written before the interruption.
-        let retire_snapshots = retire_snapshots || (current.policy.is_some() && !current.ready);
-        if retire_snapshots {
-            self.ensure_revision_can_advance()?;
-        }
-        let authority = CacheAuthority {
-            identity: identity.to_owned(),
-            account: current.account,
-            generation: if current.policy.is_none() && !retire_snapshots {
-                current.generation
-            } else {
-                Uuid::now_v7()
-            },
-            policy: Some(policy),
-            ready: !retire_snapshots,
-        };
-        if retire_snapshots {
-            // Retirement deletes records the sync lanes say they fetched, and a
-            // catch-up after a regrant would never return them unchanged: the
-            // marker forgets every lane, so the next sync fetches them whole.
-            self.storage
-                .put_batch_forgetting_sync(vec![authority.record()])
-                .await
-                .map_err(EngineError::Storage)?;
-            self.authority = std::sync::OnceLock::from(Some(authority.clone()));
-            // A running sync read its pages under the old access and holds the
-            // lane state just forgotten: it must write neither, even one begun
-            // before the cache had an authority, which would adopt this one.
-            self.reset_epoch = Uuid::now_v7();
-        } else {
-            self.store_authority(&authority).await?;
-        }
-        Ok(authority)
-    }
-
-    /// Open reads only after application retirement finishes durably. A failed
-    /// retirement leaves the marker closed across engine/process restarts.
-    pub async fn complete_authority_transition(
-        &mut self,
-        mut authority: CacheAuthority,
-    ) -> Result<AuthorityTransition, EngineError<S::Error>> {
-        if self.stored_authority().await?.as_ref() != Some(&authority) {
-            return Err(EngineError::StaleAuthority);
-        }
-        if authority.ready {
+        if current.ready
+            && current.policy.as_ref() == Some(&policy)
+            && current.visibility_revision == visibility_revision
+        {
             return Ok(AuthorityTransition {
-                authority,
+                authority: current,
                 revision: self.revision,
                 affected_ops: BTreeSet::new(),
                 changed: false,
             });
         }
+        // Earlier builds wrote a closed marker before a selective cleanup;
+        // one an interruption left still owes its clear, whatever proof
+        // follows it.
+        let clear = clear || (current.policy.is_some() && !current.ready);
+        let keep_generation = !clear
+            && (current.policy.is_none()
+                || (current.ready && current.policy.as_ref() == Some(&policy)));
+        let authority = CacheAuthority {
+            identity: identity.to_owned(),
+            account: current.account,
+            generation: if keep_generation {
+                current.generation
+            } else {
+                Uuid::now_v7()
+            },
+            policy: Some(policy),
+            visibility_revision,
+            ready: true,
+        };
+        if !clear {
+            self.store_authority(&authority).await?;
+            return Ok(AuthorityTransition {
+                changed: authority.generation != expected,
+                authority,
+                revision: self.revision,
+                affected_ops: BTreeSet::new(),
+            });
+        }
         self.ensure_revision_can_advance()?;
+        self.storage
+            .clear_keeping_queue(vec![authority.record()], keep)
+            .await
+            .map_err(EngineError::Storage)?;
+        self.authority = std::sync::OnceLock::from(Some(authority.clone()));
+        self.contact_fence = Uuid::now_v7();
         self.hot.clear();
         self.kept_reads = None;
         self.live_queries = live_query::LiveQueries::default();
         self.window_observations = window_observation::WindowObservations::default();
         self.query_watches = watch_query::QueryWatches::default();
+        // The queued layers were rewritten without their copied content.
+        self.optimistic.clear();
+        self.optimistic_hydrated = false;
+        // A running sync read its pages under the old access: it must write
+        // none of them, even one begun before the cache had an authority.
+        self.reset_epoch = Uuid::now_v7();
+        // The account is unchanged. Keep recent edit fences so a new run
+        // reading a lagging replica cannot undo an edit refetched after the
+        // clear; their normal expiry and completed-run release still apply.
         let affected_ops = self.deps.all_ops();
         self.advance_revision()?;
-        authority.ready = true;
-        self.store_authority(&authority).await?;
         Ok(AuthorityTransition {
             authority,
             revision: self.revision,
             affected_ops,
             changed: true,
         })
-    }
-
-    /// Apply a fresh server proof only to the generation captured before its
-    /// request. A conflict requires another server request, never replaying the
-    /// same proof with a newer generation.
-    ///
-    /// The durable incomplete marker precedes every destructive step. If a
-    /// process or storage failure interrupts retirement, reopening remains
-    /// closed and a later fresh proof retries the idempotent retirement.
-    #[cfg(test)]
-    async fn transition_authority(
-        &mut self,
-        identity: &str,
-        expected: Uuid,
-        policy: String,
-        typenames: &[String],
-    ) -> Result<AuthorityTransition, EngineError<S::Error>> {
-        let authority = self
-            .begin_authority_transition(identity, expected, policy, true)
-            .await?;
-        if authority.ready {
-            return self.complete_authority_transition(authority).await;
-        }
-        self.retire_optimistic_snapshots(typenames).await?;
-
-        for projection_only in [false, true] {
-            for typename in typenames {
-                let mut after_id = None;
-                loop {
-                    let keys = if projection_only {
-                        self.storage
-                            .projection_keys(typename, after_id.as_deref(), RETIREMENT_PAGE_SIZE)
-                            .await
-                    } else {
-                        self.storage
-                            .record_keys(typename, after_id.as_deref(), RETIREMENT_PAGE_SIZE)
-                            .await
-                    }
-                    .map_err(EngineError::Storage)?;
-                    let Some(last_id) = keys.last().and_then(|key| key.id()) else {
-                        break;
-                    };
-                    after_id = Some(last_id.to_owned());
-                    let projections = keys
-                        .iter()
-                        .filter_map(|key| PredicateRecordKey::new(key.to_string()).ok())
-                        .collect::<Vec<_>>();
-                    let removable = self.preserve_identity_metadata(keys).await?;
-                    self.delete_keys_with_projections(&removable, &projections)
-                        .await?;
-                }
-            }
-        }
-
-        self.complete_authority_transition(authority).await
     }
 }

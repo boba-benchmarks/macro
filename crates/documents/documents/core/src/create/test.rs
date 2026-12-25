@@ -44,6 +44,8 @@ struct FakeCreationService {
     lifecycle: Arc<Mutex<Vec<&'static str>>>,
     fail_content_update: Arc<AtomicBool>,
     fail_task_properties: Arc<AtomicBool>,
+    refuse_task_values: Arc<AtomicBool>,
+    checked_task_values: Mutex<usize>,
     content_ready: Mutex<bool>,
     snapshot_exists: Mutex<bool>,
 }
@@ -138,6 +140,20 @@ impl DocumentCreationService for FakeCreationService {
         Ok(*self.snapshot_exists.lock().unwrap())
     }
 
+    async fn check_task_property_values(
+        &self,
+        _: &CreationPrincipal,
+        _: Option<&[crate::models::PropertyInput]>,
+    ) -> Result<(), DocumentError> {
+        *self.checked_task_values.lock().unwrap() += 1;
+        if self.refuse_task_values.load(Ordering::SeqCst) {
+            return Err(DocumentError::BadRequest(
+                "A task can have only one agent".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn apply_task_properties_strict(
         &self,
         principal: &CreationPrincipal,
@@ -176,7 +192,8 @@ impl DocumentCreationService for FakeCreationService {
     }
 
     async fn mark_document_uploaded(&self, _document_id: &str) -> Result<(), DocumentError> {
-        panic!("unexpected mark_document_uploaded call")
+        self.lifecycle.lock().unwrap().push("uploaded");
+        Ok(())
     }
 
     async fn ready_imported_document(
@@ -362,6 +379,49 @@ async fn task_assignments_are_applied_only_after_content_is_readable() {
         *lifecycle.lock().unwrap(),
         ["create", "initialize", "content_ready", "properties"]
     );
+}
+
+/// Values the creator couldn't set on the task (more than one agent, an
+/// agent they can't use) refuse the creation with the reason before any task
+/// exists, on both creation paths.
+#[tokio::test]
+async fn refused_task_values_create_no_task() {
+    let tracker = RecordingMentionTracker::default();
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let creator = DocumentCreator::new(
+        FakeCreationService {
+            lifecycle: lifecycle.clone(),
+            refuse_task_values: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        },
+        RecordingMarkdownInitializer {
+            lifecycle: lifecycle.clone(),
+            received_pins: Arc::new(Mutex::new(Vec::new())),
+            fail: false,
+        },
+        FakeBytesUploader,
+        &tracker,
+    );
+    let principal = CreationPrincipal::User(owner());
+    let result = creator
+        .create_markdown_text(&principal, task_document("Two agents"))
+        .await;
+    assert!(
+        matches!(result, Err(DocumentError::BadRequest(reason)) if reason == "A task can have only one agent")
+    );
+    let mut replay_safe = task_document("Two agents");
+    replay_safe.metadata = NewDocumentMetadata::builder("task")
+        .id(uuid::Uuid::now_v7())
+        .build();
+    let result = creator
+        .create_task_replay_safe(&principal, replay_safe)
+        .await;
+    assert!(matches!(result, Err(DocumentError::BadRequest(_))));
+    assert_eq!(
+        *creator.document_service.checked_task_values.lock().unwrap(),
+        2
+    );
+    assert!(lifecycle.lock().unwrap().is_empty(), "no task was created");
 }
 
 #[tokio::test]
@@ -806,6 +866,35 @@ async fn failed_native_canvas_creation_removes_its_metadata() {
     assert_eq!(
         *lifecycle.lock().unwrap(),
         vec!["create", "canvas_ready", "cleanup"]
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_starts_with_link_sharing_off_whatever_was_asked() {
+    let tracker = RecordingMentionTracker::default();
+    let creator = creator(&tracker);
+    let metadata = NewDocumentMetadata::builder("Pipeline")
+        .initial_link_share(permissions_types::share_permission::LinkShareState::On {
+            scope: permissions_types::share_permission::LinkShare::Public,
+            level: permissions_types::share_permission::access_level::AccessLevel::Edit,
+        })
+        .build();
+    let created = creator
+        .create_artifact(&CreationPrincipal::User(owner()), metadata)
+        .await
+        .unwrap();
+
+    assert!(created.response().document_response.presigned_url.is_none());
+    let calls = creator.document_service.calls.lock().unwrap();
+    let (_, document) = &calls[0];
+    assert_eq!(document.file_type, Some(FileType::Artifact));
+    assert_eq!(
+        document.initial_link_share,
+        InitialLinkShare::Exact(permissions_types::share_permission::LinkShareState::Off)
+    );
+    assert_eq!(
+        *creator.document_service.lifecycle.lock().unwrap(),
+        vec!["create", "uploaded"]
     );
 }
 

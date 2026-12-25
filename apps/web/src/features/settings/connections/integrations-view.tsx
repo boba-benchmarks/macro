@@ -1,7 +1,10 @@
 import { SearchBar } from '@app/components/view-shell';
+import { t } from '@app/lib/i18n';
 import { toast } from '@core/component/Toast/Toast';
+import { connectFailureMessage } from '@core/connectors/connect-failure';
 import {
   clearPendingConnectApp,
+  type PendingConnectRequest,
   pendingConnectApp,
 } from '@core/connectors/pendingConnect';
 import { fireAndForget } from '@core/util/fireAndForget';
@@ -12,6 +15,7 @@ import {
   createConnectorCatalogSearch,
   GITHUB_CONNECTOR_KEY,
   readConnectors,
+  useConnectorCatalogAppsQuery,
 } from '@queries/connectors';
 import { makeEventListener } from '@solid-primitives/event-listener';
 import { Button } from '@ui';
@@ -28,6 +32,7 @@ import {
   Show,
   Suspense,
 } from 'solid-js';
+import { GRANOLA_APP_SLUG } from '../../granola-connect/core/granola';
 import { SettingsRowsSkeleton } from '../components/settings-skeletons';
 import { SettingsPage } from '../primitives';
 import { AddCustomMcpDialog } from './add-custom-mcp-dialog';
@@ -42,18 +47,22 @@ import {
   useGranolaItem,
 } from './integration-items';
 import {
+  type IntegrationItem,
   IntegrationItemRow,
   IntegrationsTable,
   matchesIntegration,
 } from './integrations-list';
-import { LeftoverRow, leftoverCategories } from './leftover-row';
+import { LeftoverRow } from './leftover-row';
 import {
   type ConnectionsModel,
+  CURATED_AI,
   capabilityFor,
+  isCuratedAi,
   type Leftover,
   type ProviderId,
 } from './model';
 import { ConnectorsOutageBanner } from './outage-banner';
+import { PreviousAppsCard } from './previous-apps-card';
 import { CATALOG_HIDDEN_SLUGS, OWN_ROW_APPS } from './provider-meta';
 import { SlackChannelImportFlow } from './slack-channel-import/SlackChannelImportFlow';
 import { useConnectionsModel } from './use-connections-model';
@@ -94,6 +103,17 @@ async function githubAlreadyHeld(): Promise<boolean> {
   );
 }
 
+/**
+ * What users know a requested app as: the catalog name the request carries,
+ * a featured app's title, and only failing both its slug.
+ */
+function appName(requested: PendingConnectRequest): string {
+  if (requested.name) return requested.name;
+  return isCuratedAi(requested.appSlug)
+    ? CURATED_AI[requested.appSlug].title
+    : requested.appSlug;
+}
+
 function ConnectionsContent(props: IntegrationsViewProps) {
   const { model, ready, error, retry } = useConnectionsModel();
   // A consent finished in the system browser leaves the page visible, so the
@@ -111,7 +131,7 @@ function ConnectionsContent(props: IntegrationsViewProps) {
         return;
       }
       fireAndForget(
-        connectRequestedApp(requested.appSlug),
+        connectRequestedApp(requested.appSlug, appName(requested)),
         'connections-settings'
       );
     })
@@ -120,7 +140,7 @@ function ConnectionsContent(props: IntegrationsViewProps) {
   onCleanup(() => {
     disposed = true;
   });
-  async function connectRequestedApp(appSlug: string) {
+  async function connectRequestedApp(appSlug: string, name: string) {
     try {
       const key = appConnectorKey(appSlug);
       // A request to connect a GitHub that is already held means its agent
@@ -135,8 +155,13 @@ function ConnectionsContent(props: IntegrationsViewProps) {
         return;
       }
       await connectConnector({ key });
-    } catch {
-      toast.failure(`Failed to connect ${appSlug}`);
+    } catch (error) {
+      toast.failure(
+        connectFailureMessage(
+          { error, key: appConnectorKey(appSlug), name },
+          t('settingsIntegrations.connectFailed', { name })
+        )
+      );
     }
   }
   const slackConnected = () =>
@@ -147,7 +172,10 @@ function ConnectionsContent(props: IntegrationsViewProps) {
       when={importSlackChannels()}
       fallback={
         <Show
-          when={ready() && view.provider()}
+          when={
+            (ready() || (error() && view.provider() === 'github')) &&
+            view.provider()
+          }
           keyed
           fallback={
             <SettingsPage
@@ -155,7 +183,10 @@ function ConnectionsContent(props: IntegrationsViewProps) {
               bodyClass="mt-6 gap-4"
               contentClass="max-w-none px-8"
             >
-              <ConnectorsOutageBanner />
+              <ConnectorsOutageBanner previousApps={false} />
+              <PreviousAppsCard
+                onOpenEmailSettings={props.onOpenEmailSettings}
+              />
               <Show when={error()}>
                 <div
                   role="status"
@@ -207,12 +238,16 @@ function ConnectionsContent(props: IntegrationsViewProps) {
   );
 }
 
-function leftoverMatches(leftover: Leftover, query: string): boolean {
+function leftoverMatches(
+  leftover: Leftover,
+  query: string,
+  description: string | undefined
+): boolean {
   return matchesIntegration(
     {
       name: leftover.title,
-      description: leftover.kind === 'server' ? leftover.subtitle : '',
-      categories: leftoverCategories(leftover),
+      description:
+        leftover.kind === 'server' ? leftover.subtitle : (description ?? ''),
     },
     query
   );
@@ -232,6 +267,15 @@ function IntegrationsOverview(
   const [query, setQuery] = createSignal('');
   const [addingCustom, setAddingCustom] = createSignal(false);
   const view = useConnectionsView();
+  // The catalog the server returns is the list of apps to connect: featured
+  // rows show only once held, and the rest come from the catalog like any
+  // other app.
+  const catalogApps = useConnectorCatalogAppsQuery();
+  // A connected app shows the catalog's description of it.
+  const connectedDescription = (leftover: Leftover): string | undefined =>
+    leftover.kind === 'app'
+      ? (catalogApps.data?.get(leftover.appSlug)?.description ?? undefined)
+      : undefined;
   const catalog = createConnectorCatalogSearch(() => CATALOG_HIDDEN_SLUGS);
   const search = (value: string) => {
     setQuery(value);
@@ -244,24 +288,40 @@ function IntegrationsOverview(
     useAgentProviderItem(props.model, 'notion'),
   ];
   const emailItems = useEmailItems(props);
+  const granola = useGranolaItem();
   const otherItems = [
     useGithubItem(props.model),
     ...agentTools,
-    useGranolaItem(),
+    granola,
     ...aiAppItems(props),
   ];
+  const held = (item: IntegrationItem) =>
+    agentTools.includes(item)
+      ? props.model().capabilities.some((row) => row.provider === item.id)
+      : props
+          .model()
+          .leftovers.some(
+            (row) => row.kind === 'app' && row.appSlug === GRANOLA_APP_SLUG
+          );
+  const featured = (item: IntegrationItem) =>
+    agentTools.includes(item) || item === granola;
   // Agent tool rows need connector records; without them their state is unknown.
   const matching = () =>
     [...emailItems(), ...otherItems].filter(
       (item) =>
         (props.agentToolsAvailable || !agentTools.includes(item)) &&
+        (!featured(item) || held(item)) &&
         matchesIntegration(item, query())
     );
   const inUse = () => matching().filter((item) => item.status !== 'available');
   const available = () =>
     matching().filter((item) => item.status === 'available');
   const leftovers = () =>
-    props.model().leftovers.filter((row) => leftoverMatches(row, query()));
+    props
+      .model()
+      .leftovers.filter((row) =>
+        leftoverMatches(row, query(), connectedDescription(row))
+      );
   // Servers the user added themselves lead the list.
   const customLeftovers = () =>
     leftovers().filter((leftover) => leftover.kind === 'server');
@@ -284,19 +344,25 @@ function IntegrationsOverview(
           ),
       ])
   );
+  const catalogSearched = () =>
+    !catalog.query.isPlaceholderData &&
+    catalog.search().trim() === query().trim();
   const catalogEntries = createMemo(() =>
     props.agentToolsAvailable
       ? catalog.entries().filter(
           (entry) =>
             !alreadyHave().has(entry.slug) &&
-            matchesIntegration(
-              {
-                name: entry.name,
-                description: `${entry.description ?? ''} ${entry.slug}`,
-                categories: entry.categories ?? [],
-              },
-              query()
-            )
+            // The server searched for what is typed: its matches stand (it
+            // finds an app by its name and description). Until then, narrow
+            // the shown page here.
+            (catalogSearched() ||
+              matchesIntegration(
+                {
+                  name: entry.name,
+                  description: [entry.description ?? '', entry.slug].join(' '),
+                },
+                query()
+              ))
         )
       : []
   );
@@ -338,11 +404,21 @@ function IntegrationsOverview(
         }
       >
         <For each={customLeftovers()}>
-          {(leftover) => <LeftoverRow leftover={leftover} />}
+          {(leftover) => (
+            <LeftoverRow
+              leftover={leftover}
+              description={connectedDescription(leftover)}
+            />
+          )}
         </For>
         <For each={inUse()}>{(item) => <IntegrationItemRow item={item} />}</For>
         <For each={otherLeftovers()}>
-          {(leftover) => <LeftoverRow leftover={leftover} />}
+          {(leftover) => (
+            <LeftoverRow
+              leftover={leftover}
+              description={connectedDescription(leftover)}
+            />
+          )}
         </For>
         <For each={available()}>
           {(item) => <IntegrationItemRow item={item} />}

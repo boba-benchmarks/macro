@@ -27,7 +27,7 @@ What changes control-plane state today outside the service that owns it.
 | Runtime updates | `docs/runbooks/firecracker-computers-rollout.md` (recovery hold) | hand SQL against dev | `agent_runtime_update.cleared_at` | `Runtime::ClearHold` |
 | Current image | `agent-teammates-prod.md`; read in `services/agent_harness_service/src/config.rs` | Doppler edit + redeploy | `COMPUTERS_IMAGE`, `COMPUTERS_AGENT_IMAGE` | `desired_state.image` + `Images::SetDesired` |
 | Image upgrades | `.github/workflows/firecracker-image-rollout.yml` | CI fetches `macro-db-dev`; dev-only input and guards | upgrade rows | the `Images` commands, then the convergence pass |
-| Image upgrades | `crates/ai/teammates/hosted_runtimes/cli/src/bin/image_upgrade.rs` | CLI with `--database-url-file`, `Environment::Dev` only | upgrade rows | goes with the `Images` commands |
+| Image upgrades | `crates/ai/teammates/hosted_runtimes/cli/src/bin/image_upgrade/main.rs` | Manual CLI with a verified dev RDS URL file and write confirmation | upgrade rows | goes with the `Images` commands |
 | Image upgrades | `services/agent_harness_service/src/computers.rs` | env switch: the upgrade pass runs only in dev | — | #13418 (fixed) |
 | Runtime update | `.github/workflows/agent-runtime-rollout.yml` | dev-only guards; Doppler download of dev's `INTERNAL_API_KEY` | one computer's update | environment secret; guard dropped |
 | Runtime update | `tooling/teammates_admin/src/runtime.rs` | `Environment::Develop` only | — | dropped: one computer's update is allowed anywhere, typed confirmation in prod is the computer id |
@@ -120,17 +120,16 @@ Rules every command keeps:
   never a presigned URL, a credential, mail or a prompt.
 - **Mail stays in email_service.** It holds the mail provider key and
   `agent_mailbox`. The harness forwards `AdminCommand::Mail` to email_service's
-  internal `POST /internal/admin/mail` (the same `MailCommand` type) at
-  `EmailServiceUrl`, injecting trace headers, so the operator still sees one
+  internal gRPC API (`email_service_rpc::MailAdmin`, the same commands) under
+  its mTLS identity, with the trace context, so the operator still sees one
   endpoint and the harness never holds the provider key. `teammates_admin`'s
   `mail` feature and its `DATABASE_URL` go away. `mail list` keeps reporting
   other environments' mailboxes on the shared provider account as
   `other-env`, read-only: it changes only its own.
 - **Service-to-service routes stay.** `/internal/computers/agents/{user_id}/wake`
-  (`computer_wake_client`; no service calls it since mail moved onto
-  `crates/ai/teammates/teammate_events`) is not an
-  operator route and keeps its path and the internal key. Only the operator
-  routes `teammates_admin` calls today move onto `/internal/admin`:
+  keeps its path and requires the internal key. Mail wakes go through
+  `crates/ai/teammates/teammate_events`. The operator routes
+  `teammates_admin` calls today move onto `/internal/admin`:
   `/internal/release-channels*`, `/internal/runtime-updates*`,
   `/internal/browser-proxies/*`, `/internal/computers/{id}/{move,moves,retry}`,
   `/internal/computers/{id}/agent/redeliver`, `/internal/agents/{id}/redeliver`.
@@ -207,7 +206,7 @@ then call `teammates_admin` against the target environment's harness with that
 environment's internal key, fetched from a GitHub environment secret, not a
 Doppler download:
 
-- Teammate runtime release: `teammates_admin runtime publish` publishes the
+- Teammate runtime release: `teammates_admin --env prod runtime publish` publishes the
   bundle and its release record straight to the bucket, with no harness:
   releases are build artifacts every environment reads. `follow_newest` on
   the default channel makes it desired (#13848), or `runtime set-desired`.
@@ -269,7 +268,7 @@ Each step updates the docs it makes stale: `tooling/teammates_admin/AGENTS.md`
 
 ## The teammate guest daemon
 
-Status: built through step 8 (2026-12-05).
+Status: built (2026-12-07).
 The control plane above is how operators reach
 the harness; this is how the harness reaches an agent teammate's computer.
 
@@ -297,7 +296,7 @@ There is no period with two sockets, no fallback to macrod, and no second creden
 
 | Today | Where | End state |
 | --- | --- | --- |
-| Enrollment: MMDS (root) → `macrod enroll` claims a harness pairing (`/harness-pairings/{id}/claim`), writes `mhns_` to `~/.macrod/macrod.toml` (macro), marker `/var/lib/macrod/enrolled` (generation), `telemetry.env`, `runtime-bucket-url` | `crates/ai/teammates/macrod/src/enroll.rs` | The daemon enrolls (below); no harness pairing, no `macrod.toml` |
+| Enrollment: MMDS (root) → `macrod enroll` claims a harness pairing (`/harness-pairings/{id}/claim`), writes `mhns_` to `~/.macrod/macrod.toml` (macro), marker `/var/lib/macrod/enrolled` (generation), `telemetry.env`, `runtime-bucket-url` | `crates/ai/macrod/cli/src/enroll.rs` | The daemon enrolls (below); no harness pairing, no `macrod.toml` |
 | Presence: macrod dials `/runtime/ws`; `MacrodConnected`/`Disconnected` drive setup, `AgentStartDue`, wake readiness, `macrod_misses` → `restart_macrod` | `hosted_runtimes` lifecycle, `agent_harness_service/src/computers.rs` | The daemon's socket: `GuestConnected`/`GuestDisconnected`; `restart_macrod` becomes restarting the daemon (fleet root exec, kept for that) |
 | `ApplyAgent` → `/run/macro-agent-inbox` → root `macro-agent-apply` → `agent.env` + `browser-network.env` | `agent_env.rs`, `_agent-inbox.nix` | `agent.deliver`: the daemon installs both files itself; inbox and apply unit go |
 | Runtime update: fleet root exec of `macro-agent-runtime-update submit` (bundle JSON on stdin), `systemd-run` transaction, nom-parsed `phase=`/`result=` lines, `status` probe | `configured_fleet/runtime_update.rs`, `files/agent-runtime-update` | `runtime.update` and `runtime.status`: the transaction in Rust in the daemon, typed progress and outcome |
@@ -519,8 +518,7 @@ but no agent computer depends on it.
 7. `screen`, `clipboard` and `home` commands; the exec scripts go.
 8. `browser.lease`; `agent-browser-net` and the browser network key go. (Done.)
 9. Delete what the cut-over left: the inbox and apply units, the updater script, macrod's
-   agent-only paths in the harness. (Done with the cut-over, but for macrod's own
-   `ApplyAgent` handling and the unclaimed harness pairing an agent's enrollment still carries.)
+   agent-only paths in the harness. (Done: the cut-over deleted most of it, step 9 the rest.)
 
 ### As built: the guest's runtime commands (step 4, guest side, dark)
 
@@ -679,9 +677,8 @@ sign-ins and restarting the daemon.
   needed, and sends `agent.deliver` through `GuestCommands`
   (`AgentEnrollment::deliver_command` splits the browser network's key and
   addresses from the agent's file). An operator's redelivery answers whether the
-  guest installed it. The harness no longer sends macrod `ApplyAgent`; the
-  protocol message and macrod's handling stay for now (person computers' macrod
-  is untouched).
+  guest installed it. The harness no longer sends macrod `ApplyAgent`; step 9
+  removed the protocol message and macrod's handling.
 - **Runtime updates.** The operator's updates (the CLI's and the rollout's) go
   through `GuestSocketRuntimeUpdate` (`HostFleets::with_guest_commands`); the
   fleet-exec updater and its nom parser are gone, and so is DockerFleet's root
@@ -877,6 +874,55 @@ sign-ins and restarting the daemon.
   the agent's reach, a pool that is down, an expiry, `none`, gost stopping
   with the daemon) and `macro-box` (the unit, switcher and browser on each
   published network).
+
+### As built: the final deletions (step 9)
+
+- **`ApplyAgent` is gone.** `ToRuntimeMessage::ApplyAgent`, its
+  `AgentEnvironment` and the `apply-agent` accept entry left
+  `agent_runtime_protocol`; macrod no longer stages an environment into
+  `/run/macro-agent-inbox` (`agent_env.rs`), advertises the message, or
+  writes `/var/lib/macrod/runtime-bucket-url` (only the deleted updater read
+  it; the daemon writes its own). The boot-path VM test's fake backend no
+  longer sends it. A person's macrod is otherwise unchanged.
+- **No harness pairing on an agent's computer.** `Enrollment` carries an
+  `EnrollmentClaim`, flattened and tagged by `role`: a person's
+  `pairing_id` and `device_secret`, as macrod reads them, or an agent's
+  `guest_secret`. An agent's enrollment creates its team harness
+  (`HarnessService::create_hosted_harness`, the harness row and team grant
+  under the computer's lock, no `harness_pairing_requests` row), which
+  `harness_id`, the screen and agent bindings still use; a person's keeps
+  `create_hosted_pairing`. The pairing routes stay: people's computers and
+  paired machines use them. Pairings already issued to agent computers were
+  never claimed and expire with every unclaimed pairing.
+- **The fleet asks the right claim.** `FleetEnrollment::claimed` takes the
+  pairing the fleet recorded, if any: a person's computer asks whether it
+  was claimed, an agent's whether its guest claimed this generation
+  (`ComputerRepo::guest_claimed`, `hosted_runtime_guest_claim.claimed_at`).
+  Before, an agent's never-claimed pairing made every create retry issue a
+  new secret, even to a daemon that had claimed. The Firecracker host API's
+  `pairingId` is optional (absent on an agent's computer), and the host
+  agent's and DockerFleet's enrollment restart restarts
+  `teammate-guest.service` on an agent's computer rather than macrod's units.
+- **The hello** reads the Home Manager status through `agent_home`'s safe
+  open (one `openat` per component, `O_NOFOLLOW`, `O_NONBLOCK`, regular files
+  only, 64 bytes), so a FIFO or symlink the agent plants reads as no
+  generation. Its `build.commit` is the image's source revision, not the
+  package's: the image's system configuration writes the flake's rev (or
+  `<rev>-dirty` from a dirty tree) to `/etc/macro/revision`
+  (`macro.box.revision`), and the daemon reads it at each hello (`unknown`
+  when absent or not a rev). Stamping the package instead would rebuild it,
+  and every image, on every commit; `.#macro-box-teammate-guest` stays the
+  same across commits that don't touch its sources.
+- **Rollout.** No protocol bump and no change to the daemon's stored state:
+  no recreate. Host agents first (an older one refuses a create without
+  `pairingId`), then the harness, then an image upgrade for the hello and
+  macrod. Verified by unit tests, `macro-box-guest` (a FIFO and a symlinked
+  status, the image's revision) and `macro-box` (a person's computer has no
+  inbox, agent environment or runtime bucket record).
+- **Kept.** `/var/lib/macrod` keeps its name on an agent's computer
+  (`agent.env`, the runtime bucket origin): it is on the data disk, so a
+  rename is a stored-state change. The browser lease, `macro-browser-net`,
+  gost and `browser_proxies` wait on a separate decision.
 
 ## Related
 

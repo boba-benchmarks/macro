@@ -72,7 +72,6 @@ beforeAll(async () => {
     documentStorageSecurityGroupId: 'sg-dss',
     sharedVpcId: 'vpc-shared',
     zoneId: 'Z-main',
-    publishHostname: false,
   });
   await pulumi.runtime.waitForRPCs();
 });
@@ -174,7 +173,7 @@ describe('account vault', () => {
     });
     expect(targetGroup.inputs.healthCheck).toMatchObject({
       protocol: 'HTTPS',
-      path: '/v1/sys/health?standbyok=true',
+      path: '/v1/sys/health',
     });
   });
 
@@ -187,11 +186,11 @@ describe('account vault', () => {
     }
   });
 
-  test('alarms when fewer nodes than the node count are healthy', () => {
+  test('alarms when no active leader is healthy behind the NLB', () => {
     const alarm = ofType('aws:cloudwatch/metricAlarm:MetricAlarm').find(
       (candidate) => candidate.inputs.metricName === 'HealthyHostCount'
     );
-    expect(alarm?.inputs.threshold).toBe(3);
+    expect(alarm?.inputs.threshold).toBe(1);
   });
 
   test('gives every node its own network interface in its zone', () => {
@@ -229,9 +228,9 @@ describe('account vault', () => {
   test('pins each node interface to a fixed address in its zone', () => {
     expect(
       ofType('aws:ec2/networkInterface:NetworkInterface').map(
-        (networkInterface) => networkInterface.inputs.privateIp
+        (networkInterface) => networkInterface.inputs.privateIps
       )
-    ).toEqual(['10.89.0.10', '10.89.1.11', '10.89.2.12']);
+    ).toEqual([['10.89.0.10'], ['10.89.1.11'], ['10.89.2.12']]);
   });
 
   test('lets only the deploy role and break-glass administer the seal key, without grants', async () => {
@@ -309,10 +308,13 @@ describe('account vault', () => {
     });
   });
 
-  test('leaves the hostname record to the vault that still serves it', () => {
+  test('serves the hostname from the account vault, even while dev keeps the legacy one', () => {
     expect(
       ofType('aws:route53/record:Record').map((record) => record.name)
-    ).toEqual(['openbao-account-certificate-validation']);
+    ).toEqual([
+      'openbao-account-certificate-validation',
+      'openbao-account-dns',
+    ]);
   });
 
   test('lets a node only write snapshots, under their prefix', async () => {

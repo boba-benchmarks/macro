@@ -1,15 +1,12 @@
 # call
 
-Calls on LiveKit: lifecycle, rooms, scheduled-meeting sessions, recordings,
-transcripts and in-call chat. Keep start/join/leave policy in `core/src/`,
-never in HTTP handlers. Layers: core, inbound, outbound.
+LiveKit calls. Keep start/join/leave policy in `core/src/`.
 
 ## Gotchas
 
-- A call id lives in exactly one of `calls`, `call_records` or an imported
-  `call_entities` row, except a resumed scheduled meeting, which is in both
-  `calls` and `call_records`: the live `calls` row must win every read, and
-  post-archive writers check `ended_at` hasn't moved.
+- A call id lives in `calls`, `call_records` or an imported `call_entities`
+  row. Resumed meetings can be in both call tables: the live row wins reads,
+  and post-archive writers check `ended_at` hasn't moved.
 - Late writers (recorder attach, egress webhooks, transcript ingest) find
   their session by room or egress id, never by call id alone. Room names are
   never reused, and empty rooms are always torn down.
@@ -20,8 +17,7 @@ never in HTTP handlers. Layers: core, inbound, outbound.
   claims); `GET /call/record/{id}` omits presigned recording URLs for
   programs, and `POST /call/record/{id}/link` refuses programs and bots.
 - A view grant alone never admits a user to a live call (membership,
-  ownership, attendance or invite). `enable-programmatic-calls` fails closed;
-  only human sessions bypass it on join.
+  ownership, attendance or invite).
 - A live call's recording choices are copied onto its `calls` row at start;
   read them there. Gate new capture on `CallRecordingState::is_recording`,
   and never announce recording while nothing records.
@@ -31,20 +27,23 @@ never in HTTP handlers. Layers: core, inbound, outbound.
   `call_recording_parts`, so readers without `?part=` keep working.
 - A call's discussion is fixed in `call_entities.discussion` at creation
   (`docs/design/call-chat-in-channel.md`).
-- Decline stops ringing on every device through shared call state. Bot
+- Decline stops ringing on every device via shared call state. Bot
   identities are `bot|<uuid>`; webhooks never write bot attendance.
-- The owner reads the full saved sharing policy at `GET /call/record/{call_id}/permissions`, keyed by `call_entities`; `CallRecord` alone lacks channel and link grants.
-- Sharing edits from a scoped agent session are refused (`refuse_sharing`);
-  new sharing fields join it.
+- Send call-ID-only gateway invalidations to current grantees after committed
+  attendance changes, including partial reconciliation. Refresh live records
+  on gateway open and window focus.
+- Owners read the full policy at `GET /call/record/{call_id}/permissions`
+  keyed by `call_entities`. `CallRecord` omits channel and link grants. Apply
+  `refuse_sharing` to all sharing edits from scoped agent sessions.
 - A channel-less call is standalone (never team-shared) unless imported
   (`CallRecord::imported`, `team_shareable`, `list_reach`). Imports are not in
   `call_records`, so call search (`get_accessible_call_ids` and search
-  backfill) omits them; making imports searchable requires updating both.
+  backfill) omits them; searchable imports need both updated.
+- `POST /call/record/preview` checks view per id; hidden calls look missing.
 - `GET /call/{channel_id}` is the legacy get-or-create; new callers use
   `POST /call/{channel_id}` and `POST /call/record/{call_id}/join` (never
   creates). Accept bodyless joins sent with a JSON content type.
 
 ## Checks
 
-- `cargo test -p 'call_[cio]*'` (`SQLX_OFFLINE` unset);
-  `just -f crates/comms/call/justfile check` compiles every feature.
+- `cargo test -p 'call_[cio]*'` (`SQLX_OFFLINE` unset), `just -f crates/comms/call/justfile check`.

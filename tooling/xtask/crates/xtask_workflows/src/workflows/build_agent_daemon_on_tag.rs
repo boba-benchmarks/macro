@@ -20,6 +20,8 @@ use gh_workflow::{
     Concurrency, Event, Job, Push, Run, Step, Workflow, WorkflowDispatch, WorkflowInput,
 };
 
+use crate::workflows::actions::ActionsDownloadArtifact;
+use crate::workflows::releases_s3::Product;
 use crate::workflows::{build_appimage_on_tag, runners, steps, vars};
 
 #[cfg(test)]
@@ -134,6 +136,7 @@ pub fn build_agent_daemon_on_tag() -> Workflow {
     for target in WINDOWS_TARGETS {
         workflow = workflow.add_job(job_id(target), windows_job(target).add_needs(RESOLVE_REF));
     }
+    workflow = workflow.add_job(INSTALLERS_JOB, installers_job().add_needs(RESOLVE_REF));
 
     let mut publish = build_appimage_on_tag::publish_job(
         resolved_ref(),
@@ -144,11 +147,51 @@ pub fn build_agent_daemon_on_tag() -> Workflow {
     for target in all_targets() {
         publish = publish.add_needs(job_id(target));
     }
+    publish = publish.add_needs(INSTALLERS_JOB);
     // A failed platform must not prevent successful platform artifacts from
     // reaching the release.
     publish = publish.cond(publish_when_any_build_succeeded());
 
-    workflow.add_job("publish-daemon", publish)
+    workflow
+        .add_job("publish-daemon", publish)
+        .add_job("publish-daemon-s3", publish_s3_job())
+}
+
+fn publish_s3_job() -> Job {
+    let product = Product::Macrod;
+    let mut job = product
+        .job()
+        .add_needs(RESOLVE_REF)
+        .add_needs(INSTALLERS_JOB)
+        .cond(
+            publish_when_any_build_succeeded()
+                .and(product.condition())
+                .and(resolved_ref().eq(github().git_ref())),
+        )
+        .add_step(steps::checkout_ref(resolved_ref()))
+        .add_step(steps::derive_artifact_metadata(resolved_ref()));
+    for target in all_targets() {
+        let build = job_id(target);
+        job = job.add_needs(&build).add_step(
+            ActionsDownloadArtifact::new(&format!("Download {}", target.slug))
+                .name(artifact_name(target))
+                .path("release-artifacts")
+                .step()
+                .if_condition(needs(&build).result().eq("success")),
+        );
+    }
+    job = job.add_step(
+        ActionsDownloadArtifact::new("Download daemon installers")
+            .name("macrod-installers")
+            .path("release-artifacts")
+            .step()
+            .if_condition(needs(INSTALLERS_JOB).result().eq("success")),
+    );
+    product.publish(
+        job,
+        steps::ARTIFACT_METADATA.outputs.tag.read(),
+        "release-artifacts",
+    )
 }
 
 fn publish_when_any_build_succeeded() -> Expr<Bool> {
@@ -159,6 +202,36 @@ fn publish_when_any_build_succeeded() -> Expr<Bool> {
     (!cancelled())
         .and(RESOLVE_REF.result().eq("success"))
         .and(any_build)
+}
+
+const INSTALLERS_JOB: &str = "daemon-installers";
+
+/// The one-line installers, attached to every release as
+/// `macrod-install.sh` and `macrod-install.ps1`: published commands fetch
+/// them from `releases/latest/download/`, which no repository move changes,
+/// and each release carries the installer that matches its binaries.
+fn installers_job() -> Job {
+    Job::default()
+        .name("Attach daemon installers")
+        .runs_on(runners::Runner::TinyNoCache.with_priority(runners::JobPriority::Production))
+        .add_step(steps::checkout_ref(resolved_ref()))
+        .add_step(
+            Step::new("Collect installers")
+                .run(include_str!("scripts/collect_agent_daemon_installers.sh"))
+                .shell("bash")
+                .add_env((
+                    "INSTALL_SH",
+                    xtask_paths::repo_file!("crates/ai/macrod/install/install.sh").as_str(),
+                ))
+                .add_env((
+                    "INSTALL_PS1",
+                    xtask_paths::repo_file!("crates/ai/macrod/install/install.ps1").as_str(),
+                )),
+        )
+        .add_step(steps::upload_artifact(
+            "macrod-installers",
+            xtask_paths::runtime_path!("artifacts/*"),
+        ))
 }
 
 fn job_id(target: &DaemonTarget) -> String {
@@ -288,13 +361,17 @@ fn package_step(target: &DaemonTarget) -> Step<Run> {
         .add_env(("SMOKE_RUN", if target.smoke_run { "1" } else { "0" }))
 }
 
+fn artifact_name(target: &DaemonTarget) -> String {
+    format!(
+        "macrod-{}-{}",
+        target.slug,
+        steps::ARTIFACT_METADATA.outputs.safe_tag.read()
+    )
+}
+
 fn upload_step(target: &DaemonTarget) -> Step<gh_workflow::Use> {
     steps::upload_artifact(
-        &format!(
-            "macrod-{}-{}",
-            target.slug,
-            steps::ARTIFACT_METADATA.outputs.safe_tag.read()
-        ),
+        &artifact_name(target),
         xtask_paths::runtime_path!("artifacts/*"),
     )
 }
