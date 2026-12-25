@@ -1,4 +1,5 @@
 # Fork benchmark of macro-inc/macro at e09a25fd0. The main suite and renderer pass
+# Nine shards, 4 vCPU trial commit.
 # in three shards as upstream, and the upstream coverage gate. Run on the matching source tree.
 # Generated upstream from tooling/xtask/crates/xtask_workflows/src/workflows/email_e2e_browser.rs
 name: Email end-to-end (browser)
